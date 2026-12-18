@@ -986,6 +986,7 @@ fn base_doc_law(path: &str, sha256: String, doc: &str) -> Law {
     }
 }
 
+#[allow(dead_code)]
 fn first_nonempty_joined(root: Node, tags: &[&str]) -> String {
     for &t in tags {
         let v = tag_text_joined(root, t);
