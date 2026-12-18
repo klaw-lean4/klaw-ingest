@@ -1,0 +1,30 @@
+[package]
+name = "klaw-fetch"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "klaw-fetch"
+path = "src/main.rs"
+
+[[bin]]
+name = "klaw-fetch-nts"
+path = "src/nts_main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+encoding_rs = "0.8"
+hex = "0.4"
+quick-xml = "0.37"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "deflate", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "signal"] }
+url = "2"
+
+[dev-dependencies]
+klaw-xml = { path = "../klaw-xml" }

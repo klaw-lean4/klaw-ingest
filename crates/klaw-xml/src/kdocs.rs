@@ -1,0 +1,2985 @@
+//! 법령이 아닌 원문(헌재결정례·판례·법령해석례·행정심판례·조약·별표·서식)을
+//! `klaw-xml`의 `Law` 레코드 꼴로 바꾼다 (#258, #419).
+//!
+//! `ksem/kdocs.py`의 결정적 규칙을 Rust로 이식한 것으로, 판정은 하지 않고
+//! 유형마다 읽는 칸과 원문 구조만 변환한다.
+
+use crate::{artnum, strip, Art, Int, Item, Law, Para, Sub};
+use regex::Regex;
+use roxmltree::{Document, Node};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocCategory {
+    Case,
+    Treaty,
+    Annex,
+    Statute,
+    EnglishLaw,
+    Relation,
+    Term,
+    Catalog,
+}
+
+pub const CASE: &[&str] = &["detc", "prec", "expc", "decc"];
+pub const KINDS: &[&str] = &[
+    // 기존 6종
+    "detc", "prec", "expc", "decc", "trty", "licbyl",
+    // 부처별 법령해석 39종
+    "dapaCgmExpc", "kcgCgmExpc", "kcsCgmExpc", "kdcaCgmExpc", "kfsCgmExpc", "khsCgmExpc",
+    "kipoCgmExpc", "kmaCgmExpc", "kostatCgmExpc", "mafraCgmExpc", "mcstCgmExpc", "meCgmExpc",
+    "mfdsCgmExpc", "mmaCgmExpc", "mndCgmExpc", "moeCgmExpc", "moefCgmExpc", "moelCgmExpc",
+    "mofCgmExpc", "mofaCgmExpc", "mogefCgmExpc", "mohwCgmExpc", "moisCgmExpc", "mojCgmExpc",
+    "molegCgmExpc", "molitCgmExpc", "motieCgmExpc", "mouCgmExpc", "mpmCgmExpc", "mpvaCgmExpc",
+    "msitCgmExpc", "mssCgmExpc", "naaccCgmExpc", "nfaCgmExpc", "npaCgmExpc", "ntsCgmExpc",
+    "okaCgmExpc", "ppsCgmExpc", "rdaCgmExpc",
+    // 위원회 결정문·감사원 사전컨설팅 13종
+    "acr", "baiPvcs", "ecc", "eiac", "fsc", "ftc", "iaciac", "kcc", "nhrck", "nlrc", "oclt", "ppc", "sfc",
+    // 특별행정심판례 4종
+    "acrSpecialDecc", "adapSpecialDecc", "kmstSpecialDecc", "ttSpecialDecc",
+    // 학칙·공단·공공기관 3종
+    "school", "public", "pi",
+    // 별표·서식 2종
+    "admbyl", "ordinbyl",
+    // 시행일 법령 3종
+    "eflaw_current", "eflaw_upcoming", "eflaw_history",
+    // 영문법령 1종
+    "elaw",
+    // 신구법·삼단비교·위임·체계도·관련법령 7종
+    "oldAndNew", "admrulOldAndNew", "thdCmp_cite", "thdCmp_deleg", "lsDelegated", "lsRlt", "lsStmd",
+    // 법령용어·일상용어 본문 4종
+    "lstrm", "lstrmRlt", "lstrmRltJo", "dlytrmRlt",
+    // 목록 전용 카탈로그 8종
+    "delHst", "drlaw", "lnkLs", "lnkOrd", "lsAbrv", "oneview", "lstrmAI", "dlytrm",
+];
+pub const CASE_LEVEL: i64 = 9;
+pub const SEC: i64 = 100_000_000;
+
+pub fn is_valid_doc(kind: &str) -> bool {
+    KINDS.contains(&kind)
+}
+
+pub fn is_case_doc(kind: &str) -> bool {
+    is_case_kind(kind)
+}
+
+pub fn category_of(kind: &str) -> Option<DocCategory> {
+    match kind {
+        "detc" | "prec" | "expc" | "decc" => Some(DocCategory::Case),
+        k if k.ends_with("CgmExpc") && is_valid_doc(k) => Some(DocCategory::Case),
+        "acr" | "baiPvcs" | "ecc" | "eiac" | "fsc" | "ftc" | "iaciac" | "kcc" | "nhrck"
+        | "nlrc" | "oclt" | "ppc" | "sfc" => Some(DocCategory::Case),
+        "acrSpecialDecc" | "adapSpecialDecc" | "kmstSpecialDecc" | "ttSpecialDecc" => {
+            Some(DocCategory::Case)
+        }
+        "trty" => Some(DocCategory::Treaty),
+        "licbyl" | "admbyl" | "ordinbyl" => Some(DocCategory::Annex),
+        "school" | "public" | "pi" | "eflaw_current" | "eflaw_upcoming" | "eflaw_history" => {
+            Some(DocCategory::Statute)
+        }
+        "elaw" => Some(DocCategory::EnglishLaw),
+        "oldAndNew" | "admrulOldAndNew" | "thdCmp_cite" | "thdCmp_deleg" | "lsDelegated"
+        | "lsRlt" | "lsStmd" => Some(DocCategory::Relation),
+        "lstrm" | "lstrmRlt" | "lstrmRltJo" | "dlytrmRlt" => Some(DocCategory::Term),
+        "delHst" | "drlaw" | "lnkLs" | "lnkOrd" | "lsAbrv" | "oneview" | "lstrmAI" | "dlytrm" => {
+            Some(DocCategory::Catalog)
+        }
+        _ => None,
+    }
+}
+
+pub fn is_case_kind(kind: &str) -> bool {
+    matches!(category_of(kind), Some(DocCategory::Case))
+}
+
+pub fn is_annex_kind(kind: &str) -> bool {
+    matches!(category_of(kind), Some(DocCategory::Annex))
+}
+
+pub fn is_aux_kind(kind: &str) -> bool {
+    matches!(
+        category_of(kind),
+        Some(
+            DocCategory::EnglishLaw
+                | DocCategory::Relation
+                | DocCategory::Term
+                | DocCategory::Catalog
+        )
+    )
+}
+
+pub fn is_bulk_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "eflaw_history" | "lstrmAI" | "dlytrm" | "lstrmRlt" | "lstrmRltJo" | "dlytrmRlt"
+    )
+}
+
+pub fn default_no_sem(kind: &str) -> bool {
+    is_aux_kind(kind) || kind == "eflaw_history"
+}
+
+pub fn default_no_lean(_kind: &str) -> bool {
+    false
+}
+
+pub fn needs_law_context(kind: &str) -> bool {
+    !matches!(
+        kind,
+        "elaw" | "delHst" | "lstrmAI" | "lstrmRlt" | "dlytrm" | "dlytrmRlt"
+    )
+}
+
+pub fn kind_name(kind: &str) -> &'static str {
+    match kind {
+        "detc" => "헌재결정례",
+        "prec" => "판례",
+        "expc" => "법령해석례",
+        "decc" => "행정심판례",
+        "trty" => "조약",
+        "licbyl" => "별표·서식",
+        "dapaCgmExpc" => "방위사업청 법령해석",
+        "kcgCgmExpc" => "해양경찰청 법령해석",
+        "kcsCgmExpc" => "관세청 법령해석",
+        "kdcaCgmExpc" => "질병관리청 법령해석",
+        "kfsCgmExpc" => "산림청 법령해석",
+        "khsCgmExpc" => "국가유산청 법령해석",
+        "kipoCgmExpc" => "지식재산처 법령해석",
+        "kmaCgmExpc" => "기상청 법령해석",
+        "kostatCgmExpc" => "국가데이터처 법령해석",
+        "mafraCgmExpc" => "농림축산식품부 법령해석",
+        "mcstCgmExpc" => "문화체육관광부 법령해석",
+        "meCgmExpc" => "기후에너지환경부 법령해석",
+        "mfdsCgmExpc" => "식품의약품안전처 법령해석",
+        "mmaCgmExpc" => "병무청 법령해석",
+        "mndCgmExpc" => "국방부 법령해석",
+        "moeCgmExpc" => "교육부 법령해석",
+        "moefCgmExpc" => "재정경제부 법령해석",
+        "moelCgmExpc" => "고용노동부 법령해석",
+        "mofCgmExpc" => "해양수산부 법령해석",
+        "mofaCgmExpc" => "외교부 법령해석",
+        "mogefCgmExpc" => "성평등가족부 법령해석",
+        "mohwCgmExpc" => "보건복지부 법령해석",
+        "moisCgmExpc" => "행정안전부 법령해석",
+        "mojCgmExpc" => "법무부 법령해석",
+        "molegCgmExpc" => "법제처 법령해석",
+        "molitCgmExpc" => "국토교통부 법령해석",
+        "motieCgmExpc" => "산업통상부 법령해석",
+        "mouCgmExpc" => "통일부 법령해석",
+        "mpmCgmExpc" => "인사혁신처 법령해석",
+        "mpvaCgmExpc" => "국가보훈부 법령해석",
+        "msitCgmExpc" => "과학기술정보통신부 법령해석",
+        "mssCgmExpc" => "중소벤처기업부 법령해석",
+        "naaccCgmExpc" => "행정중심복합도시건설청 법령해석",
+        "nfaCgmExpc" => "소방청 법령해석",
+        "npaCgmExpc" => "경찰청 법령해석",
+        "ntsCgmExpc" => "국세청 법령해석",
+        "okaCgmExpc" => "재외동포청 법령해석",
+        "ppsCgmExpc" => "조달청 법령해석",
+        "rdaCgmExpc" => "농촌진흥청 법령해석",
+        "acr" => "국민권익위원회 결정문",
+        "baiPvcs" => "감사원 사전컨설팅의견서",
+        "ecc" => "중앙환경분쟁조정위원회 결정문",
+        "eiac" => "고용보험심사위원회 결정문",
+        "fsc" => "금융위원회 결정문",
+        "ftc" => "공정거래위원회 의결서",
+        "iaciac" => "산업재해보상보험재심사위원회 재결례",
+        "kcc" => "방송미디어통신위원회 의결서",
+        "nhrck" => "국가인권위원회 결정문",
+        "nlrc" => "노동위원회 판정례",
+        "oclt" => "중앙토지수용위원회 재결례",
+        "ppc" => "개인정보보호위원회 의결서",
+        "sfc" => "증권선물위원회 의결서",
+        "acrSpecialDecc" => "국민권익위원회 특별행정심판례",
+        "adapSpecialDecc" => "인사혁신처 소청심사 특별행정심판례",
+        "kmstSpecialDecc" => "해양안전심판원 특별행정심판례",
+        "ttSpecialDecc" => "조세심판원 특별행정심판례",
+        "school" => "학교규정",
+        "public" => "공단·공공기관 규정",
+        "pi" => "공공기관 규정(pi)",
+        "admbyl" => "행정규칙 별표·서식",
+        "ordinbyl" => "자치법규 별표·서식",
+        "eflaw_current" => "시행일 법령(현행)",
+        "eflaw_upcoming" => "시행일 법령(시행예정)",
+        "eflaw_history" => "시행일 법령(연혁)",
+        "elaw" => "영문법령",
+        "oldAndNew" => "신구법 비교",
+        "admrulOldAndNew" => "행정규칙 신구법 비교",
+        "thdCmp_cite" => "인용조문 삼단비교",
+        "thdCmp_deleg" => "위임조문 삼단비교",
+        "lsDelegated" => "위임법령",
+        "lsRlt" => "관련법령",
+        "lsStmd" => "법령체계도",
+        "lstrm" => "법령용어",
+        "lstrmRlt" => "법령용어 연계",
+        "lstrmRltJo" => "법령용어 조문연계",
+        "dlytrmRlt" => "일상용어 연계",
+        "delHst" => "삭제이력 목록",
+        "drlaw" => "조례위임 조문 목록",
+        "lnkLs" => "연계법령 목록",
+        "lnkOrd" => "연계자치법규 목록",
+        "lsAbrv" => "법령약칭 목록",
+        "oneview" => "한눈보기 목록",
+        "lstrmAI" => "법령용어(AI) 목록",
+        "dlytrm" => "일상용어 목록",
+        _ => "",
+    }
+}
+
+fn sec_code(name: &str) -> i64 {
+    match name {
+        "주문" => 1,
+        "판결요지" => 2,
+        "결정요지" => 3,
+        "재결요지" => 4,
+        "회답" => 5,
+        "별표" => 6,
+        "서식" => 7,
+        "부록" => 8,
+        "구조문" => 9,
+        "신조문" => 10,
+        "삼단비교" => 11,
+        "위임정보" => 12,
+        "관련법령" => 13,
+        "체계도" => 14,
+        "용어정의" => 15,
+        "용어연계" => 16,
+        "목록" => 17,
+        _ => 8,
+    }
+}
+
+struct CaseSpec {
+    id_tags: &'static [&'static str],
+    no_tags: &'static [&'static str],
+    date_tags: &'static [&'static str],
+    org_tag: Option<&'static str>,
+    secs: &'static [(&'static [&'static str], &'static str)],
+    whole: Option<&'static str>,
+    skip: &'static [&'static str],
+    extra: &'static [&'static str],
+    decc_clean: bool,
+}
+
+fn case_spec(kind: &str) -> Option<CaseSpec> {
+    if kind.ends_with("CgmExpc") && is_valid_doc(kind) {
+        return Some(CaseSpec {
+            id_tags: &["법령해석일련번호", "법령해석례일련번호"],
+            no_tags: &["안건번호"],
+            date_tags: &["해석일자", "회신일자"],
+            org_tag: Some("해석기관명"),
+            secs: &[(&["회답"], "회답")],
+            whole: None,
+            skip: &["질의요지", "이유"],
+            extra: &["안건명", "질의요지", "관련법령"],
+            decc_clean: false,
+        });
+    }
+    if matches!(
+        kind,
+        "acrSpecialDecc" | "adapSpecialDecc" | "kmstSpecialDecc" | "ttSpecialDecc"
+    ) {
+        return Some(CaseSpec {
+            id_tags: &["특별행정심판재결례일련번호"],
+            no_tags: &["사건번호", "재결번호", "청구번호"],
+            date_tags: &["의결일자"],
+            org_tag: Some("재결청"),
+            secs: &[(&["재결요지"], "재결요지"), (&["주문"], "주문")],
+            whole: None,
+            skip: &["청구취지", "이유", "처분요지", "소청이유"],
+            extra: &["사건명", "관련법령", "관계법령"],
+            decc_clean: true,
+        });
+    }
+    match kind {
+        "detc" => Some(CaseSpec {
+            id_tags: &["헌재결정례일련번호"],
+            no_tags: &["사건번호"],
+            date_tags: &["종국일자"],
+            org_tag: None,
+            secs: &[(&["결정요지"], "결정요지")],
+            whole: Some("전문"),
+            skip: &["판시사항", "전문", "심판대상조문"],
+            extra: &["참조조문", "심판대상조문"],
+            decc_clean: false,
+        }),
+        "prec" => Some(CaseSpec {
+            id_tags: &["판례정보일련번호", "판례일련번호"],
+            no_tags: &["사건번호"],
+            date_tags: &["선고일자"],
+            org_tag: None,
+            secs: &[(&["판결요지"], "판결요지")],
+            whole: Some("판례내용"),
+            skip: &["판시사항", "판례내용"],
+            extra: &["참조조문"],
+            decc_clean: false,
+        }),
+        "expc" => Some(CaseSpec {
+            id_tags: &["법령해석례일련번호"],
+            no_tags: &["안건번호"],
+            date_tags: &["해석일자"],
+            org_tag: None,
+            secs: &[(&["회답"], "회답")],
+            whole: None,
+            skip: &["질의요지", "이유"],
+            extra: &["안건명", "질의요지"],
+            decc_clean: false,
+        }),
+        "decc" => Some(CaseSpec {
+            id_tags: &["행정심판례일련번호", "행정심판재결례일련번호"],
+            no_tags: &["사건번호"],
+            date_tags: &["의결일자"],
+            org_tag: None,
+            secs: &[(&["재결요지"], "재결요지"), (&["주문"], "주문")],
+            whole: None,
+            skip: &["청구취지", "이유"],
+            extra: &[],
+            decc_clean: true,
+        }),
+        "acr" => Some(CaseSpec {
+            id_tags: &["결정문일련번호"],
+            no_tags: &["의안번호"],
+            date_tags: &["의결일", "의결일자"],
+            org_tag: Some("기관명"),
+            secs: &[(&["결정요지"], "결정요지"), (&["주문"], "주문")],
+            whole: None,
+            skip: &["이유", "별지"],
+            extra: &["제목", "민원표시"],
+            decc_clean: false,
+        }),
+        "ppc" => Some(CaseSpec {
+            id_tags: &["결정문일련번호"],
+            no_tags: &["안건번호"],
+            date_tags: &["의결일자", "의결연월일"],
+            org_tag: Some("기관명"),
+            secs: &[(&["결정요지"], "결정요지"), (&["주문"], "주문")],
+            whole: None,
+            skip: &["이유", "배경", "별지"],
+            extra: &["안건명"],
+            decc_clean: false,
+        }),
+        "baiPvcs" => Some(CaseSpec {
+            id_tags: &["감사원사전컨설팅의견서일련번호"],
+            no_tags: &["접수번호"],
+            date_tags: &["회답일자"],
+            org_tag: Some("신청기관명"),
+            secs: &[(&["종합의견", "검토결과", "요지"], "회답")],
+            whole: None,
+            skip: &["개요", "판단기준"],
+            extra: &["의견서명", "요지"],
+            decc_clean: false,
+        }),
+        "ecc" => Some(CaseSpec {
+            id_tags: &["결정문일련번호"],
+            no_tags: &["의결번호"],
+            date_tags: &["의결일자"],
+            org_tag: None,
+            secs: &[(&["주문"], "주문")],
+            whole: None,
+            skip: &["이유", "당사자주장", "사실조사결과", "평가의견", "분쟁의경과"],
+            extra: &["사건명", "사건의개요"],
+            decc_clean: false,
+        }),
+        "eiac" => Some(CaseSpec {
+            id_tags: &["결정문일련번호"],
+            no_tags: &["사건번호"],
+            date_tags: &["의결일자"],
+            org_tag: Some("기관명"),
+            secs: &[(&["개요"], "재결요지"), (&["주문"], "주문")],
+            whole: None,
+            skip: &["청구취지", "이유"],
+            extra: &["사건명", "사건의분류"],
+            decc_clean: true,
+        }),
+        "fsc" => Some(CaseSpec {
+            id_tags: &["결정문일련번호"],
+            no_tags: &["의결번호"],
+            date_tags: &["의결일자"],
+            org_tag: Some("기관명"),
+            secs: &[(&["조치내용"], "주문")],
+            whole: None,
+            skip: &["조치이유", "조치대상자의인적사항"],
+            extra: &["안건명"],
+            decc_clean: false,
+        }),
+        "ftc" => Some(CaseSpec {
+            id_tags: &["결정문일련번호"],
+            no_tags: &["사건번호", "결정번호"],
+            date_tags: &["의결일자", "결정일자"],
+            org_tag: None,
+            secs: &[(&["주문", "시정권고사항"], "주문")],
+            whole: None,
+            skip: &["신청취지", "이유", "시정권고이유", "의결문", "결정요지"],
+            extra: &["사건명", "시정권고참조법률", "법위반내용"],
+            decc_clean: false,
+        }),
+        "iaciac" => Some(CaseSpec {
+            id_tags: &["결정문일련번호"],
+            no_tags: &["사건번호"],
+            date_tags: &["의결일자"],
+            org_tag: None,
+            secs: &[(&["쟁점"], "재결요지"), (&["주문"], "주문")],
+            whole: None,
+            skip: &["청구취지", "이유"],
+            extra: &["사건", "사건대분류"],
+            decc_clean: true,
+        }),
+        "kcc" => Some(CaseSpec {
+            id_tags: &["결정문일련번호"],
+            no_tags: &["사건번호", "안건번호"],
+            date_tags: &["의결일자"],
+            org_tag: Some("기관명"),
+            secs: &[(&["주문"], "주문")],
+            whole: None,
+            skip: &["이유"],
+            extra: &["안건명"],
+            decc_clean: false,
+        }),
+        "nhrck" => Some(CaseSpec {
+            id_tags: &["결정문일련번호"],
+            no_tags: &["사건번호"],
+            date_tags: &["의결일자"],
+            org_tag: Some("위원회명"),
+            secs: &[(&["판단요지", "결정요지"], "결정요지"), (&["주문", "주문요지"], "주문")],
+            whole: None,
+            skip: &["이유", "결정례전문", "별지"],
+            extra: &["사건명"],
+            decc_clean: false,
+        }),
+        "nlrc" => Some(CaseSpec {
+            id_tags: &["결정문일련번호"],
+            no_tags: &["사건번호"],
+            date_tags: &["등록일"],
+            org_tag: Some("기관명"),
+            secs: &[(&["판정요지", "판정사항", "내용"], "결정요지")],
+            whole: None,
+            skip: &["판정결과"],
+            extra: &["제목", "판정사항"],
+            decc_clean: false,
+        }),
+        "oclt" => Some(CaseSpec {
+            id_tags: &["결정문일련번호"],
+            no_tags: &[],
+            date_tags: &[],
+            org_tag: None,
+            secs: &[(&["판단"], "결정요지")],
+            whole: None,
+            skip: &["주해"],
+            extra: &["제목", "관련규정", "관련법리", "근거"],
+            decc_clean: false,
+        }),
+        "sfc" => Some(CaseSpec {
+            id_tags: &["결정문일련번호"],
+            no_tags: &["의결번호"],
+            date_tags: &["의결일자"],
+            org_tag: Some("기관명"),
+            secs: &[(&["조치내용"], "주문")],
+            whole: None,
+            skip: &["조치이유", "조치대상자의인적사항"],
+            extra: &["안건명"],
+            decc_clean: false,
+        }),
+        _ => None,
+    }
+}
+
+struct Rx {
+    br: Regex,
+    hidden_span: Regex,
+    tag: Regex,
+    date_sep: Regex,
+    jumun_start: Regex,
+    jumun_end: Regex,
+    head: Regex,
+    old_ver: Regex,
+    polite: Regex,
+    su_neun: Regex,
+    quoted_law: Regex,
+    bare_law: Regex,
+    table: Regex,
+    block: Regex,
+    sent: Regex,
+    sent_end: Regex,
+    word: Regex,
+    word_end: Regex,
+    word_start: Regex,
+    mark: Regex,
+    split_branch: Regex,
+    trty_art: Regex,
+    trty_para: Regex,
+    trty_item: Regex,
+    trty_sub: Regex,
+    fam_tail: Regex,
+    fam_space: Regex,
+    decc_head_start: Regex,
+    decc_result: Regex,
+    decc_upper_org: Regex,
+    decc_date_end: Regex,
+    case_party_head: Regex,
+    detc_party_tail: Regex,
+    case_addr_line: Regex,
+}
+
+fn rx() -> &'static Rx {
+    static RX: OnceLock<Rx> = OnceLock::new();
+    RX.get_or_init(|| Rx {
+        br: Regex::new(r"(?i)<br\s*/?>|</p>").unwrap(),
+        hidden_span: Regex::new(r#"(?is)<span\b[^>]*display\s*:\s*none[^>]*>.*?</span>"#).unwrap(),
+        tag: Regex::new(r"</?[A-Za-z][^>]*>").unwrap(),
+        date_sep: Regex::new(
+            r"(?:^|\D)(\d{4})\s*(?:[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{1,2})|년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일)(?:\D|$)",
+        )
+        .unwrap(),
+        jumun_start: Regex::new(r"(?m)(?:[【\[]\s*주\s*문\s*[】\]]|^[ \t]*주\s{2,}문[ \t]*$|^[ \t]*주\s*문\s*[:：])").unwrap(),
+        jumun_end: Regex::new(r"(?m)(?:[【\[]\s*이\s*유\s*[】\]]|^[ \t]*이\s{2,}유[ \t]*$|^[ \t]*이\s*유\s*[:：])").unwrap(),
+        head: Regex::new(r"(?m)^[ \t]*(?:\[\d{1,2}\]|(?:[가-하]|\d{1,2})\.(?:[ \t]+|$))[ \t]*").unwrap(),
+        old_ver: Regex::new(concat!(
+            r"(?:^|[^가-힣])(?:",
+            r"구\s*(?:\(舊\)\s*)?[「｢]\s*[가-힣]",
+            r"|구\s*\(舊\)\s*[가-힣]",
+            r"|\(구\)\s*[「｢]?\s*[가-힣]",
+            r"|구\s+[가-힣0-9ㆍ·]{1,25}(?:기본법|특별법|특별조치법|시행령|시행규칙|법률|법|조례|규칙|규정|헌법)(?:\s*(?:시행령|시행규칙))?(?:\s*(?:제\s*\d+\s*조|\()|[의에을를은는이가와과,.]|$)",
+            r"|구\s+[가-힣0-9ㆍ·\s]{1,40}?(?:기본법|특별법|특별조치법|시행령|시행규칙|법률|법|조례|규칙|규정|헌법)\s*(?:제\s*\d+\s*조|\()",
+            r"|구\s*(?:시행령|시행규칙|법률|법|조례|규칙|규정|헌법)(?:\s*제\s*\d+\s*조|[의에을를은는이가와과,.()\s]|$)",
+            r")|(?:개정|폐지|제정)(?:되기\s*(?:이\s*)?전|\s*전(?:의|\s))|전의\s*것|종전의?\s",
+        ))
+        .unwrap(),
+        polite: Regex::new(r"([가-힣])니다([^가-힣]|$)").unwrap(),
+        su_neun: Regex::new(r"수는 (없다|있다)").unwrap(),
+        quoted_law: Regex::new(r"[「｢]([^」｣]{2,80})[」｣]").unwrap(),
+        bare_law: Regex::new(r"([가-힣][가-힣0-9ㆍ·\s]{1,40}?(?:기본법|특별법|특별조치법|시행령|시행규칙|법률|법|규칙|규정|조례|헌법))(?:\s+제\s*\d+\s*조)").unwrap(),
+        table: Regex::new(r"[─-╿]").unwrap(),
+        block: Regex::new(r"^\s*(?:\d{1,2}\.(?:[^0-9]|$)|[가-하]\.|\d{1,2}\)|[가-하]\)|\(\d{1,2}\)|\([가-하]\)|[①-⑳※■◦○●□·∙\-*<\[]|비\s*고)").unwrap(),
+        sent: Regex::new(r"다\s*(?:\.|$)").unwrap(),
+        sent_end: Regex::new(r"다\.\s*$").unwrap(),
+        word: Regex::new(r"[가-힣]+").unwrap(),
+        word_end: Regex::new(r"[가-힣]+$").unwrap(),
+        word_start: Regex::new(r"^[가-힣]+").unwrap(),
+        mark: Regex::new(r"^\s*(?:\d{1,2}\.(?:[^0-9]|$)|[가-하]\.|\d{1,2}\)|[가-하]\)|\(\d{1,2}\)|\([가-하]\)|[※■◦○●□·∙*])\s*").unwrap(),
+        split_branch: Regex::new(r"(제\s?\d+조의)\s+(\d{1,2}(?:제\d|\s?(?:에|및|와|의|ㆍ|·|,|\))))").unwrap(),
+        trty_art: Regex::new(r"(?m)^[ \t]*제\s*(\d{1,3})\s*조(?:의\s*(\d{1,2}))?(?:\s*\[[^\]]*\]|\s*\([^)]*\))?[ \t]*").unwrap(),
+        trty_para: Regex::new(r"(?m)^[ \t]*(\d{1,2})\.\s+").unwrap(),
+        trty_item: Regex::new(r"(?m)^[ \t]*(?:[가-하]\.|\([a-zA-Z가-하]\)|\(\d{1,2}\)|[a-zA-Z]\))\s+").unwrap(),
+        trty_sub: Regex::new(r"(?m)^[ \t]*\((\d{1,2}|[ivxIVX]{1,4})\)\s+").unwrap(),
+        fam_tail: Regex::new(r"(?:시행령|시행규칙)$").unwrap(),
+        fam_space: Regex::new(r"\s+").unwrap(),
+        decc_head_start: Regex::new(r"^(?:사\s*건\s*명|사\s*건\s*번\s*호|사\s*건)\s+").unwrap(),
+        decc_result: Regex::new(r"재결결과\s+(?:일부\s*인용|각하[·ㆍ/]기각|기각|인용|각하|취하|기타|각하·인용)(?:\s+|$)").unwrap(),
+        decc_upper_org: Regex::new(r"(?:직근상급기관|처분청|피청구인)\s+\S+\s+").unwrap(),
+        decc_date_end: Regex::new(r"재결일자\s+\d{4}[-.]\s*\d{1,2}[-.]\s*\d{1,2}\.?(?:\s+|$)").unwrap(),
+        case_party_head: Regex::new(r"^(?:청\s*구\s*인|피\s*청\s*구\s*인|대\s*리\s*인|선정대표자|제청법원|제청신청인|참\s*가\s*인|재결일자)(?:\s|:|$)").unwrap(),
+        detc_party_tail: Regex::new(r"(?:\.\s+|\n)\s*(?:청\s*구\s*인|제청법원|제청신청인)(?:\s|:)").unwrap(),
+        case_addr_line: Regex::new(r"(?:서울특별시|부산광역시|대구광역시|인천광역시|광주광역시|대전광역시|울산광역시|세종특별자치시|경기도|강원도|강원특별자치도|충청북도|충청남도|전라북도|전북특별자치도|전라남도|경상북도|경상남도|제주특별자치도)\s+\S+").unwrap(),
+    })
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut s = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(s, "{:02x}", b);
+    }
+    s
+}
+
+/// HTML 줄바꿈은 `\n`으로, 나머지 태그는 공백으로 지운다.
+pub fn plain(text: &str) -> String {
+    let r = rx();
+    let s = r.hidden_span.replace_all(text, " ");
+    let s = r.br.replace_all(&s, "\n");
+    let s = r.tag.replace_all(&s, " ");
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#8228;", "․")
+        .replace("&middot;", "·")
+        .replace("&amp;", "&")
+}
+
+/// 높임말 종결(`…할 수 없습니다`)을 평서형(`…할 수 없다`)으로 바꾼다.
+pub fn plain_style(text: &str) -> String {
+    let r = rx();
+    let base = text.replace("않습니다", "않는다");
+    let s = r.polite.replace_all(&base, |caps: &regex::Captures| {
+        let ch = caps[1].chars().next().unwrap();
+        let tail = &caps[2];
+        if ch == '습' {
+            return format!("다{tail}");
+        }
+        let code = ch as u32;
+        if !(0xAC00..=0xD7A3).contains(&code) {
+            return caps[0].to_string();
+        }
+        if (code - 0xAC00) % 28 != 17 {
+            return caps[0].to_string();
+        }
+        let replaced = if ch == '입' || ch == '닙' {
+            char::from_u32(code - 17).unwrap_or(ch)
+        } else {
+            char::from_u32(code - 13).unwrap_or(ch)
+        };
+        format!("{replaced}다{tail}")
+    });
+    r.su_neun.replace_all(&s, "수 $1").into_owned()
+}
+
+/// 문단 머리(`[1]`, `가.`, `1.`)로 나눈 글 덩어리.
+pub fn blocks(text: &str) -> Vec<String> {
+    let r = rx();
+    let mut cuts: Vec<usize> = r.head.find_iter(text).map(|m| m.start()).collect();
+    if cuts.is_empty() || cuts[0] > 0 {
+        cuts.insert(0, 0);
+    }
+    let mut out = Vec::new();
+    for i in 0..cuts.len() {
+        let a = cuts[i];
+        let b = if i + 1 < cuts.len() { cuts[i + 1] } else { text.len() };
+        let chunk = &text[a..b];
+        let stripped = r.head.replace(chunk, "");
+        let joined = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !joined.is_empty() {
+            out.push(joined);
+        }
+    }
+    out
+}
+
+/// 본문에서 주문 구간만 추출한다. 이유 머리가 뒤따를 때만 읽는다.
+pub fn jumun(text: &str) -> String {
+    let r = rx();
+    let Some(start) = r.jumun_start.find(text) else {
+        return String::new();
+    };
+    let rest = &text[start.end()..];
+    let Some(end) = r.jumun_end.find(rest) else {
+        return String::new();
+    };
+    rest[..end.start()].trim().to_string()
+}
+
+fn valid_ymd(y: u32, m: u32, d: u32) -> bool {
+    if !(1900..=2200).contains(&y) || !(1..=12).contains(&m) || d == 0 {
+        return false;
+    }
+    let max_d = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    };
+    d <= max_d
+}
+
+/// 8자리 날짜(`YYYYMMDD`) 추출. `2022.8.29.` 등 한 자리 월·일과 전각 숫자도 정규화하며,
+/// `2023.0.0.`·`20230230` 같은 달력 불능 날짜는 빈 문자열로 걸러낸다 (#493).
+fn doc_date(raw: &str) -> String {
+    let ascii_norm: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            crate::py::decimal_value(c)
+                .and_then(|d| char::from_digit(d, 10))
+                .unwrap_or(c)
+        })
+        .collect();
+    let t = ascii_norm.as_str();
+    for c in rx().date_sep.captures_iter(t) {
+        let y: u32 = c[1].parse().unwrap_or(0);
+        let m: u32 = c.get(2).or_else(|| c.get(4)).and_then(|g| g.as_str().parse().ok()).unwrap_or(0);
+        let d: u32 = c.get(3).or_else(|| c.get(5)).and_then(|g| g.as_str().parse().ok()).unwrap_or(0);
+        if valid_ymd(y, m, d) {
+            return format!("{y:04}{m:02}{d:02}");
+        }
+    }
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let len = j - i;
+            if matches!(len, 8 | 12 | 14) {
+                let run = &t[i..j];
+                let y: u32 = run[0..4].parse().unwrap_or(0);
+                let m: u32 = run[4..6].parse().unwrap_or(0);
+                let d: u32 = run[6..8].parse().unwrap_or(0);
+                if valid_ymd(y, m, d) {
+                    return run[..8].to_string();
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    String::new()
+}
+
+/// 법령명 정규화 가족 키 (`ksemcheck.family_key`와 동일).
+fn family_key(name: &str) -> String {
+    let r = rx();
+    let n = r.fam_space.replace_all(name.trim(), "");
+    let n = r.fam_tail.replace(&n, "");
+    n.into_owned()
+}
+
+const LEVEL_TABLE: &[(&str, i64)] = &[
+    ("중앙선거관리위원회규칙", 3),
+    ("헌법재판소규칙", 3),
+    ("대법원규칙", 3),
+    ("감사원규칙", 3),
+    ("대통령령", 2),
+    ("국회규칙", 3),
+    ("총리령", 3),
+    ("헌법", 0),
+    ("법률", 1),
+    ("부령", 3),
+    ("훈령", 4),
+    ("예규", 4),
+    ("고시", 4),
+    ("공고", 4),
+    ("지침", 4),
+    ("조례", 5),
+    ("규칙", 6),
+];
+
+/// 법령 위계 번호 (`klaw-rec::text::level_of`와 최장 일치 규칙을 맞추되, 학칙·공단 규정 폴백은 4로 둔다).
+fn level_of(kind: &str, name: &str) -> i64 {
+    let kd = kind.trim();
+    if name == "대한민국헌법" || kd == "헌법" {
+        return 0;
+    }
+    let cs: Vec<char> = kd.chars().collect();
+    if cs.len() == 5 && cs[0] == 'C' && cs[1..].iter().all(|&c| crate::py::is_decimal(c)) {
+        return if kd == "C0001" { 5 } else { 6 };
+    }
+    if matches!(kd, "학칙" | "학교규정" | "학교규칙" | "규정" | "내규" | "세칙" | "요령")
+        || kd.starts_with("학교")
+        || kd.contains("공단")
+        || kd.contains("공공기관")
+    {
+        return 4;
+    }
+    for &(k, lv) in LEVEL_TABLE {
+        if kd == k {
+            return lv;
+        }
+    }
+    for &(k, lv) in LEVEL_TABLE {
+        if kd.contains(k) {
+            return lv;
+        }
+    }
+    let n = name.trim();
+    if n.ends_with("시행령") {
+        2
+    } else if n.ends_with("시행규칙") {
+        3
+    } else if n.ends_with("조례") {
+        5
+    } else if n.ends_with("법") || n.ends_with("법률") {
+        1
+    } else {
+        4
+    }
+}
+
+fn is_hidden_span(n: Node) -> bool {
+    if !n.is_element() || !n.tag_name().name().eq_ignore_ascii_case("span") {
+        return false;
+    }
+    n.attribute("style").is_some_and(|st| {
+        let compact: String = st
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        compact.contains("display:none")
+    })
+}
+
+fn collect_elem_text(n: Node, out: &mut String) {
+    // 깊은 중첩은 `check_depth` 가 먼저 거부하므로(roxmltree 해석기 자체가 재귀다) 이 재귀는 1024 겹을 넘지 않는다.
+    for ch in n.children() {
+        if ch.is_text() {
+            if let Some(t) = ch.text() {
+                out.push_str(t);
+            }
+        } else if ch.is_element() {
+            if is_hidden_span(ch) {
+                out.push(' ');
+                continue;
+            }
+            let tag = ch.tag_name().name();
+            if tag.eq_ignore_ascii_case("br") {
+                out.push('\n');
+            } else if tag.eq_ignore_ascii_case("p")
+                || tag.eq_ignore_ascii_case("div")
+                || tag.eq_ignore_ascii_case("li")
+                || tag.eq_ignore_ascii_case("tr")
+            {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                collect_elem_text(ch, out);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            } else {
+                if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+                let before = out.len();
+                collect_elem_text(ch, out);
+                if out.len() > before && !out.ends_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+            }
+        }
+    }
+}
+
+fn elem_text(n: Node) -> String {
+    let mut out = String::new();
+    collect_elem_text(n, &mut out);
+    out
+}
+
+fn tag_text_joined(root: Node, tag: &str) -> String {
+    let mut parts = Vec::new();
+    for n in root.descendants() {
+        if n.is_element() && n.tag_name().name() == tag {
+            let t = elem_text(n);
+            if !t.trim().is_empty() {
+                parts.push(t);
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+fn first_tag_text(root: Node, tag: &str) -> String {
+    for n in root.descendants() {
+        if n.is_element() && n.tag_name().name() == tag {
+            let t = elem_text(n);
+            let s = t.trim();
+            if !s.is_empty() {
+                return s.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn child_text(parent: Node, tag: &str) -> String {
+    for ch in parent.children() {
+        if ch.is_element() && ch.tag_name().name() == tag {
+            return strip(&elem_text(ch)).to_string();
+        }
+    }
+    String::new()
+}
+
+fn cited_names(text: &str) -> BTreeSet<String> {
+    let r = rx();
+    let mut out = BTreeSet::new();
+    for caps in r.quoted_law.captures_iter(text) {
+        let nm = caps[1].trim();
+        if !nm.is_empty() {
+            out.insert(nm.to_string());
+        }
+    }
+    for caps in r.bare_law.captures_iter(text) {
+        let nm = caps[1].trim();
+        if !nm.is_empty() {
+            out.insert(nm.to_string());
+        }
+    }
+    out
+}
+
+fn make_section(sec_name: &str, paras: Vec<String>, num: i64, title: String, no_sem: bool) -> Art {
+    let code = sec_code(sec_name) * SEC + num;
+    let ps = paras
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| Para {
+            no: Int::Small((i + 1) as i64),
+            text,
+            items: vec![],
+            deleted: false,
+        })
+        .collect();
+    let art_text = if no_sem { title.clone() } else { String::new() };
+    Art {
+        code: Int::Small(code),
+        title,
+        text: art_text,
+        deleted: false,
+        paras: ps,
+        effective: Some(String::new()),
+        note_date: None,
+        note_detc: vec![],
+        fine_text: None,
+        no_sem,
+        own_name: None,
+    }
+}
+
+fn base_doc_law(path: &str, sha256: String, doc: &str) -> Law {
+    let file = Path::new(path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string());
+    Law {
+        file,
+        sha256,
+        id: String::new(),
+        name: String::new(),
+        kind: String::new(),
+        effective: String::new(),
+        prom_date: String::new(),
+        org: String::new(),
+        articles: vec![],
+        amendment: String::new(),
+        roundtrip_checked: 0,
+        roundtrip_ok: 0,
+        structure: "doc",
+        eff_clause: None,
+        addendum: String::new(),
+        addendum_date: String::new(),
+        base_date: String::new(),
+        add_signals: None,
+        annex_known: false,
+        annex_unsure: false,
+        annexes: vec![],
+        expiry: crate::expiry::Expiry::empty(),
+        context: false,
+        doc: Some(doc.to_string()),
+        doc_date: None,
+        reg_date: None,
+        old_version: None,
+        own_name: None,
+        level: None,
+        case_atom: None,
+        fams: None,
+        fam: None,
+        ratified: None,
+        doc_stats: None,
+        alias_text: None,
+        // 비법령 문서에는 법령 부칙이 없어 add_signals·eff_clause·expiry 검사가 빠진다. 조용히 빠지지 않게 표시를 남긴다 (#843).
+        skipped_checks: vec!["add_signals", "eff_clause", "expiry"],
+    }
+}
+
+fn first_nonempty_joined(root: Node, tags: &[&str]) -> String {
+    for &t in tags {
+        let v = tag_text_joined(root, t);
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    String::new()
+}
+
+/// 판결·결정·재결 블록에서 비규범 사건표/당사자 인적사항 헤더를 제거한다.
+fn has_pred_end(s: &str) -> bool {
+    let t = s.trim_end_matches([' ', '.', '"', '\'', '”', '’', '」', '』']);
+    t.ends_with('다') || t.ends_with('라') || t.ends_with('함') || t.ends_with('됨') || t.ends_with('음') || t.ends_with('임') || t.ends_with("사례")
+}
+
+fn clean_case_blocks(kind: &str, decc_clean: bool, raw_blocks: Vec<String>) -> Vec<String> {
+    let r = rx();
+    let mut out = Vec::with_capacity(raw_blocks.len());
+    for blk in raw_blocks {
+        let mut s = blk.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if decc_clean && r.decc_head_start.is_match(s) {
+            if let Some(m) = r.decc_result.find(s) {
+                s = s[m.end()..].trim();
+                if r.decc_head_start.is_match(s) {
+                    if let Some(m2) = r.decc_upper_org.find_iter(s).last() {
+                        s = s[m2.end()..].trim();
+                    }
+                }
+            } else if let Some(m) = r.decc_date_end.find(s) {
+                s = s[m.end()..].trim();
+            } else if !has_pred_end(s) {
+                continue;
+            }
+        }
+        if s.is_empty() {
+            continue;
+        }
+        if kind == "detc" {
+            if let Some(m) = r.detc_party_tail.find(s) {
+                let tail = s[m.start() + 1..].trim();
+                if !has_pred_end(tail) {
+                    s = s[..m.start() + 1].trim();
+                }
+            }
+        }
+        if s.is_empty() {
+            continue;
+        }
+        if (decc_clean || kind == "detc") && !has_pred_end(s) {
+            if r.case_party_head.is_match(s) || (r.case_addr_line.is_match(s) && s.split_whitespace().count() <= 20) {
+                continue;
+            }
+        }
+        out.push(s.to_string());
+    }
+    out
+}
+
+fn is_trty_heading(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.split_whitespace().count() > 12 {
+        return false;
+    }
+    if t.ends_with('.') || t.ends_with('。') || has_pred_end(t) || t.ends_with(" 것") {
+        return false;
+    }
+    true
+}
+
+fn parse_trty_items(pchunk: &str, it_matches: &[regex::Captures<'_>], r: &Rx) -> (String, Vec<Item>) {
+    let head = pchunk[..it_matches[0].get(0).unwrap().start()]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut its = Vec::new();
+    for k in 0..it_matches.len() {
+        let im = it_matches[k].get(0).unwrap();
+        let i_end = if k + 1 < it_matches.len() {
+            it_matches[k + 1].get(0).unwrap().start()
+        } else {
+            pchunk.len()
+        };
+        let ichunk = pchunk[im.end()..i_end].trim();
+        let sub_matches: Vec<_> = r.trty_sub.captures_iter(ichunk).collect();
+        let (itext, subs) = if sub_matches.is_empty() {
+            (ichunk.split_whitespace().collect::<Vec<_>>().join(" "), vec![])
+        } else {
+            let ihead = ichunk[..sub_matches[0].get(0).unwrap().start()]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut sbs = Vec::new();
+            for l in 0..sub_matches.len() {
+                let sm = sub_matches[l].get(0).unwrap();
+                let s_end = if l + 1 < sub_matches.len() {
+                    sub_matches[l + 1].get(0).unwrap().start()
+                } else {
+                    ichunk.len()
+                };
+                let stext = ichunk[sm.end()..s_end]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let sdel = crate::sub_deleted(&stext);
+                sbs.push(Sub { no: Int::Small((l + 1) as i64), text: stext, deleted: sdel });
+            }
+            (ihead, sbs)
+        };
+        let idel = crate::item_deleted(&itext);
+        its.push(Item {
+            no: Int::Small(((k + 1) as i64) * 1000),
+            text: itext,
+            subs,
+            deleted: idel,
+        });
+    }
+    (head, its)
+}
+
+fn first_any_tag_joined(root: Node, tags: &[&str]) -> String {
+    for &t in tags {
+        let s = tag_text_joined(root, t).trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    String::new()
+}
+
+fn has_meaningful_text(s: &str) -> bool {
+    s.chars().any(|c| c.is_alphanumeric() || ('가'..='힣').contains(&c))
+}
+
+fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
+    if kind.ends_with("CgmExpc") && root.tag_name().name() == "CgmExpc" {
+        return parse_list_catalog(kind, root, path, sha);
+    }
+    let spec = case_spec(kind)?;
+    let did = first_any_tag_joined(root, spec.id_tags);
+    if did.is_empty() {
+        return None;
+    }
+    let no = first_any_tag_joined(root, spec.no_tags);
+    let mut arts = Vec::new();
+    let mut st: BTreeMap<String, i64> = BTreeMap::new();
+    let mut seen_texts: BTreeSet<String> = BTreeSet::new();
+    let mut emitted_sec_codes: BTreeSet<i64> = BTreeSet::new();
+
+    for &(tags, sec_name) in spec.secs {
+        let mut chosen_blks = Vec::new();
+        for &tag in tags {
+            let raw = tag_text_joined(root, tag);
+            let t = plain_style(&plain(&raw));
+            if !has_meaningful_text(&t) {
+                continue;
+            }
+            let blks = clean_case_blocks(kind, spec.decc_clean, blocks(&t));
+            if !blks.is_empty() {
+                chosen_blks = blks;
+                break;
+            }
+        }
+        if !chosen_blks.is_empty() {
+            let sig = chosen_blks.join("\n");
+            if seen_texts.insert(sig) {
+                emitted_sec_codes.insert(sec_code(sec_name));
+                arts.push(make_section(sec_name, chosen_blks, 0, String::new(), false));
+            }
+        }
+    }
+    if let Some(whole_tag) = spec.whole {
+        if !emitted_sec_codes.contains(&sec_code("주문")) {
+            let full = plain(&tag_text_joined(root, whole_tag));
+            let j = jumun(&full);
+            if !j.is_empty() {
+                let jblks = clean_case_blocks(kind, spec.decc_clean, blocks(&j));
+                if !jblks.is_empty() {
+                    arts.push(make_section("주문", jblks, 0, String::new(), false));
+                }
+            } else if !full.trim().is_empty() {
+                *st.entry("noOrder".to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+    for &tag in spec.skip {
+        let present = if !tag_text_joined(root, tag).trim().is_empty() { 1 } else { 0 };
+        *st.entry(format!("skipped:{tag}")).or_insert(0) += present;
+    }
+
+    let said = arts
+        .iter()
+        .flat_map(|a| a.paras.iter().map(|p| p.text.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let refs = plain(
+        &spec
+            .extra
+            .iter()
+            .map(|t| tag_text_joined(root, t))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let mut names = cited_names(&said);
+    names.extend(cited_names(&refs));
+    let fams: Vec<String> = names
+        .into_iter()
+        .map(|n| family_key(&n))
+        .filter(|k| !k.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    if arts.is_empty() {
+        *st.entry("emptyBody".to_string()).or_insert(0) += 1;
+    }
+    let combined = format!("{said}\n{refs}");
+    let old_ver = rx().old_ver.is_match(&combined);
+    let dt = doc_date(&first_any_tag_joined(root, spec.date_tags));
+    let reg_dt = if dt.is_empty() && kind.ends_with("CgmExpc") {
+        let rd = doc_date(&first_any_tag_joined(root, &["등록일시", "등록일자"]));
+        if !rd.is_empty() {
+            *st.entry("regDateFallback".to_string()).or_insert(0) += 1;
+            Some(rd)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let org = spec
+        .org_tag
+        .map(|t| first_tag_text(root, t))
+        .unwrap_or_default();
+    let kname = kind_name(kind);
+    let display_no = if no.is_empty() { &did } else { &no };
+
+    let mut law = base_doc_law(path, sha, kind);
+    law.id = format!("{}{}", kind.to_uppercase(), did);
+    law.name = format!("{kname} {display_no}");
+    law.kind = kname.to_string();
+    law.org = org;
+    law.articles = arts;
+    law.doc_date = Some(dt);
+    law.reg_date = reg_dt;
+    law.old_version = Some(old_ver);
+    law.own_name = Some(String::new());
+    law.level = Some(CASE_LEVEL);
+    law.case_atom = Some(format!("사안: {kname} {no} ({did})"));
+    law.fams = Some(fams);
+    law.doc_stats = Some(st);
+    if refs.contains("이하") {
+        law.alias_text = Some(refs);
+    }
+    Some(law)
+}
+
+fn is_trty_section_heading_line(trimmed: &str) -> bool {
+    static BRACKET_RX: OnceLock<Regex> = OnceLock::new();
+    static KO_HEAD_RX: OnceLock<Regex> = OnceLock::new();
+    static EN_HEAD_RX: OnceLock<Regex> = OnceLock::new();
+    if trimmed.is_empty() || trimmed.len() > 120 {
+        return false;
+    }
+    let br = BRACKET_RX.get_or_init(|| {
+        Regex::new(r"^\[(?:부속서|의정서|부록|별첨|부칙)(?:[^\]]{0,40})\]$").unwrap()
+    });
+    if br.is_match(trimmed) {
+        return true;
+    }
+    // 문장 종결(다./한다./함.)로 끝나는 본문 줄은 부속서/별첨 표제가 아니다 (#631).
+    if trimmed.ends_with("다.") || trimmed.ends_with("함.") {
+        return false;
+    }
+    let ko = KO_HEAD_RX.get_or_init(|| {
+        Regex::new(
+            r"^(?:부속서|의정서|부록|별첨|부칙)(?:\s+(?:제\s*\d+\s*호|[0-9]+(?:[-.][0-9]+)?|[IVXivx]{1,6}|[A-Za-z]|[가-하])|\s*[0-9]+(?:[-.][0-9]+)?)?(?:\s*[:\-–—]\s*[^\n]{1,60})?$",
+        )
+        .unwrap()
+    });
+    if ko.is_match(trimmed) {
+        return true;
+    }
+    let en = EN_HEAD_RX.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:ANNEX|PROTOCOL|APPENDIX)(?:\s+(?:NO\.?\s*)?(?:[0-9]+(?:[-.][0-9]+)?|[IVX]{1,6}|[A-Z]))?(?:\s*[:\-–—]\s*[^\n]{1,60})?$",
+        )
+        .unwrap()
+    });
+    en.is_match(trimmed)
+}
+
+fn find_trty_section_marker(gap: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    for line in gap.split('\n') {
+        if is_trty_section_heading_line(line.trim()) {
+            return Some(offset);
+        }
+        offset += line.len() + 1;
+    }
+    None
+}
+
+fn parse_trty_articles(raw_body: &str) -> (Vec<Art>, bool) {
+    let r = rx();
+    let body = if let Some(start) = raw_body.find("[본문]") {
+        let rest = &raw_body[start + "[본문]".len()..];
+        if let Some(end) = rest.find("[/본문]") {
+            &rest[..end]
+        } else {
+            rest
+        }
+    } else {
+        raw_body
+    };
+    // (매칭 시작, 본문 시작, 최종 code, section_idx, 이전 조문 절단 끝)
+    let mut heads: Vec<(usize, usize, i64, i64, Option<usize>)> = Vec::new();
+    let mut section_idx: i64 = 0;
+    let mut prev_raw_code: i64 = 0;
+    for caps in r.trty_art.captures_iter(body) {
+        let m = caps.get(0).unwrap();
+        let main_n: i64 = caps[1].parse().unwrap_or(0);
+        let sub_n: i64 = caps.get(2).and_then(|g| g.as_str().parse().ok()).unwrap_or(0);
+        if main_n <= 0 {
+            continue;
+        }
+        let raw_code = main_n * 1000 + sub_n;
+        let mut prev_cut: Option<usize> = None;
+        if let Some(&(_, prev_end, _, _, _)) = heads.last() {
+            let gap = &body[prev_end..m.start()];
+            if let Some(rel) = find_trty_section_marker(gap) {
+                section_idx += 1;
+                prev_cut = Some(prev_end + rel);
+            } else if raw_code <= prev_raw_code {
+                continue;
+            }
+        }
+        prev_raw_code = raw_code;
+        let code = section_idx * 1_000_000 + raw_code;
+        if let Some(cut) = prev_cut {
+            if let Some(last) = heads.last_mut() {
+                last.4 = Some(cut);
+            }
+        }
+        heads.push((m.start(), m.end(), code, section_idx, None));
+    }
+    if heads.is_empty() {
+        return (vec![], false);
+    }
+    let mut arts = Vec::new();
+    let mut mains: Vec<i64> = Vec::new();
+    for i in 0..heads.len() {
+        let (_, start, code, sec, cut_end) = heads[i];
+        if sec == 0 && code % 1000 == 0 {
+            mains.push(code / 1000);
+        }
+        let next_start = if i + 1 < heads.len() { heads[i + 1].0 } else { body.len() };
+        let end = cut_end.map(|c| c.min(next_start)).unwrap_or(next_start);
+        let chunk = body[start..end].trim();
+        let mut paras = Vec::new();
+        let p_matches: Vec<_> = r.trty_para.captures_iter(chunk).collect();
+        if p_matches.is_empty() {
+            let mut lines = chunk.lines().map(str::trim).filter(|l| !l.is_empty());
+            let first = lines.next().unwrap_or("");
+            let rest_str = lines.collect::<Vec<_>>().join("\n");
+            let (title, body_part) = if !rest_str.is_empty() && is_trty_heading(first) {
+                (first.to_string(), rest_str)
+            } else if rest_str.is_empty() && is_trty_heading(first) {
+                (first.to_string(), String::new())
+            } else {
+                (String::new(), chunk.to_string())
+            };
+            let it_matches: Vec<_> = r.trty_item.captures_iter(&body_part).collect();
+            let (art_text, art_paras) = if it_matches.is_empty() {
+                (body_part.split_whitespace().collect::<Vec<_>>().join(" "), vec![])
+            } else {
+                let (head, its) = parse_trty_items(&body_part, &it_matches, r);
+                (String::new(), vec![Para { no: Int::Small(1), text: head, items: its, deleted: false }])
+            };
+            arts.push(Art {
+                code: Int::Small(code),
+                title,
+                text: art_text,
+                deleted: false,
+                paras: art_paras,
+                effective: Some(String::new()),
+                note_date: None,
+                note_detc: vec![],
+                fine_text: None,
+                no_sem: false,
+                own_name: None,
+            });
+        } else {
+            let lead = chunk[..p_matches[0].get(0).unwrap().start()]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let (art_title, art_text) = if is_trty_heading(&lead) {
+                (lead, String::new())
+            } else {
+                (String::new(), lead)
+            };
+            for j in 0..p_matches.len() {
+                let pc = &p_matches[j];
+                let pm = pc.get(0).unwrap();
+                let pno: i64 = pc[1].parse().unwrap_or((j + 1) as i64);
+                let p_end = if j + 1 < p_matches.len() {
+                    p_matches[j + 1].get(0).unwrap().start()
+                } else {
+                    chunk.len()
+                };
+                let pchunk = chunk[pm.end()..p_end].trim();
+                let it_matches: Vec<_> = r.trty_item.captures_iter(pchunk).collect();
+                let (ptext, items) = if it_matches.is_empty() {
+                    (pchunk.split_whitespace().collect::<Vec<_>>().join(" "), vec![])
+                } else {
+                    parse_trty_items(pchunk, &it_matches, r)
+                };
+                paras.push(Para {
+                    no: Int::Small(pno),
+                    text: ptext,
+                    items,
+                    deleted: false,
+                });
+            }
+            arts.push(Art {
+                code: Int::Small(code),
+                title: art_title,
+                text: art_text,
+                deleted: false,
+                paras,
+                effective: Some(String::new()),
+                note_date: None,
+                note_detc: vec![],
+                fine_text: None,
+                no_sem: false,
+                own_name: None,
+            });
+        }
+    }
+    let contiguous = mains.len() >= 3
+        && mains.iter().enumerate().all(|(i, &m)| m == (i as i64) + 1);
+    (arts, contiguous)
+}
+
+fn parse_trty(root: Node, path: &str, sha: String) -> Option<Law> {
+    let tid = {
+        let a = first_tag_text(root, "조약일련번호");
+        if a.is_empty() { first_tag_text(root, "조약ID") } else { a }
+    };
+    if tid.is_empty() {
+        return None;
+    }
+    let name = first_tag_text(root, "조약명_한글");
+    let no = first_tag_text(root, "조약번호");
+    let eff = doc_date(&first_tag_text(root, "발효일자"));
+    let rat_raw = first_tag_text(root, "국회비준동의여부").to_ascii_uppercase();
+    let ratified = if rat_raw == "Y" || rat_raw == "N" { rat_raw } else { String::new() };
+    let content = tag_text_joined(root, "조약내용");
+    let (parsed_arts, contiguous) = parse_trty_articles(&content);
+    let arts = if contiguous { parsed_arts } else { vec![] };
+
+    let mut st: BTreeMap<String, i64> = BTreeMap::new();
+    if !contiguous {
+        st.insert("noArticles".to_string(), 1);
+    }
+    let rat_key = if ratified.is_empty() { "unknown" } else { ratified.as_str() };
+    st.insert(format!("ratified:{rat_key}"), 1);
+
+    let mut law = base_doc_law(path, sha, "trty");
+    law.id = format!("TRTY{tid}");
+    law.name = if name.is_empty() { format!("조약 {no}") } else { name };
+    law.kind = "조약".to_string();
+    law.effective = eff.clone();
+    law.articles = arts;
+    law.doc_date = Some(eff);
+    law.old_version = Some(false);
+    law.level = Some(1);
+    law.fam = Some(format!("조약{tid}"));
+    law.ratified = Some(ratified);
+    law.doc_stats = Some(st);
+    Some(law)
+}
+
+fn vocabulary(texts: &[String]) -> HashMap<String, usize> {
+    let r = rx();
+    let mut out = HashMap::new();
+    for t in texts {
+        for line in t.split('\n') {
+            let ws: Vec<&str> = r.word.find_iter(line).map(|m| m.as_str()).collect();
+            if ws.len() >= 3 {
+                for &w in &ws[1..ws.len() - 1] {
+                    *out.entry(w.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn join_wrapped(lines: &[&str], vocab: &HashMap<String, usize>) -> String {
+    let r = rx();
+    let mut out = lines[0].trim().to_string();
+    for &ln in &lines[1..] {
+        let ln = ln.trim();
+        let glue = match (r.word_end.find(&out), r.word_start.find(ln)) {
+            (Some(a), Some(b)) => {
+                let mut joined = String::with_capacity(a.as_str().len() + b.as_str().len());
+                joined.push_str(a.as_str());
+                joined.push_str(b.as_str());
+                vocab.contains_key(&joined)
+            }
+            _ => false,
+        };
+        if !glue {
+            out.push(' ');
+        }
+        out.push_str(ln);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn annex_blocks(text: &str, vocab: &HashMap<String, usize>, st: &mut BTreeMap<String, i64>) -> Vec<String> {
+    let r = rx();
+    let mut cur: Vec<&str> = Vec::new();
+    let mut out = Vec::new();
+    let flush = |cur: &mut Vec<&str>, out: &mut Vec<String>, st: &mut BTreeMap<String, i64>| {
+        if !cur.is_empty() {
+            let joined = join_wrapped(cur, vocab);
+            let unmark = r.mark.replace(&joined, "");
+            let fixed = r.split_branch.replace_all(&unmark, "$1$2");
+            if r.sent.is_match(&fixed) {
+                out.push(fixed.into_owned());
+            } else {
+                *st.entry("notSentence".to_string()).or_insert(0) += 1;
+            }
+            cur.clear();
+        }
+    };
+    for line in text.split('\n') {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if r.table.is_match(line) {
+            flush(&mut cur, &mut out, st);
+            *st.entry("tableLines".to_string()).or_insert(0) += 1;
+            continue;
+        }
+        if r.block.is_match(line) {
+            flush(&mut cur, &mut out, st);
+        }
+        cur.push(line);
+        if r.sent_end.is_match(line) {
+            flush(&mut cur, &mut out, st);
+        }
+    }
+    flush(&mut cur, &mut out, st);
+    out
+}
+
+fn parse_annex(doc: &str, root: Node, path: &str, sha: String) -> Option<Law> {
+    if (doc == "admbyl" && root.tag_name().name() == "admRulBylSearch")
+        || (matches!(doc, "ordinbyl" | "licbyl") && root.tag_name().name() == "licBylSearch")
+    {
+        return parse_list_catalog(doc, root, path, sha);
+    }
+    let (lid, name, kind, eff, org, prefix, forced_level) = match doc {
+        "admbyl" => {
+            let id = {
+                let a = first_tag_text(root, "행정규칙ID");
+                if a.is_empty() { first_tag_text(root, "행정규칙일련번호") } else { a }
+            };
+            let nm = first_tag_text(root, "행정규칙명");
+            let kd = first_tag_text(root, "행정규칙종류");
+            let ef = {
+                let a = first_tag_text(root, "시행일자");
+                if a.is_empty() { first_tag_text(root, "발령일자") } else { a }
+            };
+            let og = first_tag_text(root, "소관부처명");
+            (id, nm, kd, doc_date(&ef), og, "ADMBYL", Some(4))
+        }
+        "ordinbyl" => {
+            let id = {
+                let a = first_tag_text(root, "자치법규ID");
+                if a.is_empty() { first_tag_text(root, "자치법규일련번호") } else { a }
+            };
+            let nm = first_tag_text(root, "자치법규명");
+            let kd = first_tag_text(root, "자치법규종류");
+            let ef = first_tag_text(root, "시행일자");
+            let og = first_tag_text(root, "지자체기관명");
+            (id, nm, kd, doc_date(&ef), og, "ORDINBYL", None)
+        }
+        _ => {
+            let id = first_tag_text(root, "법령ID");
+            let nm = first_tag_text(root, "법령명_한글");
+            let kd = first_tag_text(root, "법종구분");
+            let ef = doc_date(&first_tag_text(root, "시행일자"));
+            (id, nm, kd, ef, String::new(), "BYL", None)
+        }
+    };
+    if lid.is_empty() || name.is_empty() {
+        return None;
+    }
+    let units: Vec<Node> = root
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "별표단위")
+        .collect();
+    if units.is_empty() {
+        return None;
+    }
+    let mut texts: Vec<String> = units.iter().map(|&u| child_text(u, "별표내용")).collect();
+    let mut vocab_src = texts.clone();
+    for tag in ["조문내용", "항내용", "호내용", "목내용"] {
+        for n in root.descendants() {
+            if n.is_element() && n.tag_name().name() == tag {
+                if let Some(t) = n.text() {
+                    if !t.is_empty() {
+                        vocab_src.push(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let vocab = vocabulary(&vocab_src);
+    let mut arts = Vec::new();
+    let mut st: BTreeMap<String, i64> = BTreeMap::new();
+    let mut used_codes: BTreeSet<i64> = BTreeSet::new();
+    for (idx, (u, t)) in units.into_iter().zip(texts.drain(..)).enumerate() {
+        let sec = match child_text(u, "별표구분").as_str() {
+            "별표" => "별표",
+            "서식" | "별지" => "서식",
+            _ => "부록",
+        };
+        *st.entry(sec.to_string()).or_insert(0) += 1;
+        let bs = annex_blocks(&t, &vocab, &mut st);
+        let bno = child_text(u, "별표번호");
+        let bsub = child_text(u, "별표가지번호");
+        let mut num = artnum(if bno.is_empty() { "0" } else { &bno }, &bsub)
+            .ok()
+            .and_then(|v| match v {
+                Int::Small(x) => Some(x),
+                Int::Big(_) => None,
+            })
+            .unwrap_or(0);
+        let base_code = sec_code(sec) * SEC;
+        if !used_codes.insert(base_code + num) {
+            num = (idx as i64 + 1) * 1000 + (num % 1000);
+            while !used_codes.insert(base_code + num) {
+                num += 1;
+            }
+        }
+        let title = child_text(u, "별표제목");
+        arts.push(make_section(sec, bs, num, title, true));
+    }
+
+    let lv = forced_level.unwrap_or_else(|| level_of(&kind, &name));
+    let mut law = base_doc_law(path, sha, doc);
+    law.id = format!("{prefix}{lid}");
+    law.name = format!("{name} 별표·서식");
+    law.kind = kind;
+    law.effective = eff.clone();
+    let mut fk = family_key(&name);
+    if !org.is_empty() {
+        fk = format!("{fk}@{org}");
+    }
+    law.org = org;
+    law.articles = arts;
+    law.doc_date = Some(eff);
+    law.old_version = Some(false);
+    law.own_name = Some(name.clone());
+    law.level = Some(lv);
+    law.fam = Some(fk);
+    law.doc_stats = Some(st);
+    Some(law)
+}
+
+fn file_stem_str(path: &str) -> String {
+    Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "item".to_string())
+}
+
+fn first_child_tag_text(parent: Node, tags: &[&str]) -> String {
+    for &t in tags {
+        let v = child_text(parent, t);
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    String::new()
+}
+
+fn parse_statute_doc(doc: &str, path: &str) -> Result<(Option<Law>, crate::Repairs), crate::ParseFailure> {
+    let parsed = crate::parse_law_xml_report(path, false, None, false)?;
+    let repairs = parsed.repairs;
+    let mut law = parsed.law;
+    if law.id.is_empty() {
+        return Ok((None, repairs));
+    }
+    let stem = file_stem_str(path);
+    let prefix = doc.to_ascii_uppercase();
+    if doc == "eflaw_history" {
+        law.id = format!("{prefix}_{stem}");
+    } else if matches!(doc, "eflaw_upcoming" | "eflaw_current")
+        && !stem.is_empty()
+        && stem != law.id
+    {
+        let orig = law.id.clone();
+        law.id = format!("{prefix}_{orig}_{stem}");
+    } else {
+        let orig = law.id.clone();
+        law.id = format!("{prefix}_{orig}");
+    }
+    let dt = doc_date(&law.effective);
+    let lv = level_of(&law.kind, &law.name);
+    let mut fk = family_key(&law.name);
+    if !law.org.is_empty() {
+        fk = format!("{fk}@{}", law.org);
+    }
+    let mut st = BTreeMap::new();
+    st.insert("articles".to_string(), law.articles.len() as i64);
+    law.doc = Some(doc.to_string());
+    law.doc_date = Some(dt);
+    law.old_version = Some(doc == "eflaw_history");
+    law.level = Some(lv);
+    law.fam = Some(fk);
+    law.doc_stats = Some(st);
+    Ok((Some(law), repairs))
+}
+
+fn parse_elaw(root: Node, path: &str, sha: String) -> Option<Law> {
+    let inf = root
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "InfSection")?;
+    let ls_id = child_text(inf, "lsId");
+    if ls_id.is_empty() {
+        return None;
+    }
+    let name = {
+        let a = child_text(inf, "lsNmEng");
+        if a.is_empty() { format!("elaw {ls_id}") } else { a }
+    };
+    let eff = doc_date(&child_text(inf, "ancYd"));
+    let mut arts = Vec::new();
+    let mut used_codes: BTreeSet<i64> = BTreeSet::new();
+    if let Some(jo_sec) = root
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "JoSection")
+    {
+        for (idx, jo) in jo_sec
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "Jo")
+            .enumerate()
+        {
+            let jno = child_text(jo, "joNo");
+            let jbr = child_text(jo, "joBrNo");
+            let mut code = artnum(&jno, &jbr)
+                .ok()
+                .and_then(|v| match v {
+                    Int::Small(x) => Some(x),
+                    Int::Big(_) => None,
+                })
+                .unwrap_or(0);
+            if code <= 0 || !used_codes.insert(code) {
+                code = (idx as i64 + 1) * 1000;
+                while !used_codes.insert(code) {
+                    code += 1;
+                }
+            }
+            let title = child_text(jo, "joTtl");
+            let cts = plain(&child_text(jo, "joCts"))
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            arts.push(Art {
+                code: Int::Small(code),
+                title,
+                text: cts,
+                deleted: false,
+                paras: vec![],
+                effective: Some(eff.clone()),
+                note_date: None,
+                note_detc: vec![],
+                fine_text: None,
+                no_sem: true,
+                own_name: None,
+            });
+        }
+    }
+    let addenda_cnt = root
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "ArSection")
+        .map(|s| s.children().filter(|n| n.is_element()).count() as i64)
+        .unwrap_or(0);
+    let annexes_cnt = root
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "BylSection")
+        .map(|s| s.children().filter(|n| n.is_element()).count() as i64)
+        .unwrap_or(0);
+    let mut st = BTreeMap::new();
+    st.insert("articles".to_string(), arts.len() as i64);
+    st.insert("addenda".to_string(), addenda_cnt);
+    st.insert("annexes".to_string(), annexes_cnt);
+
+    let mut law = base_doc_law(path, sha, "elaw");
+    law.id = format!("ELAW{ls_id}");
+    law.name = name;
+    law.kind = "영문법령".to_string();
+    law.effective = eff.clone();
+    law.articles = arts;
+    law.doc_date = Some(eff);
+    law.old_version = Some(false);
+    law.level = Some(1);
+    law.fam = Some(format!("elaw{ls_id}"));
+    law.doc_stats = Some(st);
+    Some(law)
+}
+
+fn push_rel_art(arts: &mut Vec<Art>, sec_name: &str, num: &mut i64, title: String, lines: Vec<String>) {
+    push_rel_art_own(arts, sec_name, num, title, lines, None);
+}
+
+fn push_rel_art_own(
+    arts: &mut Vec<Art>,
+    sec_name: &str,
+    num: &mut i64,
+    title: String,
+    lines: Vec<String>,
+    own_name: Option<String>,
+) {
+    *num += 1;
+    let body: Vec<String> = lines
+        .into_iter()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut art = make_section(sec_name, body, *num, title, true);
+    art.own_name = own_name.filter(|s| !s.is_empty());
+    arts.push(art);
+}
+
+fn parse_relation(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
+    let stem = file_stem_str(path);
+    let mut arts = Vec::new();
+    let mut st = BTreeMap::new();
+    let mut fam_names: BTreeSet<String> = BTreeSet::new();
+    let mut num = 0i64;
+    let mut doc_own_name: Option<String> = None;
+    let (raw_id, name, law_kind, eff) = match kind {
+        "oldAndNew" | "admrulOldAndNew" => {
+            let new_info = root
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "신조문_기본정보");
+            let old_info = root
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "구조문_기본정보");
+            let info = new_info.or(old_info);
+            let id = info
+                .map(|n| first_child_tag_text(n, &["법령ID", "행정규칙ID", "법령일련번호", "행정규칙일련번호"]))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| stem.clone());
+            let raw_nm = info
+                .map(|n| first_child_tag_text(n, &["법령명", "행정규칙명"]))
+                .filter(|s| !s.is_empty());
+            if let Some(ref on) = raw_nm {
+                doc_own_name = Some(on.clone());
+            }
+            let nm = raw_nm.unwrap_or_else(|| format!("{} {}", kind_name(kind), stem));
+            let kd = info
+                .map(|n| first_child_tag_text(n, &["법종구분", "행정규칙종류"]))
+                .unwrap_or_default();
+            let ef = doc_date(
+                &info
+                    .map(|n| first_child_tag_text(n, &["시행일자", "발령일자", "공포일자"]))
+                    .unwrap_or_default(),
+            );
+            if !nm.is_empty() {
+                fam_names.insert(nm.clone());
+            }
+            let mut old_n = 0i64;
+            if let Some(ol) = root
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "구조문목록")
+            {
+                for jo in ol.children().filter(|n| n.is_element() && n.tag_name().name() == "조문") {
+                    if let Some(t) = jo.text() {
+                        let c = plain(t);
+                        if !c.trim().is_empty() {
+                            old_n += 1;
+                            push_rel_art(&mut arts, "구조문", &mut num, String::new(), vec![c]);
+                        }
+                    }
+                }
+            }
+            let mut new_n = 0i64;
+            if let Some(nl) = root
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "신조문목록")
+            {
+                for jo in nl.children().filter(|n| n.is_element() && n.tag_name().name() == "조문") {
+                    if let Some(t) = jo.text() {
+                        let c = plain(t);
+                        if !c.trim().is_empty() {
+                            new_n += 1;
+                            push_rel_art(&mut arts, "신조문", &mut num, String::new(), vec![c]);
+                        }
+                    }
+                }
+            }
+            st.insert("old_articles".to_string(), old_n);
+            st.insert("new_articles".to_string(), new_n);
+            (id, format!("{nm} {}", kind_name(kind)), kd, ef)
+        }
+        "thdCmp_cite" | "thdCmp_deleg" => {
+            let info = root
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "기본정보");
+            let id = info
+                .map(|n| first_child_tag_text(n, &["법령ID", "법령일련번호"]))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| stem.clone());
+            let raw_nm = info
+                .map(|n| first_child_tag_text(n, &["법령명"]))
+                .filter(|s| !s.is_empty());
+            let base_law_nm = info
+                .map(|n| first_child_tag_text(n, &["기준법령명", "법령명"]))
+                .filter(|s| !s.is_empty());
+            let decree_nm = info
+                .map(|n| first_child_tag_text(n, &["시행령명"]))
+                .filter(|s| !s.is_empty());
+            let rule_nm = info
+                .map(|n| first_child_tag_text(n, &["시행규칙명"]))
+                .filter(|s| !s.is_empty());
+            doc_own_name = raw_nm.clone().or_else(|| base_law_nm.clone());
+            let nm = raw_nm.unwrap_or_else(|| format!("{} {}", kind_name(kind), stem));
+            let kd = info
+                .map(|n| first_child_tag_text(n, &["법종구분"]))
+                .unwrap_or_default();
+            let ef = doc_date(
+                &info
+                    .map(|n| first_child_tag_text(n, &["시행일자", "공포일자"]))
+                    .unwrap_or_default(),
+            );
+            for t in ["법령명", "시행령명", "시행규칙명", "기준법령명"] {
+                let v = tag_text_joined(root, t);
+                for ln in v.lines() {
+                    let s = ln.trim();
+                    if !s.is_empty() {
+                        fam_names.insert(s.to_string());
+                    }
+                }
+            }
+            let box_tag = if kind == "thdCmp_cite" {
+                "인용조문삼단비교"
+            } else {
+                "위임조문삼단비교"
+            };
+            let mut cnt = 0i64;
+            if let Some(bx) = root
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == box_tag)
+            {
+                let mut seen_typed = false;
+                for item in bx.descendants().filter(|n| n.is_element()) {
+                    let own = match item.tag_name().name() {
+                        "법률조문" => base_law_nm.clone().or_else(|| doc_own_name.clone()),
+                        "시행령조문" => decree_nm.clone().or_else(|| doc_own_name.clone()),
+                        "시행규칙조문" => rule_nm.clone().or_else(|| doc_own_name.clone()),
+                        _ => continue,
+                    };
+                    seen_typed = true;
+                    let jno = child_text(item, "조번호");
+                    let jttl = child_text(item, "조제목");
+                    let jcts = plain(&child_text(item, "조내용"));
+                    if !jcts.trim().is_empty() {
+                        cnt += 1;
+                        let title = if !jttl.is_empty() { jttl } else { jno };
+                        push_rel_art_own(&mut arts, "삼단비교", &mut num, title, vec![jcts], own);
+                    }
+                }
+                if !seen_typed {
+                    for item in bx.children().filter(|n| n.is_element()) {
+                        let jno = child_text(item, "조번호");
+                        let jttl = child_text(item, "조제목");
+                        let jcts = plain(&child_text(item, "조내용"));
+                        if !jcts.trim().is_empty() {
+                            cnt += 1;
+                            let title = if !jttl.is_empty() { jttl } else { jno };
+                            push_rel_art_own(
+                                &mut arts,
+                                "삼단비교",
+                                &mut num,
+                                title,
+                                vec![jcts],
+                                doc_own_name.clone(),
+                            );
+                        }
+                    }
+                }
+            }
+            st.insert("articles".to_string(), cnt);
+            (id, format!("{nm} {}", kind_name(kind)), kd, ef)
+        }
+        "lsDelegated" => {
+            let info = root.descendants().find(|n| n.is_element() && n.tag_name().name() == "법령정보");
+            let id = info
+                .map(|n| first_child_tag_text(n, &["법령ID", "법령일련번호"]))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| stem.clone());
+            let raw_nm = info
+                .map(|n| first_child_tag_text(n, &["법령명"]))
+                .filter(|s| !s.is_empty());
+            if let Some(ref on) = raw_nm {
+                doc_own_name = Some(on.clone());
+            }
+            let nm = raw_nm.unwrap_or_else(|| format!("{} {}", kind_name(kind), stem));
+            let ef = doc_date(
+                &info
+                    .map(|n| first_child_tag_text(n, &["시행일자", "공포일자"]))
+                    .unwrap_or_default(),
+            );
+            if !nm.is_empty() {
+                fam_names.insert(nm.clone());
+            }
+            let mut cnt = 0i64;
+            for w in root
+                .descendants()
+                .filter(|n| n.is_element() && n.tag_name().name() == "위임조문정보")
+            {
+                let jno = first_tag_text(w, "조문번호");
+                let jttl = first_tag_text(w, "조문제목");
+                let mut lines = Vec::new();
+                for wi in w.children().filter(|n| n.is_element() && n.tag_name().name() == "위임정보") {
+                    let gubun = child_text(wi, "위임구분");
+                    let target = first_child_tag_text(
+                        wi,
+                        &["위임법령제목", "위임자치법규제목", "위임행정규칙제목"],
+                    );
+                    if !target.is_empty() {
+                        fam_names.insert(target.clone());
+                    }
+                    let line_txt = first_tag_text(wi, "라인텍스트");
+                    let jhm = first_tag_text(wi, "조항호목");
+                    let desc = [gubun, target, jhm, line_txt]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !desc.is_empty() {
+                        cnt += 1;
+                        lines.push(desc);
+                    }
+                }
+                if !lines.is_empty() {
+                    let title = if !jttl.is_empty() { jttl } else { format!("제{jno}조") };
+                    push_rel_art(&mut arts, "위임정보", &mut num, title, lines);
+                }
+            }
+            st.insert("delegation_links".to_string(), cnt);
+            (id, format!("{nm} 위임법령"), String::new(), ef)
+        }
+        "lsRlt" => {
+            let id = {
+                let a = first_tag_text(root, "기준법령ID");
+                if a.is_empty() { stem.clone() } else { a }
+            };
+            let nm = {
+                let a = first_tag_text(root, "기준법령명");
+                if a.is_empty() { format!("{} {}", kind_name(kind), stem) } else { a }
+            };
+            if !nm.is_empty() {
+                fam_names.insert(nm.clone());
+            }
+            let mut cnt = 0i64;
+            for rlt in root
+                .descendants()
+                .filter(|n| n.is_element() && n.tag_name().name() == "관련법령")
+            {
+                let rname = child_text(rlt, "관련법령명");
+                let rrel = child_text(rlt, "법령간관계");
+                let rid = child_text(rlt, "관련법령ID");
+                if !rname.is_empty() {
+                    fam_names.insert(rname.clone());
+                    cnt += 1;
+                    let line = format!("{rrel}: {rname} ({rid})");
+                    push_rel_art(&mut arts, "관련법령", &mut num, rname, vec![line]);
+                }
+            }
+            st.insert("related_laws".to_string(), cnt);
+            (id, format!("{nm} 관련법령"), String::new(), String::new())
+        }
+        "lsStmd" => {
+            let info = root
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "기본정보");
+            let id = info
+                .map(|n| first_child_tag_text(n, &["법령ID", "법령일련번호"]))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| stem.clone());
+            let nm = info
+                .map(|n| first_child_tag_text(n, &["법령명"]))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{} {}", kind_name(kind), stem));
+            let kd = info
+                .map(|n| first_child_tag_text(n, &["법종구분"]))
+                .unwrap_or_default();
+            let ef = doc_date(
+                &info
+                    .map(|n| first_child_tag_text(n, &["시행일자", "공포일자"]))
+                    .unwrap_or_default(),
+            );
+            let mut cnt = 0i64;
+            for sec in ["상하위법", "관련법령"] {
+                if let Some(bx) = root.children().find(|n| n.is_element() && n.tag_name().name() == sec) {
+                    for sub in bx.descendants().filter(|n| n.is_element() && n.tag_name().name() == "기본정보") {
+                        let snm = first_child_tag_text(sub, &["법령명", "자치법규명", "행정규칙명"]);
+                        let skd = first_child_tag_text(sub, &["법종구분", "자치법규종류", "행정규칙종류"]);
+                        let sid = first_child_tag_text(sub, &["법령ID", "자치법규ID", "행정규칙ID"]);
+                        if !snm.is_empty() {
+                            fam_names.insert(snm.clone());
+                            cnt += 1;
+                            let line = format!("{skd} {snm} ({sid})");
+                            push_rel_art(&mut arts, "체계도", &mut num, snm, vec![line]);
+                        }
+                    }
+                }
+            }
+            st.insert("hierarchy_nodes".to_string(), cnt);
+            (id, format!("{nm} 체계도"), kd, ef)
+        }
+        _ => return None,
+    };
+
+    let fams: Vec<String> = fam_names
+        .into_iter()
+        .map(|n| family_key(&n))
+        .filter(|k| !k.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let lv = if law_kind.is_empty() { 4 } else { level_of(&law_kind, &name) };
+    let mut law = base_doc_law(path, sha, kind);
+    law.id = format!("{}_{}", kind.to_ascii_uppercase(), raw_id);
+    law.name = name;
+    law.kind = if law_kind.is_empty() { kind_name(kind).to_string() } else { law_kind };
+    law.effective = eff.clone();
+    law.articles = arts;
+    law.doc_date = Some(eff);
+    law.old_version = Some(false);
+    law.own_name = doc_own_name;
+    law.level = Some(lv);
+    law.fams = Some(fams);
+    law.doc_stats = Some(st);
+    Some(law)
+}
+
+fn parse_term(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
+    let stem = file_stem_str(path);
+    let mut arts = Vec::new();
+    let mut st = BTreeMap::new();
+    let mut fam_names: BTreeSet<String> = BTreeSet::new();
+    let mut num = 0i64;
+    let mut title_name = String::new();
+
+    match kind {
+        "lstrm" => {
+            let mut cur_id = String::new();
+            let mut cur_name = String::new();
+            let mut cur_src = String::new();
+            let mut cur_def = String::new();
+            let flush = |arts: &mut Vec<Art>,
+                         num: &mut i64,
+                         fam_names: &mut BTreeSet<String>,
+                         title_name: &mut String,
+                         id: &str,
+                         nm: &str,
+                         src: &str,
+                         def: &str| {
+                if id.is_empty() && nm.is_empty() && def.is_empty() {
+                    return;
+                }
+                if title_name.is_empty() && !nm.is_empty() {
+                    *title_name = nm.to_string();
+                }
+                let own = if !src.is_empty() {
+                    let base_src = src.split('[').next().unwrap_or("").trim();
+                    if !base_src.is_empty() {
+                        fam_names.insert(base_src.to_string());
+                        Some(base_src.to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let clean_def = plain_style(&plain(def));
+                let mut lines = Vec::new();
+                if !clean_def.trim().is_empty() {
+                    lines.push(clean_def);
+                } else if !src.trim().is_empty() {
+                    lines.push(src.trim().to_string());
+                }
+                push_rel_art_own(arts, "용어정의", num, nm.to_string(), lines, own);
+            };
+            for ch in root.children().filter(|n| n.is_element()) {
+                let tag = ch.tag_name().name();
+                let txt = ch.text().map(strip).unwrap_or("").to_string();
+                if tag == "법령용어일련번호" {
+                    flush(
+                        &mut arts,
+                        &mut num,
+                        &mut fam_names,
+                        &mut title_name,
+                        &cur_id,
+                        &cur_name,
+                        &cur_src,
+                        &cur_def,
+                    );
+                    cur_id = txt;
+                    cur_name.clear();
+                    cur_src.clear();
+                    cur_def.clear();
+                } else if tag == "법령용어명_한글" {
+                    cur_name = txt;
+                } else if tag == "출처" {
+                    cur_src = txt;
+                } else if tag == "법령용어정의" {
+                    cur_def = txt;
+                }
+            }
+            flush(
+                &mut arts,
+                &mut num,
+                &mut fam_names,
+                &mut title_name,
+                &cur_id,
+                &cur_name,
+                &cur_src,
+                &cur_def,
+            );
+            st.insert("definitions".to_string(), num);
+        }
+        "lstrmRlt" | "dlytrmRlt" => {
+            let main_tag = if kind == "lstrmRlt" { "법령용어" } else { "일상용어" };
+            let name_tag = if kind == "lstrmRlt" { "법령용어명" } else { "일상용어명" };
+            let rel_name_tag = if kind == "lstrmRlt" { "일상용어명" } else { "법령용어명" };
+            let mut cnt = 0i64;
+            for item in root.children().filter(|n| n.is_element() && n.tag_name().name() == main_tag) {
+                let nm = child_text(item, name_tag);
+                if title_name.is_empty() && !nm.is_empty() {
+                    title_name = nm.clone();
+                }
+                let mut lines = Vec::new();
+                for rlt in item.children().filter(|n| n.is_element() && n.tag_name().name() == "연계용어") {
+                    let rn = child_text(rlt, rel_name_tag);
+                    let rr = child_text(rlt, "용어관계");
+                    if !rn.is_empty() {
+                        cnt += 1;
+                        lines.push(if rr.is_empty() { rn } else { format!("{rr}: {rn}") });
+                    }
+                }
+                if !lines.is_empty() || !nm.is_empty() {
+                    push_rel_art(&mut arts, "용어연계", &mut num, nm, lines);
+                }
+            }
+            st.insert("relations".to_string(), cnt);
+        }
+        "lstrmRltJo" => {
+            let mut cnt = 0i64;
+            for item in root.children().filter(|n| n.is_element() && n.tag_name().name() == "법령용어") {
+                let nm = child_text(item, "법령용어명");
+                if title_name.is_empty() && !nm.is_empty() {
+                    title_name = nm.clone();
+                }
+                for lf in item.children().filter(|n| n.is_element() && n.tag_name().name() == "연계법령") {
+                    let lnm = child_text(lf, "법령명");
+                    let jno = child_text(lf, "조번호");
+                    let jbr = child_text(lf, "조가지번호");
+                    let jcts = plain(&child_text(lf, "조문내용"));
+                    if !lnm.is_empty() {
+                        fam_names.insert(lnm.clone());
+                    }
+                    cnt += 1;
+                    let ttl = format!("{lnm} 제{jno}조{}", if jbr != "00" && !jbr.is_empty() { format!("의{jbr}") } else { String::new() });
+                    let lines = if jcts.trim().is_empty() { vec![ttl.clone()] } else { vec![jcts] };
+                    let own = (!lnm.is_empty()).then_some(lnm);
+                    push_rel_art_own(&mut arts, "용어연계", &mut num, ttl, lines, own);
+                }
+            }
+            st.insert("linked_articles".to_string(), cnt);
+        }
+        _ => return None,
+    }
+
+    if arts.is_empty() {
+        return None;
+    }
+    let fams: Vec<String> = fam_names
+        .into_iter()
+        .map(|n| family_key(&n))
+        .filter(|k| !k.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut law = base_doc_law(path, sha, kind);
+    law.id = format!("{}_{}", kind.to_ascii_uppercase(), stem);
+    law.name = if title_name.is_empty() {
+        format!("{} {stem}", kind_name(kind))
+    } else {
+        format!("{} {title_name}", kind_name(kind))
+    };
+    law.kind = kind_name(kind).to_string();
+    law.articles = arts;
+    law.doc_date = Some(String::new());
+    law.old_version = Some(false);
+    law.level = Some(CASE_LEVEL);
+    law.fams = Some(fams);
+    law.doc_stats = Some(st);
+    Some(law)
+}
+
+fn is_search_list_root(kind: &str, root: Node) -> bool {
+    let rname = root.tag_name().name();
+    if rname.ends_with("Search") || (kind.ends_with("CgmExpc") && rname == "CgmExpc") {
+        return true;
+    }
+    let has_total = root
+        .children()
+        .any(|n| n.is_element() && matches!(n.tag_name().name(), "totalCnt" | "검색결과개수"));
+    let has_page = root
+        .children()
+        .any(|n| n.is_element() && n.tag_name().name() == "page");
+    has_total && has_page
+}
+
+fn parse_list_catalog(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
+    let stem = file_stem_str(path);
+    let item_tag = match kind {
+        "oneview" => "item",
+        "lstrmAI" => "법령용어",
+        "dlytrm" => "일상용어",
+        "admbyl" => "admrulbyl",
+        "ordinbyl" => "ordinbyl",
+        "licbyl" => "licbyl",
+        k if k.ends_with("CgmExpc") => "cgmExpc",
+        _ => "law",
+    };
+    let mut items: Vec<Node> = root
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == item_tag)
+        .collect();
+    if items.is_empty() {
+        // 40여 종 보조 문서(list/*.xml)의 일반 반복 레코드 노드 자동 탐지 (#537)
+        items = root
+            .children()
+            .filter(|n| {
+                n.is_element()
+                    && !matches!(
+                        n.tag_name().name(),
+                        "target"
+                            | "키워드"
+                            | "section"
+                            | "totalCnt"
+                            | "검색결과개수"
+                            | "page"
+                            | "numOfRows"
+                            | "resultCode"
+                            | "resultMsg"
+                    )
+                    && n.children().any(|c| c.is_element())
+            })
+            .collect();
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let mut arts = Vec::with_capacity(items.len());
+    let mut fam_names: BTreeSet<String> = BTreeSet::new();
+    let mut num = 0i64;
+    for item in &items {
+        let title = first_child_tag_text(
+            *item,
+            &[
+                "법령명한글",
+                "자치법규명",
+                "법령명",
+                "안건명",
+                "사건명",
+                "의결명",
+                "결정명",
+                "조약명_한글",
+                "조약명",
+                "법령명영문",
+                "별표명",
+                "법령용어명",
+                "일상용어명",
+                "제목",
+                "구분명",
+            ],
+        );
+        let sub = first_child_tag_text(
+            *item,
+            &[
+                "조문제목",
+                "법령약칭명",
+                "안건번호",
+                "사건번호",
+                "의결번호",
+                "결정번호",
+                "조약번호",
+                "관련행정규칙명",
+                "관련자치법규명",
+                "관련법령명",
+                "선고일자",
+                "의결일자",
+                "회신일자",
+                "일련번호",
+                "삭제일자",
+                "제공건수",
+                "출처",
+                "동음이의어존재여부",
+            ],
+        );
+        let own = if matches!(kind, "admbyl" | "ordinbyl" | "licbyl") {
+            let rel = first_child_tag_text(*item, &["관련행정규칙명", "관련자치법규명", "관련법령명"]);
+            if !rel.is_empty() {
+                fam_names.insert(rel.clone());
+                Some(rel)
+            } else {
+                None
+            }
+        } else if matches!(
+            kind,
+            "drlaw" | "lnkLs" | "lnkOrd" | "lsAbrv" | "oneview"
+        ) || kind.ends_with("CgmExpc")
+        {
+            let fname = first_child_tag_text(*item, &["법령명한글", "자치법규명", "법령명"]);
+            if !fname.is_empty() {
+                fam_names.insert(fname.clone());
+                Some(fname)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let line = if !sub.is_empty() && sub != title {
+            format!("{title} ({sub})")
+        } else {
+            title.clone()
+        };
+        push_rel_art_own(&mut arts, "목록", &mut num, title, vec![line], own);
+    }
+    let mut st = BTreeMap::new();
+    st.insert("entries".to_string(), items.len() as i64);
+    let page = first_tag_text(root, "page");
+    let label = if page.is_empty() { stem.clone() } else { format!("p{page}") };
+    let fams: Vec<String> = fam_names
+        .into_iter()
+        .map(|n| family_key(&n))
+        .filter(|k| !k.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let mut law = base_doc_law(path, sha, kind);
+    law.id = format!("{}_{}", kind.to_ascii_uppercase(), stem);
+    law.name = format!("{} {label}", kind_name(kind));
+    law.kind = kind_name(kind).to_string();
+    law.articles = arts;
+    law.doc_date = Some(String::new());
+    law.old_version = Some(false);
+    law.level = Some(CASE_LEVEL);
+    law.fams = Some(fams);
+    law.doc_stats = Some(st);
+    Some(law)
+}
+
+/// roxmltree 는 재귀라 깊은 중첩에서 스택이 넘친다: 풀기 전에 깊이를 재어 명시 오류로 거부한다(#763).
+fn check_depth(xml: &str) -> Result<(), String> {
+    let d = crate::dom::nesting_depth(xml);
+    if d > crate::dom::MAX_DEPTH {
+        return Err(format!("XML 오류: document is nested too deeply (depth {d} > {})", crate::dom::MAX_DEPTH));
+    }
+    Ok(())
+}
+
+/// 비법령 XML 하나를 `Law` 레코드로 바꾼다. 해당 유형 문서가 아니거나 별표가 없으면 `Ok(None)`.
+pub fn parse_doc_xml(path: &str, doc: &str) -> Result<Option<Law>, String> {
+    Ok(parse_doc_xml_report(path, doc).map_err(|e| e.message)?.0)
+}
+
+/// `parse_doc_xml` 과 같고, 손상 수리 사실을 함께 돌려준다(#763). 실패해도 시도한 수리는 오류에 실린다.
+pub fn parse_doc_xml_report(
+    path: &str,
+    doc: &str,
+) -> Result<(Option<Law>, crate::Repairs), crate::ParseFailure> {
+    let Some(cat) = category_of(doc) else {
+        return Err(format!("알 수 없는 문서 유형: {doc}").into());
+    };
+    if cat == DocCategory::Statute {
+        return parse_statute_doc(doc, path);
+    }
+    let raw = std::fs::read(path).map_err(|e| crate::ParseFailure::from(format!("{path}: {e}")))?;
+    let sha = hex_sha256(&raw);
+    // 법령 경로와 같은 디코드 정책을 쓴다: 선언의 encoding 을 읽고, 실패는 오류로 낸다(#763).
+    let decoded = crate::decode(&raw).map_err(|e| crate::ParseFailure::from(format!("{path}: {e}")))?;
+    let xml = decoded.into_owned();
+    let mut repairs = crate::Repairs::default();
+    let sanitized;
+    check_depth(&xml).map_err(crate::ParseFailure::from)?;
+    let parsed = match Document::parse(&xml) {
+        Ok(d) => d,
+        Err(e) => {
+            let (fixed, r) = crate::sanitize_xml_lossy_report(&xml);
+            if r.is_empty() {
+                return Err(format!("{path}: XML 오류: {e}").into());
+            }
+            sanitized = fixed;
+            match Document::parse(&sanitized) {
+                Ok(d) => {
+                    repairs = r;
+                    d
+                }
+                // 다시 읽기에 실패해도 시도한 수리가 오류 레코드에 남는다.
+                Err(_) => {
+                    return Err(crate::ParseFailure {
+                        message: format!("{path}: XML 오류: {e}"),
+                        repairs: r,
+                    })
+                }
+            }
+        }
+    };
+    let root = parsed.root_element();
+    let res = if is_search_list_root(doc, root) {
+        parse_list_catalog(doc, root, path, sha)
+    } else {
+        match cat {
+            DocCategory::Case => parse_case(doc, root, path, sha),
+            DocCategory::Treaty => parse_trty(root, path, sha),
+            DocCategory::Annex => parse_annex(doc, root, path, sha),
+            DocCategory::EnglishLaw => parse_elaw(root, path, sha),
+            DocCategory::Relation => parse_relation(doc, root, path, sha),
+            DocCategory::Term => parse_term(doc, root, path, sha),
+            DocCategory::Catalog => parse_list_catalog(doc, root, path, sha),
+            DocCategory::Statute => unreachable!(),
+        }
+    };
+    Ok((res, repairs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_plain_style() {
+        assert_eq!(plain_style("허가할 수 없습니다."), "허가할 수 없다.");
+        assert_eq!(plain_style("그러하지 않습니다."), "그러하지 않는다.");
+        assert_eq!(plain_style("해당하는 것입니다."), "해당하는 것이다.");
+        assert_eq!(plain_style("포함됩니다."), "포함된다.");
+        assert_eq!(plain_style("인정할 수는 없다."), "인정할 수 없다.");
+    }
+
+    #[test]
+    fn test_blocks_and_jumun() {
+        let j = jumun("【주 문】\n1. 상고를 기각한다.\n2. 비용은 원고가 부담한다.\n【이 유】\n본문");
+        assert!(j.contains("상고를 기각한다."));
+        let bs = blocks(&j);
+        assert_eq!(bs, vec!["상고를 기각한다.", "비용은 원고가 부담한다."]);
+    }
+
+    #[test]
+    fn test_parse_all_six_kinds() {
+        let dir = std::env::temp_dir().join(format!("klaw_kdocs_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let samples: &[(&str, &str)] = &[
+            ("detc", "<DetcService><헌재결정례일련번호>101</헌재결정례일련번호><사건번호>2020헌마1</사건번호><종국일자>20220101</종국일자><결정요지>국가는 기본권을 보장하여야 한다.</결정요지><전문>【주 문】\n심판청구를 기각한다.\n【이 유】\n본문</전문><참조조문>「헌법」 제10조</참조조문></DetcService>"),
+            ("prec", "<PrecService><판례정보일련번호>202</판례정보일련번호><사건번호>2021다1234</사건번호><선고일자>20220501</선고일자><판결요지>임대인은 보증금을 반환하여야 합니다.</판결요지><판례내용>【주 문】\n상고를 기각한다.\n【이 유】\n이유</판례내용><참조조문>「민법」 제618조</참조조문></PrecService>"),
+            ("expc", "<ExpcService><법령해석례일련번호>303</법령해석례일련번호><안건번호>22-0001</안건번호><해석일자>20220601</해석일자><회답>신청인은 서류를 제출하여야 합니다.</회답><질의요지>「건축법」 제11조 관련</질의요지></ExpcService>"),
+            ("decc", "<DeccService><행정심판례일련번호>404</행정심판례일련번호><사건번호>2022-0010</사건번호><의결일자>20220701</의결일자><재결요지>처분청은 처분을 취소하여야 한다.</재결요지><주문>피청구인의 처분을 취소한다.</주문></DeccService>"),
+            ("trty", "<TrtyService><조약일련번호>505</조약일련번호><조약명_한글>테스트 조약</조약명_한글><조약번호>제1호</조약번호><발효일자>20200101</발효일자><국회비준동의여부>Y</국회비준동의여부><조약내용>[본문]\n제1조 당사국은 협력하여야 한다.\n제2조 당사국은 정보를 교환하여야 한다.\n제3조 이 조약은 발효한다.\n[/본문]</조약내용></TrtyService>"),
+            ("licbyl", "<법령><기본정보><법령ID>606</법령ID><법령명_한글>테스트법 시행규칙</법령명_한글><법종구분>부령</법종구분><시행일자>20230101</시행일자></기본정보><별표><별표단위><별표구분>별표</별표구분><별표번호>0001</별표번호><별표가지번호>00</별표가지번호><별표제목>기준표(제3조 관련)</별표제목><별표내용>1. 사업자는 안전기준을 준수하여야 한다.</별표내용></별표단위></별표></법령>"),
+        ];
+
+        for (kind, xml) in samples {
+            let p = dir.join(format!("{kind}.xml"));
+            std::fs::write(&p, xml).unwrap();
+            let law = parse_doc_xml(p.to_str().unwrap(), kind)
+                .unwrap()
+                .expect("should parse");
+            assert_eq!(law.doc.as_deref(), Some(*kind));
+            // 비법령 문서에서 빠지는 검사(부칙 신호·시행/유효기간·효력 기한)를 표시로 남긴다 (#843).
+            assert_eq!(law.skipped_checks, vec!["add_signals", "eff_clause", "expiry"], "{kind}");
+            assert!(!law.articles.is_empty(), "{kind} should have articles");
+            if *kind == "licbyl" {
+                assert!(law.articles[0].no_sem);
+                assert_eq!(law.own_name.as_deref(), Some("테스트법 시행규칙"));
+            }
+            if *kind == "prec" {
+                assert!(law.articles[0].paras[0].text.contains("반환하여야 한다."));
+            }
+        }
+
+        // 확장 93종 스냅샷 비법령 4대 계열(SpecialDecc, CgmExpc, 위원회, 감사원 사전컨설팅) 검증
+        let ext_samples: &[(&str, &str)] = &[
+            ("ttSpecialDecc", "<SpecialDeccService><특별행정심판재결례일련번호>2040</특별행정심판재결례일련번호><청구번호>조심2024지1</청구번호><의결일자>2025.02.24</의결일자><재결요지>처분청은 과세처분을 취소하여야 합니다.</재결요지><주문>심판청구를 기각한다.</주문><관련법령>「지방세법」 제10조</관련법령></SpecialDeccService>"),
+            ("moelCgmExpc", "<CgmExpcService><법령해석일련번호>30970</법령해석일련번호><안건번호>산안-990</안건번호><해석일자>20211022</해석일자><회답>사업주는 안전모를 지급하여야 합니다.</회답><관련법령>「산업안전보건법」 제38조</관련법령></CgmExpcService>"),
+            ("nlrc", "<NlrcService><결정문일련번호>39265</결정문일련번호><사건번호>2024부해10</사건번호><등록일>20241101</등록일><판정요지>사용자는 근로자를 복직시켜야 한다.</판정요지><판정결과>구제신청을 인용한다.</판정결과></NlrcService>"),
+            ("baiPvcs", "<BaiPvcsService><감사원사전컨설팅의견서일련번호>80</감사원사전컨설팅의견서일련번호><접수번호>23-56</접수번호><회답일자>20240108</회답일자><요지>교육청은 보조금을 지급할 수 있습니다.</요지><검토결과>「평생교육법」 제31조에 따라 지급하여야 한다.</검토결과></BaiPvcsService>"),
+        ];
+        for (kind, xml) in ext_samples {
+            let p = dir.join(format!("{kind}.xml"));
+            std::fs::write(&p, xml).unwrap();
+            let law = parse_doc_xml(p.to_str().unwrap(), kind)
+                .unwrap()
+                .expect("ext doc should parse");
+            assert_eq!(law.doc.as_deref(), Some(*kind));
+            assert!(!law.articles.is_empty(), "{kind} should produce articles");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_xml_sanitize_fallback_relation_own_name_and_annex_titles() {
+        let dir = std::env::temp_dir().join(format!("klaw_kdocs_sanitize_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // XML 보정 폴백 (C0 제어문자 + CDATA 밖 bare `&`) 및 Relation/Term own_name 테스트
+        let broken_xml = format!(
+            "<ExpcService><법령해석례일련번호>999</법령해석례일련번호><안건번호>26-1</안건번호><해석일자>20260101</해석일자><회답>A & B{} 처리하여야 한다.</회답></ExpcService>",
+            '\u{000b}'
+        );
+        let bp = dir.join("broken_expc.xml");
+        std::fs::write(&bp, &broken_xml).unwrap();
+        let fixed = parse_doc_xml(bp.to_str().unwrap(), "expc").unwrap().expect("sanitized parse");
+        assert!(fixed.articles[0].paras[0].text.contains("A & B"));
+
+        let thd_xml = "<삼단비교><기본정보><법령ID>1</법령ID><법령명>테스트법</법령명><기준법령명>테스트법</기준법령명><시행령명>테스트법 시행령</시행령명><시행규칙명>테스트법 시행규칙</시행규칙명></기본정보><위임조문삼단비교><법률조문><조번호>1</조번호><조내용>제2조에 따른다.</조내용><시행령조문목록><시행령조문><조번호>3</조번호><조내용>법 제1조에 따른다.</조내용></시행령조문></시행령조문목록></법률조문></위임조문삼단비교></삼단비교>";
+        let tp = dir.join("thd.xml");
+        std::fs::write(&tp, thd_xml).unwrap();
+        let thd = parse_doc_xml(tp.to_str().unwrap(), "thdCmp_deleg").unwrap().expect("thdCmp");
+        assert_eq!(thd.articles.len(), 2);
+        assert_eq!(thd.articles[0].own_name.as_deref(), Some("테스트법"));
+        assert_eq!(thd.articles[1].own_name.as_deref(), Some("테스트법 시행령"));
+
+        assert!(!default_no_lean("oldAndNew"));
+        assert!(!default_no_lean("eflaw_history"));
+        assert_eq!(crate::parse_annex_title("별표1,2(기준연한 등)"), vec![(1, Int::Small(1000)), (1, Int::Small(2000))]);
+        assert_eq!(crate::parse_annex_title("별지1,2,5호서식"), vec![(2, Int::Small(1000)), (2, Int::Small(2000)), (2, Int::Small(5000))]);
+        assert_eq!(crate::parse_annex_title("[별표] 폐기물처리시설"), vec![]);
+        assert_eq!(crate::parse_annex_title("별표 1 및 제3조 관련"), vec![(1, Int::Small(1000))]);
+        assert_eq!(
+            crate::parse_annex_title("별표1~별표5"),
+            (1..=5).map(|k| (1, Int::Small(k * 1000))).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            crate::parse_annex_title("별지제1호서식 - 별지제4호서식"),
+            (1..=4).map(|k| (2, Int::Small(k * 1000))).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            crate::parse_annex_title("별지1호부터 별지23호서식"),
+            (1..=23).map(|k| (2, Int::Small(k * 1000))).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            crate::parse_annex_title("[별표 1][별표 2]"),
+            vec![(1, Int::Small(1000)), (1, Int::Small(2000))]
+        );
+        assert_eq!(crate::parse_annex_title("별지1 ~별지 48").len(), 48);
+
+        // *byl 목록 카탈로그 항목별 own_name 추출 테스트 (admbyl / ordinbyl / licbyl)
+        let byls = [
+            (
+                "admbyl",
+                "<admRulBylSearch><admrulbyl><별표일련번호>11</별표일련번호><별표명>기준표(제3조 관련)</별표명><관련행정규칙명>테스트 훈령</관련행정규칙명></admrulbyl></admRulBylSearch>",
+                "테스트 훈령",
+            ),
+            (
+                "ordinbyl",
+                "<licBylSearch><ordinbyl><별표일련번호>22</별표일련번호><별표명>신청서(제5조 관련)</별표명><관련자치법규명>서울특별시 테스트 조례</관련자치법규명></ordinbyl></licBylSearch>",
+                "서울특별시 테스트 조례",
+            ),
+            (
+                "licbyl",
+                "<licBylSearch><licbyl><별표일련번호>33</별표일련번호><별표명>서식(제2조 관련)</별표명><관련법령명>테스트법 시행규칙</관련법령명></licbyl></licBylSearch>",
+                "테스트법 시행규칙",
+            ),
+        ];
+        for (kind, xml, expected_own) in byls {
+            let p = dir.join(format!("{kind}_list.xml"));
+            std::fs::write(&p, xml).unwrap();
+            let law = parse_doc_xml(p.to_str().unwrap(), kind)
+                .unwrap()
+                .expect("list catalog should parse");
+            assert_eq!(law.articles.len(), 1, "{kind} item count");
+            assert_eq!(law.articles[0].own_name.as_deref(), Some(expected_own), "{kind} own_name");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_clean_case_blocks_and_trty_items() {
+        let decc = clean_case_blocks(
+            "decc",
+            true,
+            vec![
+                "사건명 처분 취소청구 사건번호 2022-001 재결일자 2022. 1. 1. 재결결과 기각 처분청의 처분은 적법하다.".into(),
+                "재결일자 2022. 11. 22".into(),
+            ],
+        );
+        assert_eq!(decc, vec!["처분청의 처분은 적법하다."]);
+
+        let detc = clean_case_blocks(
+            "detc",
+            false,
+            vec![
+                "법률은 헌법에 위반되지 아니한다. 청 구 인 김 ○ 룡 대리인 변호사 김 창 국".into(),
+                "청 구 인 박 ○ 오 대리인 변호사 정 미 화".into(),
+            ],
+        );
+        assert_eq!(detc, vec!["법률은 헌법에 위반되지 아니한다."]);
+
+        let trty_body = "[본문]\n제1조\n일반규정\n(a) 당사국의 영역\n(b) 선박의 등록\n제2조\n최종규정\n1. 이 협정은 서명한 날부터 발효한다.\n[/본문]";
+        let (arts, _) = parse_trty_articles(trty_body);
+        assert_eq!(arts.len(), 2);
+        assert_eq!(arts[0].title, "일반규정");
+        assert_eq!(arts[0].paras.len(), 1);
+        assert_eq!(arts[0].paras[0].items.len(), 2);
+        assert_eq!(arts[1].title, "최종규정");
+        assert_eq!(arts[1].text, "");
+    }
+
+    #[test]
+    fn test_registry_90_kinds_and_doc_date() {
+        assert_eq!(KINDS.len(), 90);
+        let uniq: BTreeSet<&str> = KINDS.iter().copied().collect();
+        assert_eq!(uniq.len(), 90);
+        for &k in KINDS {
+            assert!(!kind_name(k).is_empty(), "{k} missing kind_name");
+            assert!(category_of(k).is_some(), "{k} missing category_of");
+        }
+        assert_eq!(doc_date("2022.8.29."), "20220829");
+        assert_eq!(doc_date("2025.5.7."), "20250507");
+        assert_eq!(doc_date("2022-01-05"), "20220105");
+        assert_eq!(doc_date("2024년 5월 6일"), "20240506");
+        assert_eq!(doc_date("20220101"), "20220101");
+        assert_eq!(doc_date("20240520143022"), "20240520");
+        assert_eq!(doc_date("２０２４.８.９."), "20240809");
+        assert_eq!(doc_date("2024.2.29."), "20240229");
+        assert_eq!(doc_date("제2023-1호 (2024. 5. 6.)"), "20240506");
+        assert_eq!(doc_date("2023.0.0."), "");
+        assert_eq!(doc_date("2023.2.29."), "");
+        assert_eq!(doc_date("20230230"), "");
+        assert_eq!(doc_date("제2023호 12항 15호"), "");
+        assert_eq!(doc_date("2023112호 5번"), "");
+        assert_eq!(doc_date(""), "");
+        assert_eq!(doc_date("invalid"), "");
+
+        // level_of 최장 일치 및 헌법기관 규칙·부처별 부령·자치법규 코드·학칙 정합성 확인
+        assert_eq!(level_of("헌법", "대한민국헌법"), 0);
+        assert_eq!(level_of("법률", "민법"), 1);
+        assert_eq!(level_of("대통령령", "민법 시행령"), 2);
+        assert_eq!(level_of("기획재정부령", "공무원 여비 규칙"), 3);
+        assert_eq!(level_of("대법원규칙", "민사소송규칙"), 3);
+        assert_eq!(level_of("감사원규칙", "감사원 감사사무 처리규칙"), 3);
+        assert_eq!(level_of("훈령", "시험훈령"), 4);
+        assert_eq!(level_of("학교규칙", "시험대학교 학칙"), 4);
+        assert_eq!(level_of("C0001", "서울특별시 조례"), 5);
+        assert_eq!(level_of("C0002", "서울특별시 규칙"), 6);
+    }
+
+    #[test]
+    fn test_parse_new_doc_families() {
+        let dir = std::env::temp_dir().join(format!("klaw_kdocs_new_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cases: &[(&str, &str)] = &[
+            ("mojCgmExpc", "<CgmExpcService><법령해석일련번호>11</법령해석일련번호><안건번호>법무-1</안건번호><해석일자>20250520</해석일자><해석기관명>법무부</해석기관명><회답>허가하여야 합니다.</회답><질의요지>「출입국관리법」 제8조</질의요지></CgmExpcService>"),
+            ("ntsCgmExpc", "<CgmExpc><page>1</page><cgmExpc><법령해석일련번호>12</법령해석일련번호><안건명>세법 해석</안건명><안건번호>서면-1</안건번호><해석일자>2024.3.5.</해석일자></cgmExpc></CgmExpc>"),
+            ("acr", "<AcrService><의결서><결정문일련번호>13</결정문일련번호><기관명>국민권익위원회</기관명><의안번호>제2024-1호</의안번호><의결일>2024.8.9.</의결일><결정요지>권고한다.</결정요지><주문>시정권고 한다.</주문></의결서></AcrService>"),
+            ("baiPvcs", "<BaiPvcsService><감사원사전컨설팅의견서일련번호>14</감사원사전컨설팅의견서일련번호><접수번호>24-001</접수번호><회답일자>20240626</회답일자><신청기관명>시험군</신청기관명><종합의견>적정하다.</종합의견></BaiPvcsService>"),
+            ("ftc", "<FtcService><결정문일련번호>15</결정문일련번호><사건번호>2024서경1</사건번호><결정일자>2024.11.1.</결정일자><결정요지>사건번호 : 2024서경1</결정요지><주문>피심인은 행위를 중지하여야 한다.</주문></FtcService>"),
+            ("nhrck", "<NhrckService><결정문일련번호>16</결정문일련번호><위원회명>국가인권위원회</위원회명><사건번호>24진정1</사건번호><의결일자>20240102</의결일자><판단요지>..</판단요지><결정요지>주의조치할 것을 권고한다.</결정요지><주문>주의조치할 것을 권고한다.</주문></NhrckService>"),
+            ("nlrc", "<NlrcService><결정문일련번호>17</결정문일련번호><기관명>노동위원회</기관명><사건번호>중앙2024부해1</사건번호><등록일>2024.5.6.</등록일><판정요지>지배&#8228;개입에 해당한다.</판정요지></NlrcService>"),
+            ("ttSpecialDecc", "<SpecialDeccService><특별행정심판재결례일련번호>18</특별행정심판재결례일련번호><사건번호>2024조심1</사건번호><의결일자>20240203</의결일자><재결청>조세심판원</재결청><재결요지>경정한다.<span style=\"display:none;\">숨김텍스트</span></재결요지><주문>경정한다.</주문></SpecialDeccService>"),
+            ("admbyl", "<AdmRulService><행정규칙기본정보><행정규칙ID>19</행정규칙ID><행정규칙명>시험훈령</행정규칙명><행정규칙종류>훈령</행정규칙종류><발령일자>20240101</발령일자><소관부처명>시험부</소관부처명></행정규칙기본정보><별표><별표단위><별표구분>별표</별표구분><별표번호>0001</별표번호><별표가지번호>00</별표가지번호><별표제목>기준</별표제목><별표내용>1. 기준을 준수하여야 한다.</별표내용></별표단위></별표></AdmRulService>"),
+            ("ordinbyl", "<LawService><자치법규기본정보><자치법규ID>20</자치법규ID><자치법규명>시험조례</자치법규명><자치법규종류>조례</자치법규종류><시행일자>20240101</시행일자><지자체기관명>시험시</지자체기관명></자치법규기본정보><별표><별표단위><별표구분>서식</별표구분><별표번호>0001</별표번호><별표가지번호>00</별표가지번호><별표제목>신청서</별표제목><별표내용>1. 신청서를 제출하여야 한다.</별표내용></별표단위></별표></LawService>"),
+            ("school", "<AdmRulService><행정규칙기본정보><행정규칙ID>21</행정규칙ID><행정규칙명>시험학칙</행정규칙명><행정규칙종류>학교규정</행정규칙종류><발령일자>20240101</발령일자></행정규칙기본정보><조문내용>제1조(목적) 이 규정은 시험을 목적으로 한다.</조문내용></AdmRulService>"),
+            ("eflaw_current", "<법령><기본정보><법령ID>22</법령ID><법령명_한글>시험법</법령명_한글><법종구분>법률</법종구분><시행일자>20240101</시행일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조(목적) 이 법은 시험을 목적으로 한다.</조문내용></조문단위></조문></법령>"),
+            ("eflaw_history", "<법령><기본정보><법령ID>23</법령ID><법령명_한글>구시험법</법령명_한글><법종구분>법률</법종구분><시행일자>20100101</시행일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조(목적) 구 법이다.</조문내용></조문단위></조문></법령>"),
+            ("elaw", "<Law><InfSection><lsId>24</lsId><ancYd>20240101</ancYd><lsNmEng>TEST ACT</lsNmEng></InfSection><JoSection><Jo><joNo>0001</joNo><joBrNo>00</joBrNo><joTtl>Purpose</joTtl><joCts>Article 1 test</joCts></Jo></JoSection></Law>"),
+            ("oldAndNew", "<OldAndNewService><신조문_기본정보><법령ID>25</법령ID><법령명>시험법</법령명><법종구분>법률</법종구분><시행일자>20240101</시행일자></신조문_기본정보><구조문목록><조문>제1조 구</조문></구조문목록><신조문목록><조문>제1조 신</조문></신조문목록></OldAndNewService>"),
+            ("thdCmp_cite", "<ThdCmpLawXService><기본정보><법령ID>26</법령ID><법령명>시험법</법령명></기본정보><인용조문삼단비교><법률조문><조번호>0001</조번호><조제목>목적</조제목><조내용>제1조 내용</조내용></법률조문></인용조문삼단비교></ThdCmpLawXService>"),
+            ("lsDelegated", "<lsDelegated><법령><법령정보><법령ID>27</법령ID><법령명>시험법</법령명><시행일자>20240101</시행일자></법령정보><위임조문정보><조정보><조문번호>3</조문번호><조문제목>위임</조문제목></조정보><위임정보><위임구분>시행령</위임구분><위임법령제목>시험법 시행령</위임법령제목><조항호목>제3조</조항호목><라인텍스트>대통령령으로 정한다</라인텍스트></위임정보></위임조문정보></법령></lsDelegated>"),
+            ("lsRlt", "<lsRltSearch><법령><기준법령ID>28</기준법령ID><기준법령명>시험법</기준법령명><관련법령><관련법령ID>29</관련법령ID><관련법령명>시험법 시행령</관련법령명><법령간관계>하위법</법령간관계></관련법령></법령></lsRltSearch>"),
+            ("lsStmd", "<법령체계도><기본정보><법령ID>30</법령ID><법령명>시험법</법령명><법종구분>법률</법종구분><시행일자>20240101</시행일자></기본정보><상하위법><시행령><기본정보><법령ID>31</법령ID><법령명>시험법 시행령</법령명><법종구분>대통령령</법종구분></기본정보></시행령></상하위법></법령체계도>"),
+            ("lstrm", "<LsTrmService><법령용어일련번호>101</법령용어일련번호><법령용어명_한글>용어A</법령용어명_한글><출처>시험법[법률 제1호]</출처><법령용어정의>정의A를 말한다.</법령용어정의><법령용어일련번호>102</법령용어일련번호><법령용어명_한글>용어B</법령용어명_한글><출처>시험법[법률 제1호]</출처><법령용어정의>정의B를 말한다.</법령용어정의></LsTrmService>"),
+            ("lstrmRltJo", "<lstrmRltJoService><법령용어><법령용어명>용어A</법령용어명><연계법령><법령명>시험법</법령명><조번호>0001</조번호><조가지번호>00</조가지번호><조문내용>제1조 본문</조문내용></연계법령></법령용어></lstrmRltJoService>"),
+            ("delHst", "<LawSearch><page>1</page><law><일련번호>32</일련번호><구분명>행정규칙</구분명><삭제일자>20241117</삭제일자></law></LawSearch>"),
+        ];
+
+        for (kind, xml) in cases {
+            let p = dir.join(format!("{kind}.xml"));
+            std::fs::write(&p, xml).unwrap();
+            let law = parse_doc_xml(p.to_str().unwrap(), kind)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{kind} should parse"));
+            assert_eq!(law.doc.as_deref(), Some(*kind));
+            assert!(!law.articles.is_empty(), "{kind} should have articles");
+            if *kind == "nhrck" {
+                assert_eq!(law.articles.len(), 1, "nhrck should dedup identical sections");
+            }
+            if *kind == "ttSpecialDecc" {
+                let txt = &law.articles[0].paras[0].text;
+                assert!(!txt.contains("숨김텍스트"));
+            }
+            if *kind == "nlrc" {
+                assert!(law.articles[0].paras[0].text.contains("지배․개입"));
+            }
+            if *kind == "lstrm" {
+                assert_eq!(law.articles.len(), 2);
+            }
+            if *kind == "eflaw_history" {
+                assert_eq!(law.old_version, Some(true));
+                assert!(law.id.starts_with("EFLAW_HISTORY_"));
+            }
+        }
+
+        // Empty list page returns Ok(None)
+        let empty_p = dir.join("lsAbrv.xml");
+        std::fs::write(&empty_p, "<LawSearch><target>lsAbrv</target><totalCnt>0</totalCnt></LawSearch>").unwrap();
+        assert!(parse_doc_xml(empty_p.to_str().unwrap(), "lsAbrv").unwrap().is_none());
+
+        // eflaw_upcoming: 동일 법령ID 의 서로 다른 MST 파일이 고유 ID 를 유지해야 27.59% 충돌 탈락이 없다 (#496)
+        let up_xml_a = "<법령><기본정보><법령ID>001234</법령ID><법령명_한글>시험예정법</법령명_한글><법종구분>법률</법종구분><시행일자>20270101</시행일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조(목적) 1차 개정안이다.</조문내용></조문단위></조문></법령>";
+        let up_xml_b = "<법령><기본정보><법령ID>001234</법령ID><법령명_한글>시험예정법</법령명_한글><법종구분>법률</법종구분><시행일자>20270701</시행일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조(목적) 2차 개정안이다.</조문내용></조문단위></조문></법령>";
+        let up_a = dir.join("270001.xml");
+        let up_b = dir.join("270002.xml");
+        std::fs::write(&up_a, up_xml_a).unwrap();
+        std::fs::write(&up_b, up_xml_b).unwrap();
+        let law_a = parse_doc_xml(up_a.to_str().unwrap(), "eflaw_upcoming").unwrap().unwrap();
+        let law_b = parse_doc_xml(up_b.to_str().unwrap(), "eflaw_upcoming").unwrap().unwrap();
+        assert_ne!(law_a.id, law_b.id);
+        assert_eq!(law_a.id, "EFLAW_UPCOMING_001234_270001");
+        assert_eq!(law_b.id, "EFLAW_UPCOMING_001234_270002");
+
+        // 동일 MST 의 다중 시행일({mst}_{efYd}.xml) 파일도 eflaw 3종 모두 고유 ID 를 유지한다 (#525)
+        let up_c = dir.join("270001_20270101.xml");
+        let up_d = dir.join("270001_20270701.xml");
+        std::fs::write(&up_c, up_xml_a).unwrap();
+        std::fs::write(&up_d, up_xml_b).unwrap();
+        let cur_c = parse_doc_xml(up_c.to_str().unwrap(), "eflaw_current").unwrap().unwrap();
+        let cur_d = parse_doc_xml(up_d.to_str().unwrap(), "eflaw_current").unwrap().unwrap();
+        assert_eq!(cur_c.id, "EFLAW_CURRENT_001234_270001_20270101");
+        assert_eq!(cur_d.id, "EFLAW_CURRENT_001234_270001_20270701");
+
+        // *CgmExpc: 회신일 누락 시 <등록일시> 기반 reg_date 추출 및 빈 본문 emptyBody 집계 (#493)
+        let cgm_p = dir.join("mojCgmExpc_reg.xml");
+        std::fs::write(
+            &cgm_p,
+            "<CgmExpcService><법령해석일련번호>77</법령해석일련번호><안건번호>법무-77</안건번호><해석일자>2023.0.0.</해석일자><등록일시>2026-03-15 09:10:11</등록일시></CgmExpcService>",
+        )
+        .unwrap();
+        let cgm = parse_doc_xml(cgm_p.to_str().unwrap(), "mojCgmExpc").unwrap().unwrap();
+        assert_eq!(cgm.doc_date.as_deref(), Some(""));
+        assert_eq!(cgm.reg_date.as_deref(), Some("20260315"));
+        let st = cgm.doc_stats.as_ref().unwrap();
+        assert_eq!(st.get("emptyBody").copied(), Some(1));
+        assert_eq!(st.get("regDateFallback").copied(), Some(1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_trty_annex_articles_not_dropped_or_merged() {
+        let body = "[본문]\n제1조 목적\n이 조약은 협력을 목적으로 한다.\n제2조 정의\n용어를 정의한다.\n제3조 이행\n당사국은 이행한다.\n[부속서]\n제1조 부속서 목적\n부속서의 목적을 정한다.\n제2조 부속서 절차\n부속서의 절차를 정한다.\n[/본문]";
+        let (arts, contiguous) = parse_trty_articles(body);
+        assert!(contiguous, "본칙 1~3조 연속성이 유지되어야 함 (#543)");
+        assert_eq!(arts.len(), 5, "본칙 3조 + 부속서 2조 = 5조여야 함 (#543)");
+        assert!(!arts[2].text.contains("부속서의 목적"), "부속서 조문이 본칙 제3조에 병합되면 안 됨");
+        assert_ne!(arts[3].code, arts[0].code, "부속서 제1조 code 는 본칙 제1조와 충돌하면 안 됨");
+
+        // #631: 조문 본문 줄이 '별첨에…'/'부속서의…'/'Annex to…'로 시작해도 섹션 마커로 오인해 본문을 자르거나 코드를 밀지 않아야 함
+        let prose_body = "[본문]\n제1조 범위\n당사국은 다음을 적용한다.\n별첨에 규정된 바에 따라 이행한다.\n제2조 절차\n부속서의 규정은 본문에 따른다.\nANNEX to this Agreement shall apply.\n제3조 효력\n효력을 가진다.\n[/본문]";
+        let (parts, pcontig) = parse_trty_articles(prose_body);
+        assert!(pcontig);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].code, Int::Small(1000));
+        assert_eq!(parts[1].code, Int::Small(2000));
+        assert_eq!(parts[2].code, Int::Small(3000));
+        assert!(parts[0].text.contains("별첨에 규정된 바에 따라"));
+        assert!(parts[1].text.contains("부속서의 규정은 본문에 따른다"));
+    }
+
+    #[test]
+    fn test_parse_doc_xml_list_fallback_for_non_catalog_kinds() {
+        let dir = std::env::temp_dir().join(format!("klaw_kdocs_listfb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("p001.xml");
+        std::fs::write(
+            &p,
+            "<FtcSearch><totalCnt>1</totalCnt><page>1</page><ftc><결정문일련번호>99</결정문일련번호><사건명>부당지원 사건</사건명><사건번호>2026-1</사건번호></ftc></FtcSearch>",
+        )
+        .unwrap();
+        let law = parse_doc_xml(p.to_str().unwrap(), "ftc")
+            .unwrap()
+            .expect("ftc list/*.xml 폴백 파싱 성공해야 함 (#537)");
+        assert_eq!(law.articles.len(), 1);
+        assert!(law.articles[0].paras[0].text.contains("부당지원 사건"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_old_ver_regex_rejects_ordinary_words_and_accepts_old_law() {
+        let r = &rx().old_ver;
+        // 일반 어휘(`구체적인`, `구분`, `구성`, `구청장`) 오탐 방지 (#551)
+        assert!(!r.is_match("구체적인 기준은 대통령령으로 정한다."));
+        assert!(!r.is_match("구분하여 관리한다."));
+        assert!(!r.is_match("구청장이 허가한다."));
+        assert!(!r.is_match("구성원은 의결에 참여한다."));
+        // 실제 구법 표기는 계속 탐지 (붙여 쓴 구시행령·구시행규칙·구조례·구규칙 포함, #631)
+        assert!(r.is_match("구 「건축법」 제3조"));
+        assert!(r.is_match("구 건축법 제3조"));
+        assert!(r.is_match("구(舊) 소득세법 시행령"));
+        assert!(r.is_match("개정 전의 법률"));
+        assert!(r.is_match("구시행령 제3조"));
+        assert!(r.is_match("구시행규칙 제5조"));
+        assert!(r.is_match("구조례 제4조"));
+        assert!(r.is_match("구규칙에 따라"));
+        assert!(!r.is_match("구조물 안전 기준"));
+        assert!(!r.is_match("자치구 조례 제3조"));
+    }
+
+    #[test]
+    fn test_kdocs_child_tags_expc_alias_and_jumun_boundaries_580() {
+        let dir = std::env::temp_dir().join(format!("klaw_kdocs_580_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1) 판례 <판결요지> 내부 <br/> 및 <span> 뒤 텍스트가 소실되면 안 됨
+        let prec_p = dir.join("prec_child.xml");
+        std::fs::write(
+            &prec_p,
+            "<PrecService><판례정보일련번호>5801</판례정보일련번호><사건번호>2025다5801</사건번호><선고일자>20250101</선고일자><판결요지>「건축법」 제11조제1항에 따라 허가를 받아야 한다.<br/>「건축법」 제14조제2항에 따라 신고하여야 한다.<span>「건축법」 제15조를 적용한다.</span></판결요지><판례내용>주문: 상고를 기각한다.\n이유: 상고이유를 본다.</판례내용></PrecService>",
+        )
+        .unwrap();
+        let prec = parse_doc_xml(prec_p.to_str().unwrap(), "prec").unwrap().unwrap();
+        let joined: String = prec
+            .articles
+            .iter()
+            .flat_map(|a| a.paras.iter().map(|p| p.text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("제11조제1항"), "앞부분 누락: {joined}");
+        assert!(joined.contains("제14조제2항"), "<br/> 뒤 텍스트 소실 (#580): {joined}");
+        assert!(joined.contains("제15조"), "<span> 안 텍스트 소실 (#580): {joined}");
+        assert!(joined.contains("상고를 기각한다"), "주문:/이유: 구간 추출 실패 (#580): {joined}");
+
+        // 2) 【주문】만 있고 【이유】가 없으면 전문 본문 유입을 막기 위해 noOrder 제한을 유지
+        let no_reason_p = dir.join("prec_no_reason.xml");
+        std::fs::write(
+            &no_reason_p,
+            "<PrecService><판례정보일련번호>5802</판례정보일련번호><사건번호>2025다5802</사건번호><선고일자>20250101</선고일자><판례내용>【주문】\n상고를 기각한다.\n당사자 사실관계 본문</판례내용></PrecService>",
+        )
+        .unwrap();
+        let no_reason = parse_doc_xml(no_reason_p.to_str().unwrap(), "prec").unwrap().unwrap();
+        assert_eq!(no_reason.doc_stats.as_ref().and_then(|s| s.get("noOrder")).copied(), Some(1));
+        assert!(no_reason.articles.is_empty());
+
+        // 3) 해석례 <질의요지>의 약칭 정의가 alias_text로 전달되고 <회답>의 <span> 내부 텍스트도 보존
+        let expc_p = dir.join("expc_alias.xml");
+        std::fs::write(
+            &expc_p,
+            "<ExpcService><법령해석례일련번호>5803</법령해석례일련번호><안건번호>25-0001</안건번호><해석일자>20250201</해석일자><질의요지>「건축법」(이하 “기준법”이라 한다) 제11조와 관련하여 문의한다.</질의요지><회답>기준법 제14조에 따라 신고하여야 한다.<span>기준법 제15조를 따른다.</span></회답></ExpcService>",
+        )
+        .unwrap();
+        let expc = parse_doc_xml(expc_p.to_str().unwrap(), "expc").unwrap().unwrap();
+        assert!(
+            expc.alias_text.as_deref().is_some_and(|t| t.contains("기준법")),
+            "질의요지 약칭이 alias_text로 전달되어야 함 (#580): {:?}",
+            expc.alias_text
+        );
+        let ans = &expc.articles[0].paras[0].text;
+        assert!(ans.contains("제14조") && ans.contains("제15조"), "<span> 내부 텍스트 소실: {ans}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

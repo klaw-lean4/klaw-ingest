@@ -1,0 +1,23 @@
+[package]
+name = "klaw-xml"
+version = "0.1.0"
+edition = "2021"
+description = "법제처 XML → 조·항·호·목 AST (ksem/klawc.py parse_law_xml 포팅)"
+license = "Apache-2.0"
+
+[lib]
+name = "klaw_xml"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-xml"
+path = "src/main.rs"
+
+[dependencies]
+roxmltree = "0.20"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
+rayon = "1"
+sha2 = "0.10"
+md-5 = "0.10"
+encoding_rs = "0.8"
+quick-xml = "0.37"

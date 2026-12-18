@@ -1,0 +1,16 @@
+[package]
+name = "klaw-audit"
+version = "0.1.0"
+edition = "2021"
+description = "스냅샷 원문 XML 입력 범위 검사 (ksem/source_audit.py 포팅)"
+license = "Apache-2.0"
+
+[[bin]]
+name = "klaw-audit"
+path = "src/main.rs"
+
+[dependencies]
+rayon = "1"
+libc = "0.2"
+memchr = "2"
+roxmltree = "0.20"

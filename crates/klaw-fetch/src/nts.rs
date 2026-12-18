@@ -1,0 +1,1255 @@
+//! Shared 국세법령정보시스템 (taxlaw.nts.go.kr) scraper, XML builders, and helpers.
+//!
+//! Used by both `klaw-fetch` (`--include-nts` for `prec`, `ntsCgmExpc`, `moefCgmExpc`)
+//! and the standalone `klaw-fetch-nts` CLI.
+
+use crate::rate::RateLimiter;
+use anyhow::{anyhow, Result};
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use regex::Regex;
+use reqwest::redirect::Policy;
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
+pub const DEFAULT_ACTION_URL: &str = "https://taxlaw.nts.go.kr/action.do";
+pub const DEFAULT_LAW_PREC_URL: &str = "https://www.law.go.kr/LSW/precInfoP.do";
+pub const ACTION_ID: &str = "ASIQTB002PR01";
+#[allow(dead_code)]
+pub const SOURCE_NTS: &str = "국세법령정보시스템";
+pub const RETRY_BACKOFF_SECS: [u64; 2] = [2, 5];
+
+pub const STATUS_OK: &str = "OK";
+pub const STATUS_EMPTY: &str = "EMPTY_CONTENT";
+pub const STATUS_NO_DCM_ID: &str = "NO_DCM_ID";
+pub const STATUS_API_FAIL: &str = "API_FAIL";
+
+#[derive(Debug, Clone)]
+pub struct NtsEndpointConfig {
+    pub action_url: String,
+    pub law_prec_url: String,
+}
+
+impl Default for NtsEndpointConfig {
+    fn default() -> Self {
+        Self {
+            action_url: DEFAULT_ACTION_URL.to_string(),
+            law_prec_url: DEFAULT_LAW_PREC_URL.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EvtInfo {
+    pub kind_name: String,
+    pub kind_code: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrecRecord {
+    pub serial: String,
+    pub status: String,
+    pub msg: String,
+    #[allow(dead_code)]
+    pub ntst_dcm_id: String,
+    pub title: String,
+    pub case_no: String,
+    pub date: String,
+    pub court: String,
+    pub r#type: String,
+    pub evt_kind: String,
+    pub evt_kind_code: String,
+    pub gist: String,
+    pub refs: String,
+    pub ref_precs: String,
+    pub content: String,
+    pub xml: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CgmMeta {
+    pub org_code: String,
+    pub org_name: String,
+    pub inq_code: String,
+    pub inq_name: String,
+    pub name: String,
+    pub kind: String,
+    pub eff: String,
+    pub data_date: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CgmExpcRecord {
+    pub serial: String,
+    pub status: String,
+    pub msg: String,
+    #[allow(dead_code)]
+    pub ntst_dcm_id: String,
+    pub title: String,
+    pub doc_no: String,
+    pub date: String,
+    pub org_code: String,
+    pub org_name: String,
+    pub inq_code: String,
+    pub inq_name: String,
+    pub reg_dt: String,
+    pub gist: String,
+    pub reply: String,
+    pub reason: String,
+    pub refs: String,
+    pub data_date: String,
+    pub xml: String,
+}
+
+pub fn dcs_label(code: &str) -> &'static str {
+    match code {
+        "01" => "각하",
+        "02" => "채택",
+        "03" => "불채택",
+        "04" => "일부채택",
+        "05" => "기각",
+        "06" => "경정",
+        "07" => "인용",
+        "08" => "일부인용",
+        "09" => "재조사",
+        "10" => "국승",
+        "11" => "국패",
+        "12" => "일부국패",
+        "13" => "일부국승",
+        "14" => "합헌",
+        "15" => "위헌",
+        "16" => "헌법불합치",
+        "19" => "수범",
+        "20" => "지적",
+        "22" => "유죄",
+        "23" => "일부유죄",
+        "24" => "무죄",
+        "99" => "기타",
+        "ZZ" => "",
+        _ => "판결",
+    }
+}
+
+pub fn cl_cd_label(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "01" => "사전답변",
+        "02" => "질의회신",
+        "03" => "과세기준자문",
+        "04" => "고시서면질의",
+        "05" => "과세적부",
+        "06" => "이의신청",
+        "07" => "심사청구",
+        "08" => "심판청구",
+        "09" => "판례",
+        "10" => "헌재",
+        "11" => "감사",
+        "12" => "부실",
+        "13" => "쟁점",
+        "14" => "납세자보호위원회심의사례",
+        "20" => "주요대법원판결",
+        "21" => "주요세법해석사례",
+        "31" => "해석정비",
+        "32" => "해석유보",
+        "41" => "법제처해석례",
+        _ => return None,
+    })
+}
+
+pub fn clean_xml_text(s: &str) -> String {
+    s.chars()
+        .filter(|&c| {
+            let n = c as u32;
+            !(n <= 0x08 || n == 0x0b || n == 0x0c || (0x0e..=0x1f).contains(&n))
+        })
+        .collect()
+}
+
+pub fn cdata(s: &str) -> String {
+    clean_xml_text(s).replace("]]>", "]]]]><![CDATA[>")
+}
+
+pub fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in clean_xml_text(s).chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn normalize_yyyymmdd(raw: &str) -> String {
+    static SEP_DATE: OnceLock<Regex> = OnceLock::new();
+    let sep = SEP_DATE
+        .get_or_init(|| Regex::new(r"(\d{4})[.\-/년\s]+(\d{1,2})[.\-/월\s]+(\d{1,2})").unwrap());
+    if let Some(c) = sep.captures(raw) {
+        if let (Ok(y), Ok(m), Ok(d)) = (
+            c[1].parse::<u32>(),
+            c[2].parse::<u32>(),
+            c[3].parse::<u32>(),
+        ) {
+            if (1..=12).contains(&m) && (1..=31).contains(&d) {
+                return format!("{y:04}{m:02}{d:02}");
+            }
+        }
+    }
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 8 {
+        digits[..8].to_string()
+    } else {
+        raw.trim().to_string()
+    }
+}
+
+fn unescape_html_entities(s: &str) -> String {
+    static NUM_DEC: OnceLock<Regex> = OnceLock::new();
+    static NUM_HEX: OnceLock<Regex> = OnceLock::new();
+    let mut out = s
+        .replace("&nbsp;", "\u{00a0}")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&middot;", "·");
+    let dec = NUM_DEC.get_or_init(|| Regex::new(r"&#(\d+);").unwrap());
+    out = dec
+        .replace_all(&out, |caps: &regex::Captures| {
+            caps[1]
+                .parse::<u32>()
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| caps[0].to_string())
+        })
+        .into_owned();
+    let hex = NUM_HEX.get_or_init(|| Regex::new(r"(?i)&#x([0-9a-f]+);").unwrap());
+    out = hex
+        .replace_all(&out, |caps: &regex::Captures| {
+            u32::from_str_radix(&caps[1], 16)
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| caps[0].to_string())
+        })
+        .into_owned();
+    out.replace("&amp;", "&")
+}
+
+pub fn html_to_text(html: &str) -> String {
+    static RX_SCRIPT: OnceLock<Regex> = OnceLock::new();
+    static RX_COMMENT: OnceLock<Regex> = OnceLock::new();
+    static RX_PI: OnceLock<Regex> = OnceLock::new();
+    static RX_BR: OnceLock<Regex> = OnceLock::new();
+    static RX_BLOCK: OnceLock<Regex> = OnceLock::new();
+    static RX_TAG: OnceLock<Regex> = OnceLock::new();
+    static RX_WS: OnceLock<Regex> = OnceLock::new();
+
+    let rx_script = RX_SCRIPT
+        .get_or_init(|| Regex::new(r"(?is)<(script|style)[^>]*>.*?</(script|style)>").unwrap());
+    let rx_comment = RX_COMMENT.get_or_init(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
+    let rx_pi = RX_PI.get_or_init(|| Regex::new(r"<\?[^?]*\?>").unwrap());
+    let rx_br = RX_BR.get_or_init(|| Regex::new(r"(?i)<br\s*/?>").unwrap());
+    let rx_block = RX_BLOCK.get_or_init(|| Regex::new(r"(?i)</(p|div|tr|li|h\d)>").unwrap());
+    // ASCII 영문자·! 로 시작하는 HTML 태그만 제거하고 <주문>, <별표 1> 같은 한글 꺾쇠 표기는 보존한다.
+    let rx_tag = RX_TAG.get_or_init(|| {
+        Regex::new(r"</?[A-Za-z!][A-Za-z0-9:_-]*(?:\s[^>]*)?/?>").unwrap()
+    });
+    let rx_ws = RX_WS.get_or_init(|| Regex::new(r"[ \t\u{00a0}]+").unwrap());
+
+    let s = rx_script.replace_all(html, " ");
+    let s = rx_comment.replace_all(&s, " ");
+    let s = rx_pi.replace_all(&s, " ");
+    let s = rx_br.replace_all(&s, "\n");
+    let s = rx_block.replace_all(&s, "\n");
+    let s = rx_tag.replace_all(&s, " ");
+    let s = unescape_html_entities(&s);
+    s.split('\n')
+        .map(|ln| rx_ws.replace_all(ln, " ").trim().to_string())
+        .filter(|ln| !ln.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn build_prec_xml(rec: &PrecRecord) -> String {
+    let mut parts = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><PrecService>"#);
+    let push_tag = |out: &mut String, name: &str, val: &str, is_cdata: bool| {
+        if is_cdata {
+            out.push_str(&format!("<{name}><![CDATA[{}]]></{name}>", cdata(val)));
+        } else {
+            out.push_str(&format!("<{name}>{}</{name}>", xml_escape(val)));
+        }
+    };
+    push_tag(&mut parts, "판례정보일련번호", &rec.serial, false);
+    push_tag(&mut parts, "사건명", &rec.title, true);
+    push_tag(&mut parts, "사건번호", &rec.case_no, false);
+    push_tag(&mut parts, "선고일자", &rec.date, false);
+    push_tag(&mut parts, "선고", "선고", false);
+    push_tag(&mut parts, "법원명", &rec.court, false);
+    let court_code = if rec.court == "대법원" { "400201" } else { "400202" };
+    push_tag(&mut parts, "법원종류코드", court_code, false);
+    push_tag(&mut parts, "사건종류명", &rec.evt_kind, true);
+    push_tag(&mut parts, "사건종류코드", &rec.evt_kind_code, false);
+    push_tag(&mut parts, "판결유형", &rec.r#type, false);
+    push_tag(&mut parts, "판시사항", &rec.gist, true);
+    push_tag(&mut parts, "판결요지", &rec.gist, true);
+    push_tag(&mut parts, "참조조문", &rec.refs, true);
+    push_tag(&mut parts, "참조판례", &rec.ref_precs, true);
+    push_tag(&mut parts, "판례내용", &rec.content, true);
+    parts.push_str("</PrecService>");
+    parts
+}
+
+pub fn build_cgm_expc_xml(rec: &CgmExpcRecord) -> String {
+    let mut parts = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><CgmExpcService>"#);
+    let push_tag = |out: &mut String, name: &str, val: &str, is_cdata: bool| {
+        if is_cdata {
+            out.push_str(&format!("<{name}><![CDATA[{}]]></{name}>", cdata(val)));
+        } else {
+            out.push_str(&format!("<{name}>{}</{name}>", xml_escape(val)));
+        }
+    };
+    push_tag(&mut parts, "법령해석일련번호", &rec.serial, false);
+    push_tag(&mut parts, "안건명", &rec.title, true);
+    push_tag(&mut parts, "안건번호", &rec.doc_no, true);
+    push_tag(&mut parts, "해석일자", &rec.date, false);
+    push_tag(&mut parts, "해석기관코드", &rec.org_code, false);
+    push_tag(&mut parts, "해석기관명", &rec.org_name, false);
+    push_tag(&mut parts, "질의기관코드", &rec.inq_code, false);
+    push_tag(&mut parts, "질의기관명", &rec.inq_name, false);
+    push_tag(&mut parts, "관리기관코드", &rec.org_code, false);
+    push_tag(&mut parts, "등록일시", &rec.reg_dt, false);
+    push_tag(&mut parts, "질의요지", &rec.gist, true);
+    push_tag(&mut parts, "회답", &rec.reply, true);
+    push_tag(&mut parts, "이유", &rec.reason, true);
+    push_tag(&mut parts, "관련법령", &rec.refs, true);
+    push_tag(&mut parts, "데이터기준일시", &rec.data_date, false);
+    parts.push_str("</CgmExpcService>");
+    parts
+}
+
+/// 고유 임시 이름 + `O_EXCL` + fsync 로 쓴다. 고정 `.part` 이름을 미리 심볼릭 링크로 두는
+/// 공격이나 같은 디렉터리의 동시 쓰기에서 링크 대상을 자르지 않는다 (#767).
+#[allow(dead_code)]
+pub fn write_xml_atomic(out_path: &Path, xml_text: &str) -> Result<()> {
+    crate::fsutil::atomic_write(out_path, xml_text.as_bytes())
+}
+
+pub fn extract_dcm_id(text: &str) -> Option<String> {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    let rx = RX.get_or_init(|| Regex::new(r"ntstDcmId=(\d+)").unwrap());
+    rx.captures(text).map(|c| c[1].to_string())
+}
+
+pub fn make_nts_client() -> Result<Client> {
+    let policy = Policy::custom(|attempt| {
+        let url = attempt.url().as_str();
+        if url.contains("ntstDcmId=") || url.contains("taxlaw.nts.go.kr") {
+            attempt.stop()
+        } else if attempt.previous().len() >= 5 {
+            attempt.stop()
+        } else {
+            attempt.follow()
+        }
+    });
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut builder = Client::builder()
+        .redirect(policy)
+        .timeout(Duration::from_secs(30));
+    #[cfg(test)]
+    {
+        builder = builder.no_proxy();
+    }
+    Ok(builder.build()?)
+}
+
+#[allow(dead_code)]
+pub fn is_valid_nts_xml(path: &Path, expected_root: &str) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    is_valid_nts_xml_bytes(&bytes, expected_root)
+}
+
+#[allow(dead_code)]
+pub fn is_valid_nts_xml_bytes(bytes: &[u8], expected_root: &str) -> bool {
+    if bytes.len() < 40 {
+        return false;
+    }
+    let mut trimmed = bytes;
+    if trimmed.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        trimmed = &trimmed[3..];
+    }
+    let mut reader = Reader::from_reader(trimmed);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut root_seen: Option<String> = None;
+    let mut root_closed = false;
+    let mut has_child_element = false;
+    let mut stack: Vec<String> = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                if stack.is_empty() {
+                    // 복수 루트 XML 거부 (#708)
+                    if root_seen.is_some() || root_closed || name != expected_root {
+                        return false;
+                    }
+                    root_seen = Some(name.clone());
+                } else {
+                    has_child_element = true;
+                }
+                stack.push(name);
+            }
+            Ok(Event::Empty(_)) => {
+                // 빈 단일 루트(`<PrecService/>`) 및 루트 밖 빈 태그 거부 (#708)
+                if stack.is_empty() {
+                    return false;
+                }
+                has_child_element = true;
+            }
+            Ok(Event::End(e)) => {
+                let end_name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                match stack.pop() {
+                    Some(open) if open == end_name => {
+                        if stack.is_empty() {
+                            root_closed = true;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if stack.is_empty()
+                    && t.as_ref().iter().any(|b| !b.is_ascii_whitespace())
+                {
+                    return false;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => return false,
+            _ => {}
+        }
+        buf.clear();
+    }
+    root_seen.as_deref() == Some(expected_root)
+        && root_closed
+        && stack.is_empty()
+        && has_child_element
+}
+
+fn looks_like_error_html(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "access denied",
+        "too many requests",
+        "internal server error",
+        "403 forbidden",
+        "502 bad gateway",
+        "503 service",
+        "504 gateway",
+        "시스템 점검",
+        "일시적인 오류",
+        "오류가 발생",
+        "비정상적인 접근",
+        "요청하신 페이지를 찾을 수 없",
+        "잠시 후 다시",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+/// NTS 응답 본문 상한 (#910). 다른 XML 경로의 64MB 상한과 같은 값이다.
+const MAX_NTS_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// 응답 본문을 상한까지만 읽는다 (#910). 압축 응답은 reqwest 가 풀어 주므로 이 상한은 풀린 바이트에 건다.
+/// Content-Type 의 charset 라벨. 없거나 읽을 수 없으면 None(UTF-8 로 본다).
+fn charset_label(resp: &reqwest::Response) -> Option<String> {
+    let ct = resp.headers().get(reqwest::header::CONTENT_TYPE)?.to_str().ok()?;
+    for part in ct.split(';').skip(1) {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix("charset=").or_else(|| part.strip_prefix("Charset=")) {
+            return Some(v.trim().trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+async fn read_capped_text_with_limit(mut resp: reqwest::Response, limit: usize) -> Result<String> {
+    // 비-UTF-8 charset(EUC-KR 등) 응답의 한글 패턴 매칭이 깨지지 않도록
+    // 선언된 charset 으로 디코딩한다. 라벨이 없거나 모르는 값이면 UTF-8 손실 변환이다.
+    let encoding = charset_label(&resp)
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    if let Some(len) = resp.content_length() {
+        if len as u64 > limit as u64 {
+            return Err(anyhow!("response declares {len} bytes (limit {limit})"));
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if out.len() + chunk.len() > limit {
+                    return Err(anyhow!("response exceeds {limit} bytes"));
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => return Err(anyhow!("response read failed: {e}")),
+        }
+    }
+    Ok(decode_body(encoding, out))
+}
+
+/// 본문 바이트를 선언된 charset 으로 디코딩한다 (#910).
+/// UTF-8 이고 유효한 바이트열이면 버퍼를 그대로 재사용해 최대 64MB 본문이
+/// 복사본까지 두 배로 잡히지 않게 한다. BOM 제거와 깨진 바이트열의
+/// 대체 문자 처리는 종전 `encoding_rs` 디코딩과 같게 유지한다.
+fn decode_body(encoding: &'static encoding_rs::Encoding, out: Vec<u8>) -> String {
+    // UTF-16 BOM 이 있으면 encoding_rs 가 인코딩을 바꿔 읽으므로 그 경로는 맡긴다.
+    let utf16_bom = out.starts_with(&[0xFF, 0xFE]) || out.starts_with(&[0xFE, 0xFF]);
+    if encoding == encoding_rs::UTF_8 && !utf16_bom {
+        return match String::from_utf8(out) {
+            Ok(mut s) => {
+                if s.starts_with('\u{feff}') {
+                    s.drain(..'\u{feff}'.len_utf8());
+                }
+                s
+            }
+            Err(e) => encoding.decode(e.as_bytes()).0.into_owned(),
+        };
+    }
+    encoding.decode(&out).0.into_owned()
+}
+
+async fn read_capped_text(resp: reqwest::Response) -> Result<String> {
+    read_capped_text_with_limit(resp, MAX_NTS_BODY_BYTES).await
+}
+
+pub async fn resolve_dcm_id(
+    client: &Client,
+    law_prec_url: &str,
+    serial: &str,
+    limiter: &RateLimiter,
+) -> Result<Option<String>> {
+    limiter.acquire().await;
+    let base = law_prec_url.trim_end_matches('?');
+    let url = format!("{base}?precSeq={serial}&mode=0");
+    let resp = client.get(&url).header("User-Agent", UA).send().await?;
+    let status = resp.status();
+    if status.is_redirection() {
+        if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) {
+            return Ok(extract_dcm_id(loc));
+        }
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(anyhow!("HTTP {status} from {url}"));
+    }
+    let final_url = resp.url().to_string();
+    if let Some(id) = extract_dcm_id(&final_url) {
+        return Ok(Some(id));
+    }
+    let body = read_capped_text(resp).await?;
+    if let Some(id) = extract_dcm_id(&body) {
+        return Ok(Some(id));
+    }
+    if looks_like_error_html(&body) {
+        return Err(anyhow!("error or empty HTML response from {url}"));
+    }
+    Ok(None)
+}
+
+pub async fn fetch_detail(
+    client: &Client,
+    action_url: &str,
+    dcm_id: &str,
+    limiter: &RateLimiter,
+) -> Result<Value> {
+    limiter.acquire().await;
+    let param = json!({"dcmDVO": {"ntstDcmId": dcm_id, "mode": "0"}}).to_string();
+    let form = [("actionId", ACTION_ID), ("paramData", param.as_str())];
+    let resp = client
+        .post(action_url)
+        .header("User-Agent", UA)
+        .form(&form)
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(anyhow!("HTTP {status} from {action_url}"));
+    }
+    let text = read_capped_text(resp).await?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+fn extract_html_content(action_obj: &Value) -> String {
+    let body_html = action_obj
+        .get("dcmHwpEditorDVOList")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find_map(|it| {
+                if it.get("dcmFleTy").and_then(Value::as_str) == Some("html") {
+                    it.get("dcmFleByte")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or("");
+    html_to_text(body_html)
+}
+
+fn extract_refs(action_obj: &Value) -> String {
+    action_obj
+        .get("dcmRltnStttList")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|it| it.get("ntstTextNm").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("<br/>")
+        })
+        .unwrap_or_default()
+}
+
+pub fn parse_prec_response(
+    serial: &str,
+    dcm_id: String,
+    data: &Value,
+    evt: Option<&EvtInfo>,
+) -> PrecRecord {
+    if data.get("status").and_then(Value::as_str) != Some("SUCCESS") {
+        let msg = data
+            .get("message")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        return PrecRecord {
+            serial: serial.to_string(),
+            status: STATUS_API_FAIL.to_string(),
+            msg: msg.chars().take(80).collect(),
+            ntst_dcm_id: dcm_id,
+            title: String::new(),
+            case_no: String::new(),
+            date: String::new(),
+            court: String::new(),
+            r#type: String::new(),
+            evt_kind: String::new(),
+            evt_kind_code: String::new(),
+            gist: String::new(),
+            refs: String::new(),
+            ref_precs: String::new(),
+            content: String::new(),
+            xml: String::new(),
+        };
+    }
+
+    let a = data
+        .get("data")
+        .and_then(|d| d.get(ACTION_ID))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let dvo = a.get("dcmDVO").cloned().unwrap_or(Value::Null);
+    let content = extract_html_content(&a);
+    let case_no = dvo
+        .get("ntstDcmDscmCntn")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let court = case_no
+        .split('-')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let cl_cd = dvo
+        .get("ntstDcmClCd")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let dcs_cd = dvo
+        .get("ntstDcmDcsClCd")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let doc_type = if cl_cd == "09" {
+        dcs_label(dcs_cd).to_string()
+    } else {
+        cl_cd_label(&cl_cd)
+            .map(str::to_string)
+            .unwrap_or(cl_cd.clone())
+    };
+    let refs = extract_refs(&a);
+    let ref_precs = a
+        .get("trilPsagList")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|it| it.get("ntstDcmDscmCntn").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != case_no)
+                .collect::<Vec<_>>()
+                .join("<br/>")
+        })
+        .unwrap_or_default();
+
+    let mut rec = PrecRecord {
+        serial: serial.to_string(),
+        status: if content.is_empty() {
+            STATUS_EMPTY.to_string()
+        } else {
+            STATUS_OK.to_string()
+        },
+        msg: String::new(),
+        ntst_dcm_id: dcm_id,
+        title: dvo
+            .get("ntstDcmTtl")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        case_no,
+        date: normalize_yyyymmdd(
+            dvo.get("ntstDcmRgtDt")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        ),
+        court,
+        r#type: doc_type,
+        evt_kind: evt.map(|e| e.kind_name.clone()).unwrap_or_default(),
+        evt_kind_code: evt.map(|e| e.kind_code.clone()).unwrap_or_default(),
+        gist: dvo
+            .get("ntstDcmGistCntn")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        refs,
+        ref_precs,
+        content,
+        xml: String::new(),
+    };
+    rec.xml = build_prec_xml(&rec);
+    rec
+}
+
+pub fn parse_cgm_expc_response(
+    serial: &str,
+    dcm_id: String,
+    data: &Value,
+    meta: &CgmMeta,
+) -> CgmExpcRecord {
+    if data.get("status").and_then(Value::as_str) != Some("SUCCESS") {
+        let msg = data
+            .get("message")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        return CgmExpcRecord {
+            serial: serial.to_string(),
+            status: STATUS_API_FAIL.to_string(),
+            msg: msg.chars().take(80).collect(),
+            ntst_dcm_id: dcm_id,
+            title: String::new(),
+            doc_no: String::new(),
+            date: String::new(),
+            org_code: String::new(),
+            org_name: String::new(),
+            inq_code: String::new(),
+            inq_name: String::new(),
+            reg_dt: String::new(),
+            gist: String::new(),
+            reply: String::new(),
+            reason: String::new(),
+            refs: String::new(),
+            data_date: String::new(),
+            xml: String::new(),
+        };
+    }
+
+    let a = data
+        .get("data")
+        .and_then(|d| d.get(ACTION_ID))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let dvo = a.get("dcmDVO").cloned().unwrap_or(Value::Null);
+    let html_content = extract_html_content(&a);
+    let gist = dvo
+        .get("ntstDcmGistCntn")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let rply_cntn = dvo
+        .get("ntstDcmRplyCntn")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let (reply, reason) = if !rply_cntn.is_empty() {
+        (rply_cntn, html_content)
+    } else {
+        (html_content, String::new())
+    };
+    let has_body = !reply.is_empty() || !reason.is_empty() || !gist.is_empty();
+
+    let title = dvo
+        .get("ntstDcmTtl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(meta.name.trim())
+        .to_string();
+    let doc_no = dvo
+        .get("ntstDcmDscmCntn")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(meta.kind.trim())
+        .to_string();
+    let raw_date = dvo
+        .get("ntstDcmRgtDt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(meta.eff.trim());
+    let date = normalize_yyyymmdd(raw_date);
+    let raw_reg = dvo
+        .get("frsRgtDtm")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&date);
+    let reg_dt = normalize_yyyymmdd(raw_reg);
+    let data_date = if !meta.data_date.is_empty() {
+        normalize_yyyymmdd(&meta.data_date)
+    } else {
+        reg_dt.clone()
+    };
+
+    let mut rec = CgmExpcRecord {
+        serial: serial.to_string(),
+        status: if has_body {
+            STATUS_OK.to_string()
+        } else {
+            STATUS_EMPTY.to_string()
+        },
+        msg: String::new(),
+        ntst_dcm_id: dcm_id,
+        title,
+        doc_no,
+        date,
+        org_code: meta.org_code.clone(),
+        org_name: meta.org_name.clone(),
+        inq_code: meta.inq_code.clone(),
+        inq_name: meta.inq_name.clone(),
+        reg_dt,
+        gist,
+        reply,
+        reason,
+        refs: extract_refs(&a),
+        data_date,
+        xml: String::new(),
+    };
+    rec.xml = build_cgm_expc_xml(&rec);
+    rec
+}
+
+pub async fn scrape_prec_one(
+    client: &Client,
+    cfg: &NtsEndpointConfig,
+    serial: &str,
+    evt: Option<&EvtInfo>,
+    limiter: &RateLimiter,
+) -> Result<PrecRecord> {
+    let Some(dcm_id) = resolve_dcm_id(client, &cfg.law_prec_url, serial, limiter).await? else {
+        return Ok(PrecRecord {
+            serial: serial.to_string(),
+            status: STATUS_NO_DCM_ID.to_string(),
+            msg: String::new(),
+            ntst_dcm_id: String::new(),
+            title: String::new(),
+            case_no: String::new(),
+            date: String::new(),
+            court: String::new(),
+            r#type: String::new(),
+            evt_kind: String::new(),
+            evt_kind_code: String::new(),
+            gist: String::new(),
+            refs: String::new(),
+            ref_precs: String::new(),
+            content: String::new(),
+            xml: String::new(),
+        });
+    };
+    let data = fetch_detail(client, &cfg.action_url, &dcm_id, limiter).await?;
+    Ok(parse_prec_response(serial, dcm_id, &data, evt))
+}
+
+pub async fn scrape_cgm_expc_one(
+    client: &Client,
+    cfg: &NtsEndpointConfig,
+    serial: &str,
+    dcm_id: &str,
+    meta: &CgmMeta,
+    limiter: &RateLimiter,
+) -> Result<CgmExpcRecord> {
+    let data = fetch_detail(client, &cfg.action_url, dcm_id, limiter).await?;
+    Ok(parse_cgm_expc_response(serial, dcm_id.to_string(), &data, meta))
+}
+
+/// Scans cached `prec/list/page_*.xml` files to build a `serial -> EvtInfo` map.
+#[allow(dead_code)]
+pub fn load_prec_evt_map_from_list_dir(list_dir: &Path) -> HashMap<String, EvtInfo> {
+    let mut map = HashMap::new();
+    let Ok(entries) = fs::read_dir(list_dir) else {
+        return map;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().and_then(|s| s.to_str()) == Some("xml")
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.starts_with("page_"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    paths.sort();
+
+    let mut buf = Vec::new();
+    for p in paths {
+        let Ok(bytes) = fs::read(&p) else {
+            continue;
+        };
+        let mut reader = Reader::from_reader(bytes.as_slice());
+        reader.config_mut().trim_text(false);
+        let mut depth = 0usize;
+        let mut in_item = false;
+        let mut active_tag: Option<String> = None;
+        let mut active_text = String::new();
+        let mut serial = String::new();
+        let mut kind_name = String::new();
+        let mut kind_code = String::new();
+
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(e)) => {
+                    let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    if depth == 1 && tag == "prec" {
+                        in_item = true;
+                        serial.clear();
+                        kind_name.clear();
+                        kind_code.clear();
+                    } else if in_item && depth == 2 {
+                        active_tag = Some(tag);
+                        active_text.clear();
+                    }
+                    depth += 1;
+                }
+                Ok(Event::Text(e)) => {
+                    if in_item && depth == 3 && active_tag.is_some() {
+                        if let Ok(t) = e.unescape() {
+                            active_text.push_str(&t);
+                        }
+                    }
+                }
+                Ok(Event::CData(e)) => {
+                    if in_item && depth == 3 && active_tag.is_some() {
+                        active_text.push_str(&String::from_utf8_lossy(e.as_ref()));
+                    }
+                }
+                Ok(Event::End(_)) => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    if in_item && depth == 2 {
+                        if let Some(t) = active_tag.take() {
+                            let val = active_text.trim().to_string();
+                            match t.as_str() {
+                                "판례일련번호" => serial = val,
+                                "사건종류명" => kind_name = val,
+                                "사건종류코드" => kind_code = val,
+                                _ => {}
+                            }
+                        }
+                    } else if in_item && depth == 1 {
+                        if !serial.is_empty() && (!kind_name.is_empty() || !kind_code.is_empty()) {
+                            map.insert(
+                                serial.clone(),
+                                EvtInfo {
+                                    kind_name: kind_name.clone(),
+                                    kind_code: kind_code.clone(),
+                                },
+                            );
+                        }
+                        in_item = false;
+                    }
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+    map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_to_text_strips_tags_and_entities() {
+        let html = "<style>.a{color:red}</style><p>제1조 &amp; 제2조<br/>판결&nbsp;요지</p><div>&#65;&#x42;</div>";
+        assert_eq!(html_to_text(html), "제1조 & 제2조\n판결 요지\nAB");
+    }
+
+    #[test]
+    fn normalize_yyyymmdd_handles_dotted_and_compact() {
+        assert_eq!(normalize_yyyymmdd("2022.02.15"), "20220215");
+        assert_eq!(normalize_yyyymmdd("2022.8.29"), "20220829");
+        assert_eq!(normalize_yyyymmdd("2022-8-5"), "20220805");
+        assert_eq!(normalize_yyyymmdd("2022.8.29 12:30:00"), "20220829");
+        assert_eq!(normalize_yyyymmdd("2022년 8월 5일"), "20220805");
+        assert_eq!(normalize_yyyymmdd("20250119123456"), "20250119");
+        assert_eq!(normalize_yyyymmdd("2025-05-24"), "20250524");
+    }
+
+    #[test]
+    fn extract_dcm_id_parses_link() {
+        let link = "https://taxlaw.nts.go.kr/qt/USEQTA002P.do?ntstDcmId=010000000000053861";
+        assert_eq!(extract_dcm_id(link).as_deref(), Some("010000000000053861"));
+        assert_eq!(extract_dcm_id("https://www.law.go.kr/"), None);
+    }
+
+    #[test]
+    fn build_prec_xml_escapes_cdata_and_ctrl_chars() {
+        let rec = PrecRecord {
+            serial: "613735".into(),
+            status: STATUS_OK.into(),
+            msg: String::new(),
+            ntst_dcm_id: "12345".into(),
+            title: "법인세 부과처분 취소 ]]> 테스트".into(),
+            case_no: "대법원-2023-두-1234".into(),
+            date: "20240101".into(),
+            court: "대법원".into(),
+            r#type: "기각".into(),
+            evt_kind: "세무".into(),
+            evt_kind_code: "01".into(),
+            gist: "요지\x07내용".into(),
+            refs: "법인세법 제1조".into(),
+            ref_precs: String::new(),
+            content: "본문".into(),
+            xml: String::new(),
+        };
+        let xml = build_prec_xml(&rec);
+        assert!(xml.starts_with(r#"<?xml version="1.0" encoding="UTF-8"?><PrecService>"#));
+        assert!(xml.contains("<법원종류코드>400201</법원종류코드>"));
+        assert!(xml.contains("요지내용"));
+        assert!(!xml.contains('\x07'));
+        assert!(xml.contains("]]]]><![CDATA[>"));
+    }
+
+    #[test]
+    fn parse_cgm_expc_response_builds_standard_xml() {
+        let payload = json!({
+            "status": "SUCCESS",
+            "data": {
+                "ASIQTB002PR01": {
+                    "dcmDVO": {
+                        "ntstDcmTtl": "연부연납이자율 적용여부",
+                        "ntstDcmDscmCntn": "제도46014-11132",
+                        "ntstDcmRgtDt": "2001.05.16",
+                        "frsRgtDtm": "20250119",
+                        "ntstDcmGistCntn": "질의요지 본문",
+                        "ntstDcmRplyCntn": "회답 본문"
+                    },
+                    "dcmHwpEditorDVOList": [
+                        {"dcmFleTy": "html", "dcmFleByte": "<p>상세 이유 본문</p>"}
+                    ],
+                    "dcmRltnStttList": [
+                        {"ntstTextNm": "상속세 및 증여세법 제72조"}
+                    ]
+                }
+            }
+        });
+        let meta = CgmMeta {
+            org_code: "1210000".into(),
+            org_name: "국세청".into(),
+            ..Default::default()
+        };
+        let rec = parse_cgm_expc_response("196750", "010000000000053861".into(), &payload, &meta);
+        assert_eq!(rec.status, STATUS_OK);
+        assert!(rec.xml.starts_with(r#"<?xml version="1.0" encoding="UTF-8"?><CgmExpcService>"#));
+        assert!(rec.xml.contains("<법령해석일련번호>196750</법령해석일련번호>"));
+        assert!(rec.xml.contains("<해석일자>20010516</해석일자>"));
+        assert!(rec.xml.contains("<해석기관코드>1210000</해석기관코드>"));
+        assert!(rec.xml.contains("<해석기관명>국세청</해석기관명>"));
+        assert!(rec.xml.contains("<질의요지><![CDATA[질의요지 본문]]></질의요지>"));
+        assert!(rec.xml.contains("<회답><![CDATA[회답 본문]]></회답>"));
+        assert!(rec.xml.contains("<이유><![CDATA[상세 이유 본문]]></이유>"));
+        assert!(rec.xml.contains("<관련법령><![CDATA[상속세 및 증여세법 제72조]]></관련법령>"));
+    }
+
+    #[test]
+    fn html_to_text_preserves_korean_angle_brackets() {
+        let html = "<!-- 주석 --><p><주문> 원고의 청구를 기각한다.<br/><별표 1> 및 <별지 제1호서식> 참조</p>";
+        assert_eq!(
+            html_to_text(html),
+            "<주문> 원고의 청구를 기각한다.\n<별표 1> 및 <별지 제1호서식> 참조"
+        );
+    }
+
+    #[test]
+    fn is_valid_nts_xml_bytes_rejects_truncated_and_wrong_root() {
+        let ok_xml = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>1</판례정보일련번호></PrecService>"#.as_bytes();
+        assert!(is_valid_nts_xml_bytes(ok_xml, "PrecService"));
+        assert!(!is_valid_nts_xml_bytes(ok_xml, "CgmExpcService"));
+
+        let truncated = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>1</판례정보일련번호>"#.as_bytes();
+        assert!(!is_valid_nts_xml_bytes(truncated, "PrecService"));
+
+        let html_err = format!("<html><body>{}</body></html>", "error ".repeat(50));
+        assert!(!is_valid_nts_xml_bytes(html_err.as_bytes(), "PrecService"));
+
+        // 빈 루트(`<PrecService/>`, `<PrecService></PrecService>`) 및 복수 루트 XML 거부 (#708)
+        let empty_self = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService/>"#.as_bytes();
+        assert!(!is_valid_nts_xml_bytes(empty_self, "PrecService"));
+        let empty_pair = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService></PrecService>"#.as_bytes();
+        assert!(!is_valid_nts_xml_bytes(empty_pair, "PrecService"));
+        let multi_root = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><a>1</a></PrecService><PrecService><a>2</a></PrecService>"#.as_bytes();
+        assert!(!is_valid_nts_xml_bytes(multi_root, "PrecService"));
+    }
+
+    #[tokio::test]
+    async fn resolve_dcm_id_errors_on_http_503_and_error_html_instead_of_none() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_once(raw_response: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(raw_response.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            format!("http://{addr}/LSW/precInfoP.do")
+        }
+
+        let client = make_nts_client().unwrap();
+        let limiter = RateLimiter::new(1000.0);
+
+        let url_503 = spawn_once(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 19\r\nConnection: close\r\n\r\nService Unavailable",
+        )
+        .await;
+        assert!(resolve_dcm_id(&client, &url_503, "100", &limiter).await.is_err());
+
+        let url_err_html = spawn_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body>일시적인 오류가 발생했습니다.</body></html>",
+        )
+        .await;
+        assert!(resolve_dcm_id(&client, &url_err_html, "100", &limiter).await.is_err());
+
+        let url_normal_no_dcm = spawn_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body><div>대법원 판례 상세 본문</div></body></html>",
+        )
+        .await;
+        assert_eq!(
+            resolve_dcm_id(&client, &url_normal_no_dcm, "100", &limiter).await.unwrap(),
+            None
+        );
+
+        let url_ok = spawn_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><a href=\"https://taxlaw.nts.go.kr/qt/USEQTA002P.do?ntstDcmId=010000000000053861\">go</a></html>",
+        )
+        .await;
+        assert_eq!(
+            resolve_dcm_id(&client, &url_ok, "100", &limiter).await.unwrap().as_deref(),
+            Some("010000000000053861")
+        );
+    }
+
+    #[test]
+    fn decode_body_reuses_utf8_and_keeps_bom_and_lossy_semantics() {
+        assert_eq!(decode_body(encoding_rs::UTF_8, "제1조".as_bytes().to_vec()), "제1조");
+        // UTF-8 유효 입력은 복사 없이 같은 버퍼를 재사용한다(포인터·용량 유지).
+        let mut buf = Vec::with_capacity(4096);
+        buf.extend_from_slice("제1조 본문".as_bytes());
+        let (ptr, cap) = (buf.as_ptr(), buf.capacity());
+        let decoded = decode_body(encoding_rs::UTF_8, buf);
+        assert_eq!(decoded, "제1조 본문");
+        assert_eq!(decoded.as_ptr(), ptr, "decode_body copied the UTF-8 buffer");
+        assert_eq!(decoded.capacity(), cap);
+        // UTF-8 BOM 은 종전 encoding_rs 디코딩처럼 제거된다.
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice("가".as_bytes());
+        assert_eq!(decode_body(encoding_rs::UTF_8, bom), "가");
+        // 깨진 바이트열은 대체 문자로 떨어진다.
+        assert_eq!(decode_body(encoding_rs::UTF_8, vec![b'a', 0xFF, b'b']), "a\u{fffd}b");
+        // EUC-KR 선언은 그대로 그 인코딩으로 읽는다.
+        let (euc, _, _) = encoding_rs::EUC_KR.encode("가");
+        assert_eq!(decode_body(encoding_rs::EUC_KR, euc.into_owned()), "가");
+    }
+
+    #[tokio::test]
+    async fn read_capped_text_rejects_body_over_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        async fn spawn_body(body: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            format!("http://{addr}/action.do")
+        }
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let u1 = spawn_body("{\"ok\":true}").await;
+        let resp = client.get(&u1).send().await.unwrap();
+        assert_eq!(read_capped_text_with_limit(resp, 100).await.unwrap(), "{\"ok\":true}");
+        let u2 = spawn_body("{\"ok\":true,\"pad\":\"012345678901234567890123456789012345678901234567890123456789\"}").await;
+        let resp = client.get(&u2).send().await.unwrap();
+        let err = read_capped_text_with_limit(resp, 40).await.unwrap_err();
+        assert!(err.to_string().contains("exceeds 40"), "{err}");
+    }
+}

@@ -1,0 +1,645 @@
+//! 조항별 효력 기한 (#214): `ksem/klawc.py` 의 `expiry_clauses`·`addenda`·`expiry_list` 포팅.
+use crate::dom::El;
+use crate::py::Int;
+use crate::signals::days_in;
+use crate::{artnum, d8, deleted, first, is_tag, iter_tag, text, txt, Art};
+use regex::Regex;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+pub struct ExpiryTarget {
+    pub art: Int,
+    pub para: Int,
+    pub item: Int,
+    pub expires: [i64; 3],
+    pub prom: [i64; 3],
+    pub mark: Option<[i64; 3]>,
+    pub quote: String,
+}
+
+pub struct ExpirySkipped {
+    pub why: &'static str,
+    pub prom: Option<[i64; 3]>,
+    pub quote: String,
+    pub tgt: Option<(Int, Int, Int)>,
+}
+
+pub struct Expiry {
+    pub targets: Vec<ExpiryTarget>,
+    pub skipped: Vec<ExpirySkipped>,
+}
+
+impl Expiry {
+    pub fn empty() -> Self {
+        Self { targets: Vec::new(), skipped: Vec::new() }
+    }
+}
+
+struct ExpRx {
+    cand: Regex,
+    sent_split: Regex,
+    head: Regex,
+    body: Regex,
+    ref_rx: Regex,
+    sep: Regex,
+    mv: Regex,
+    seg_date: Regex,
+    add_head: Regex,
+    add_other: Regex,
+    add_seg: Regex,
+    amend_mark: Regex,
+    ymd: Regex,
+    ws: Regex,
+    proviso_next: Regex,
+    para_item_head: Regex,
+}
+
+fn rx() -> &'static ExpRx {
+    static RX: OnceLock<ExpRx> = OnceLock::new();
+    RX.get_or_init(|| ExpRx {
+        cand: Regex::new(r"개정\s*규정.*?일까지(?:만)?\s*(?:그\s*)?(?:효력|유효)").unwrap(),
+        sent_split: Regex::new(r"다\.\s*").unwrap(),
+        head: Regex::new(r"^\s*(?:제\d+조(?:의\d+)?\s*\((?:[^()]|\([^()]*\))*\)\s*)?(?:[①-⑳㉑-㉟㊱-㊿]\s*)?(?:다만\s*,?\s*)?").unwrap(),
+        body: Regex::new(r"^(?:이\s*(?:법률|법|영|규칙|조례|훈령|예규|고시|규정|지침|령)\s*(?:의\s*)?)?(?P<list>제\d+조.*?)\s*의\s*개정\s*규정은\s*(?P<y>\d{4})년\s*(?P<m>\d{1,2})월\s*(?P<d>\d{1,2})일까지(?:만)?\s*(?:그\s*)?(?:효력을\s*(?:가진다|갖는다)|유효하다)\s*\.?\s*$").unwrap(),
+        ref_rx: Regex::new(r"^(?:제(\d+)조(?:의(\d+))?)?(?:제(\d+)항)?(?:제(\d+)호(?:의(\d+))?)?").unwrap(),
+        sep: Regex::new(r"^(?:및|또는|와|과|,|·|ㆍ)").unwrap(),
+        mv: Regex::new(r"\[[^\[\]]*(?:에서|로)\s*이동[^\[\]]*\]").unwrap(),
+        seg_date: Regex::new(r"^\s*부\s*칙\s*[<(（][^>)）]*?(\d{4})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})").unwrap(),
+        add_head: Regex::new(r"^\s*부\s*칙\s*(?:<[^>]*>|\((?:제\s*\d|개정)[^)]*\))?\s*").unwrap(),
+        add_other: Regex::new(r"^\s*부\s*칙\s*\(([^)]*)").unwrap(),
+        add_seg: Regex::new(r"부\s*칙\s*[<(（]").unwrap(),
+        amend_mark: Regex::new(r"[<〈＜\[〔【]\s*(?:개\s*정|신\s*설|전\s*문\s*개\s*정|본\s*조\s*신\s*설|제\s*목\s*개\s*정)([^>〉＞\]〕】]*)[>〉＞\]〕】]").unwrap(),
+        ymd: Regex::new(r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})").unwrap(),
+        ws: Regex::new(r"\s+").unwrap(),
+        proviso_next: Regex::new(r"^\s*(?:다만|단)\s*,").unwrap(),
+        para_item_head: Regex::new(r"\s*(\d+)(?:의(\d+))?\.").unwrap(),
+    })
+}
+
+fn is_other_addendum(s: &str) -> bool {
+    let Some(c) = rx().add_other.captures(s) else { return false };
+    let rest = c.get(1).map_or("", |g| g.as_str());
+    if rest.starts_with("개정") {
+        return false;
+    }
+    if let Some(r) = rest.strip_prefix('제') {
+        let r = r.trim_start();
+        if r.chars().next().map_or(false, |ch| ch.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn split_after_da_dot(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut last = 0usize;
+    let da_len = "다".len();
+    for m in rx().sent_split.find_iter(s) {
+        out.push(&s[last..m.start() + da_len]);
+        last = m.end();
+    }
+    out.push(&s[last..]);
+    out
+}
+
+fn take_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+type Ref3 = (Int, Int, Int);
+
+fn exp_ref(s: &str, i: usize, prev: Option<&Ref3>) -> Option<(Ref3, usize)> {
+    let tail = &s[i..];
+    let c = rx().ref_rx.captures(tail)?;
+    let m0 = c.get(0)?;
+    if m0.end() == 0 {
+        return None;
+    }
+    let a = c.get(1).map(|g| g.as_str());
+    let p = c.get(3).map(|g| g.as_str());
+    let it = c.get(4).map(|g| g.as_str());
+    let item = match it {
+        Some(v) => artnum(v, c.get(5).map_or("", |g| g.as_str())).ok()?,
+        None => Int::Small(0),
+    };
+    let end = i + m0.end();
+    if let Some(av) = a {
+        let ac = artnum(av, c.get(2).map_or("", |g| g.as_str())).ok()?;
+        let pv = match p {
+            Some(v) => crate::py::py_int(v).ok()?,
+            None => Int::Small(0),
+        };
+        return Some(((ac, pv, item), end));
+    }
+    let pr = prev?;
+    if (p.is_some() && pr.1.is_zero()) || (p.is_none() && pr.2.is_zero()) {
+        return None;
+    }
+    let pv = match p {
+        Some(v) => crate::py::py_int(v).ok()?,
+        None => pr.1.clone(),
+    };
+    Some(((pr.0.clone(), pv, item), end))
+}
+
+fn ref_depth(x: &Ref3) -> u8 {
+    if !x.2.is_zero() {
+        3
+    } else if !x.1.is_zero() {
+        2
+    } else {
+        1
+    }
+}
+
+fn same_parent(lo: &Ref3, hi: &Ref3, d: u8) -> bool {
+    match d {
+        1 => true,
+        2 => lo.0 == hi.0,
+        _ => lo.0 == hi.0 && lo.1 == hi.1,
+    }
+}
+
+fn expiry_list(raw: &str) -> Option<Vec<(Ref3, Option<Ref3>)>> {
+    let s = rx().ws.replace_all(raw, "");
+    let s = s.as_ref();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    let mut prev: Option<Ref3> = None;
+    loop {
+        let (lo, mut next_i) = exp_ref(s, i, prev.as_ref())?;
+        let mut hi: Option<Ref3> = None;
+        prev = Some(lo.clone());
+        if s[next_i..].starts_with("부터") {
+            let (h, h_end) = exp_ref(s, next_i + "부터".len(), Some(&lo))?;
+            if !s[h_end..].starts_with("까지") {
+                return None;
+            }
+            let dl = ref_depth(&lo);
+            let dh = ref_depth(&h);
+            if dl != dh || !same_parent(&lo, &h, dl) || !(lo < h) {
+                return None;
+            }
+            next_i = h_end + "까지".len();
+            prev = Some(h.clone());
+            hi = Some(h);
+        }
+        out.push((lo, hi));
+        if next_i == s.len() {
+            return Some(out);
+        }
+        let m = rx().sep.find(&s[next_i..])?;
+        i = next_i + m.end();
+    }
+}
+
+fn exp_expand(lo: &Ref3, hi: Option<&Ref3>, arts: &[&Art]) -> Vec<Ref3> {
+    let hi = hi.unwrap_or(lo);
+    let mut set: BTreeSet<Ref3> = BTreeSet::new();
+    if lo.1.is_zero() && lo.2.is_zero() {
+        for a in arts {
+            if lo.0 <= a.code && a.code <= hi.0 {
+                set.insert((a.code.clone(), Int::Small(0), Int::Small(0)));
+            }
+        }
+        return set.into_iter().collect();
+    }
+    let ps: Vec<(&Int, &crate::Para)> = arts
+        .iter()
+        .filter(|a| a.code == lo.0)
+        .flat_map(|a| a.paras.iter().filter(|p| !p.deleted).map(move |p| (&a.code, p)))
+        .collect();
+    if lo.2.is_zero() {
+        for (c, p) in ps {
+            if lo.1 <= p.no && p.no <= hi.1 {
+                set.insert((c.clone(), p.no.clone(), Int::Small(0)));
+            }
+        }
+        return set.into_iter().collect();
+    }
+    for (c, p) in ps {
+        if p.no == lo.1 {
+            for it in &p.items {
+                if lo.2 <= it.no && it.no <= hi.2 {
+                    let stripped = rx().para_item_head.replace(&it.text, "");
+                    if !deleted(&stripped) {
+                        set.insert((c.clone(), p.no.clone(), it.no.clone()));
+                    }
+                }
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn exp_marks(text: &str, only_whole: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for c in rx().amend_mark.captures_iter(text) {
+        let full = c.get(0).unwrap().as_str();
+        let compact = rx().ws.replace_all(full, "");
+        // 첫 글자([<〈＜〔【]) 제거
+        let mut chars = compact.chars();
+        chars.next();
+        let k = chars.as_str();
+        if k.starts_with("제목개정") {
+            continue;
+        }
+        if only_whole && !(k.starts_with("전문개정") || k.starts_with("본조신설")) {
+            continue;
+        }
+        let inner = c.get(1).map_or("", |g| g.as_str());
+        for d in rx().ymd.captures_iter(inner) {
+            let y = d.get(1).unwrap().as_str();
+            let mo: i64 = d.get(2).unwrap().as_str().parse().unwrap_or(0);
+            let dd: i64 = d.get(3).unwrap().as_str().parse().unwrap_or(0);
+            out.push(format!("{y}{mo:02}{dd:02}"));
+        }
+    }
+    out
+}
+
+fn exp_last_mark(tgt: &Ref3, arts: &[&Art], notes: &BTreeMap<Int, String>) -> (String, String) {
+    let (code, para, item) = tgt;
+    let mut marks: Vec<String> = Vec::new();
+    let mut moves: Vec<String> = Vec::new();
+    let is_para_or_item = !para.is_zero() || !item.is_zero();
+    let note = notes.get(code).map_or("", |s| s.as_str());
+    for a in arts {
+        if &a.code != code {
+            continue;
+        }
+        let mut body: Vec<&str> = Vec::new();
+        body.push(&a.text);
+        for p in &a.paras {
+            body.push(&p.text);
+            for it in &p.items {
+                body.push(&it.text);
+                for sb in &it.subs {
+                    body.push(&sb.text);
+                }
+            }
+        }
+        let mut whole = body.join(" ");
+        whole.push(' ');
+        whole.push_str(note);
+        marks.extend(exp_marks(&whole, is_para_or_item));
+        marks.extend(exp_marks(&a.text, false));
+        marks.extend(exp_marks(note, false));
+        if is_para_or_item {
+            for p in &a.paras {
+                if &p.no == para {
+                    marks.extend(exp_marks(&p.text, false));
+                    for it in &p.items {
+                        if item.is_zero() || &it.no == item {
+                            marks.extend(exp_marks(&it.text, false));
+                            for sb in &it.subs {
+                                marks.extend(exp_marks(&sb.text, false));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for m in rx().mv.find_iter(&whole) {
+            let mut ds: Vec<String> = Vec::new();
+            for d in rx().ymd.captures_iter(m.as_str()) {
+                let y = d.get(1).unwrap().as_str();
+                let mo: i64 = d.get(2).unwrap().as_str().parse().unwrap_or(0);
+                let dd: i64 = d.get(3).unwrap().as_str().parse().unwrap_or(0);
+                ds.push(format!("{y}{mo:02}{dd:02}"));
+            }
+            moves.push(ds.into_iter().max().unwrap_or_else(|| "99999999".to_string()));
+        }
+    }
+    (marks.into_iter().max().unwrap_or_default(), moves.into_iter().max().unwrap_or_default())
+}
+
+fn addenda(root: El) -> Vec<(Option<[i64; 3]>, String)> {
+    let ordin = iter_tag(root, "자치법규기본정보").next().is_some();
+    let mut out = Vec::new();
+    for u in root.descendants() {
+        if !is_tag(&u, "부칙단위") && !is_tag(&u, "부칙") {
+            continue;
+        }
+        let mut groups: Vec<(Option<[i64; 3]>, Vec<String>)> = Vec::new();
+        for c in u.children() {
+            if is_tag(&c, "부칙공포일자") {
+                let d = d8(c.text().unwrap_or(""));
+                groups.push((d, Vec::new()));
+            } else if is_tag(&c, "부칙내용") {
+                if let Some(t) = text(c) {
+                    if !t.is_empty() {
+                        if groups.is_empty() {
+                            groups.push((None, Vec::new()));
+                        }
+                        groups.last_mut().unwrap().1.push(t.to_string());
+                    }
+                }
+            }
+        }
+        for (d, ts) in groups {
+            let body = ts.join("\n");
+            let segs: Vec<String> = if ordin {
+                let mut starts: Vec<usize> = rx().add_seg.find_iter(&body).map(|m| m.start()).collect();
+                if starts.first().copied() != Some(0) {
+                    starts.insert(0, 0);
+                }
+                let mut v = Vec::new();
+                for w in starts.windows(2) {
+                    let s = &body[w[0]..w[1]];
+                    if !s.trim().is_empty() {
+                        v.push(s.to_string());
+                    }
+                }
+                if let Some(&last_s) = starts.last() {
+                    let s = &body[last_s..];
+                    if !s.trim().is_empty() {
+                        v.push(s.to_string());
+                    }
+                }
+                v
+            } else {
+                vec![body]
+            };
+            if segs.len() == 1 {
+                out.push((d, segs.into_iter().next().unwrap()));
+                continue;
+            }
+            for x in segs {
+                let sd = rx().seg_date.captures(&x).map(|c| {
+                    [
+                        c.get(1).unwrap().as_str().parse().unwrap_or(0),
+                        c.get(2).unwrap().as_str().parse().unwrap_or(0),
+                        c.get(3).unwrap().as_str().parse().unwrap_or(0),
+                    ]
+                });
+                out.push((sd, x));
+            }
+        }
+    }
+    out
+}
+
+pub fn expiry_clauses(root: El, info: Option<El>, articles: &[Art], units: &[El]) -> Expiry {
+    let arts: Vec<&Art> = articles.iter().filter(|a| !a.deleted).collect();
+    let mut notes: BTreeMap<Int, String> = BTreeMap::new();
+    for &u in units {
+        let parts: Vec<&str> = iter_tag(u, "조문참고자료").map(|x| x.text().unwrap_or("")).collect();
+        let t = parts.join(" ");
+        if !t.trim().is_empty() {
+            if let Ok(code) = artnum(&txt(u, "조문번호"), &txt(u, "조문가지번호")) {
+                let entry = notes.entry(code).or_default();
+                entry.push(' ');
+                entry.push_str(&t);
+            }
+        }
+    }
+    let rewritten = if first(info, &["제개정구분", "제개정구분명"], true).contains("전부개정") {
+        d8(&first(info, &["공포일자", "발령일자"], true))
+    } else {
+        None
+    };
+    let mut best: BTreeMap<Ref3, ExpiryTarget> = BTreeMap::new();
+    let mut skipped: Vec<ExpirySkipped> = Vec::new();
+    for (prom, body) in addenda(root) {
+        if !body.contains("개정") {
+            continue;
+        }
+        let flat = rx().ws.replace_all(body.trim(), " ");
+        let other = is_other_addendum(&flat);
+        let head_stripped = rx().add_head.replace(&flat, "");
+        let sents = split_after_da_dot(&head_stripped);
+        for (k, sent) in sents.iter().enumerate() {
+            if !rx().cand.is_match(sent) {
+                continue;
+            }
+            let hm = rx().head.find(sent).unwrap();
+            let tail = &sent[hm.end()..];
+            let m = rx().body.captures(tail);
+            if other || sent.contains('「') {
+                skipped.push(ExpirySkipped { why: "otherLaw", prom, quote: take_chars(sent.trim(), 240), tgt: None });
+                continue;
+            }
+            let refs = m.as_ref().and_then(|c| expiry_list(c.name("list").unwrap().as_str()));
+            let Some(refs) = refs else {
+                skipped.push(ExpirySkipped { why: "unread", prom, quote: take_chars(sent.trim(), 240), tgt: None });
+                continue;
+            };
+            if k + 1 < sents.len() && rx().proviso_next.is_match(sents[k + 1]) {
+                skipped.push(ExpirySkipped { why: "proviso", prom, quote: take_chars(sent.trim(), 240), tgt: None });
+                continue;
+            }
+            let cap = m.unwrap();
+            let until: [i64; 3] = [
+                cap.name("y").unwrap().as_str().parse().unwrap_or(0),
+                cap.name("m").unwrap().as_str().parse().unwrap_or(0),
+                cap.name("d").unwrap().as_str().parse().unwrap_or(0),
+            ];
+            let Some(p) = prom else {
+                skipped.push(ExpirySkipped { why: "noDate", prom, quote: take_chars(sent.trim(), 240), tgt: None });
+                continue;
+            };
+            if until[0] < 1 || !(1..=days_in(until[0], until[1])).contains(&until[2]) {
+                skipped.push(ExpirySkipped { why: "noDate", prom, quote: take_chars(sent.trim(), 240), tgt: None });
+                continue;
+            }
+            if let Some(rw) = rewritten {
+                if p < rw {
+                    skipped.push(ExpirySkipped { why: "rewritten", prom, quote: take_chars(sent.trim(), 240), tgt: None });
+                    continue;
+                }
+            }
+            let p8 = format!("{:04}{:02}{:02}", p[0], p[1], p[2]);
+            for (lo, hi) in refs {
+                let tgts = exp_expand(&lo, hi.as_ref(), &arts);
+                if tgts.is_empty() {
+                    skipped.push(ExpirySkipped {
+                        why: "noTarget",
+                        prom,
+                        quote: take_chars(sent.trim(), 240),
+                        tgt: Some(lo.clone()),
+                    });
+                }
+                for t in tgts {
+                    let (mark, mv) = exp_last_mark(&t, &arts, &notes);
+                    if mv > p8 || mark > p8 {
+                        skipped.push(ExpirySkipped {
+                            why: if mv > p8 { "moved" } else { "reamended" },
+                            prom,
+                            quote: take_chars(sent.trim(), 240),
+                            tgt: Some(t),
+                        });
+                        continue;
+                    }
+                    let row = ExpiryTarget {
+                        art: t.0.clone(),
+                        para: t.1.clone(),
+                        item: t.2.clone(),
+                        expires: until,
+                        prom: p,
+                        mark: if mark.is_empty() { None } else { d8(&mark) },
+                        quote: take_chars(tail.trim(), 240),
+                    };
+                    let replace = match best.get(&t) {
+                        None => true,
+                        // 같은 조항을 가리키는 기한이 여럿이면 나중에 공포된 개정이 이긴다.
+                        // 기한이 긴 쪽을 남기면 기한을 앞당기는 개정(단축)이 사라진다 (#843).
+                        // 같은 부칙 안에서 겹치면 짧은 기한을 택한다.
+                        Some(cur) => row.prom > cur.prom || (row.prom == cur.prom && row.expires < cur.expires),
+                    };
+                    if replace {
+                        best.insert(t, row);
+                    }
+                }
+            }
+        }
+    }
+    Expiry { targets: best.into_values().collect(), skipped }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::parse_law_bytes;
+
+    #[test]
+    fn expiry_extracts_multi_para_and_filters_reamended_other_law_proviso() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<법령>
+  <기본정보>
+    <법령ID>999214</법령ID>
+    <법령명_한글>효력기한시험법</법령명_한글>
+    <법종구분>법률</법종구분>
+    <시행일자>20260101</시행일자>
+  </기본정보>
+  <조문>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>53</조문번호>
+      <조문내용>제53조(연장 근로의 제한)</조문내용>
+      <항>
+        <항번호>③</항번호>
+        <항내용>③ 상시 30명 미만 근로자를 사용하는 사용자는 1주간에 8시간을 초과하지 아니하는 범위에서 근로시간을 추가로 연장할 수 있다. &lt;개정 2018. 3. 20.&gt;</항내용>
+      </항>
+      <항>
+        <항번호>⑥</항번호>
+        <항내용>⑥ 제3항에 따른 합의는 서면으로 하여야 한다. &lt;개정 2018. 3. 20.&gt;</항내용>
+      </항>
+    </조문단위>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>54</조문번호>
+      <조문내용>제54조(재개정 조항) 사용자는 휴게시간을 주어야 한다. &lt;개정 2023. 5. 1.&gt;</조문내용>
+    </조문단위>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>55</조문번호>
+      <조문내용>제55조(단서 부칙 조항) 사용자는 유급휴일을 보장하여야 한다. &lt;개정 2018. 3. 20.&gt;</조문내용>
+    </조문단위>
+  </조문>
+  <부칙>
+    <부칙단위>
+      <부칙공포일자>20180320</부칙공포일자>
+      <부칙내용>부칙 &lt;제15513호, 2018. 3. 20.&gt;
+제2조(유효기간) 제53조제3항 및 제6항의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제3조(재개정 대상) 제54조의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제4조(다른 법률) 「다른시험법」 제53조제3항의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제5조(단서) 제55조의 개정규정은 2022년 12월 31일까지 효력을 가진다. 다만, 예외를 둔다.</부칙내용>
+    </부칙단위>
+  </부칙>
+</법령>"#;
+        let law = parse_law_bytes("test_214.xml", xml.as_bytes(), false, None, false).expect("law parsed");
+        assert_eq!(law.expiry.targets.len(), 2);
+        let paras: Vec<(crate::py::Int, [i64; 3])> = law
+            .expiry
+            .targets
+            .iter()
+            .map(|t| (t.para.clone(), t.expires))
+            .collect();
+        assert_eq!(paras, vec![(crate::py::Int::Small(3), [2022, 12, 31]), (crate::py::Int::Small(6), [2022, 12, 31])]);
+        assert!(law.expiry.targets.iter().all(|t| t.mark == Some([2018, 3, 20])));
+
+        let reasons: Vec<&str> = law.expiry.skipped.iter().map(|s| s.why).collect();
+        assert!(reasons.contains(&"reamended"), "expected reamended in {reasons:?}");
+        assert!(reasons.contains(&"otherLaw"), "expected otherLaw in {reasons:?}");
+        assert!(reasons.contains(&"proviso"), "expected proviso in {reasons:?}");
+    }
+
+    #[test]
+    fn expiry_rejects_year_zero_date_as_no_date_771() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<법령>
+  <기본정보>
+    <법령ID>999771</법령ID>
+    <법령명_한글>연도영기한시험법</법령명_한글>
+    <법종구분>법률</법종구분>
+    <시행일자>20260101</시행일자>
+  </기본정보>
+  <조문>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>10</조문번호>
+      <조문내용>제10조(시험) 사용자는 기준을 지켜야 한다. &lt;개정 2018. 3. 20.&gt;</조문내용>
+    </조문단위>
+  </조문>
+  <부칙>
+    <부칙단위>
+      <부칙공포일자>20180320</부칙공포일자>
+      <부칙내용>부칙 &lt;제1호, 2018. 3. 20.&gt; 제2조(유효기간) 제10조의 개정규정은 0000년 2월 29일까지 효력을 가진다.</부칙내용>
+    </부칙단위>
+  </부칙>
+</법령>"#;
+        let law = parse_law_bytes("test_771.xml", xml.as_bytes(), false, None, false).expect("law parsed");
+        assert!(law.expiry.targets.is_empty());
+        assert!(law.expiry.skipped.iter().any(|s| s.why == "noDate"));
+    }
+
+    #[test]
+    fn expiry_keeps_shortening_amendment_from_latest_promulgation_843() {
+        let xml = |first: &str, second: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<법령>
+  <기본정보>
+    <법령ID>999843</법령ID>
+    <법령명_한글>단축기한시험법</법령명_한글>
+    <법종구분>법률</법종구분>
+    <시행일자>20260101</시행일자>
+  </기본정보>
+  <조문>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>10</조문번호>
+      <조문내용>제10조(시험) 사용자는 기준을 지켜야 한다. &lt;개정 2018. 3. 20.&gt;</조문내용>
+    </조문단위>
+  </조문>
+  <부칙>
+    <부칙단위>
+      <부칙공포일자>20200101</부칙공포일자>
+      <부칙내용>부칙 &lt;제1호, 2020. 1. 1.&gt; 제2조(유효기간) 제10조의 개정규정은 {first}까지 효력을 가진다.</부칙내용>
+    </부칙단위>
+    <부칙단위>
+      <부칙공포일자>20240101</부칙공포일자>
+      <부칙내용>부칙 &lt;제2호, 2024. 1. 1.&gt; 제2조(유효기간) 제10조의 개정규정은 {second}까지 효력을 가진다.</부칙내용>
+    </부칙단위>
+  </부칙>
+</법령>"#
+            )
+        };
+        // 뒤에 공포된 개정이 기한을 앞당긴 경우(단축)는 단축된 기한을 남긴다.
+        let shortened = xml("2030년 12월 31일", "2025년 6월 30일");
+        let law = parse_law_bytes("test_843.xml", shortened.as_bytes(), false, None, false).expect("law parsed");
+        assert_eq!(law.expiry.targets.len(), 1);
+        let t = &law.expiry.targets[0];
+        assert_eq!(t.expires, [2025, 6, 30], "늦게 공포된 단축 개정이 이겨야 한다");
+        assert_eq!(t.prom, [2024, 1, 1]);
+
+        // 반대 방향(뒤의 개정이 기한을 늘림)도 최신 공포일을 따른다.
+        let lengthened = xml("2025년 6월 30일", "2030년 12월 31일");
+        let law2 = parse_law_bytes("test_843b.xml", lengthened.as_bytes(), false, None, false).expect("law parsed");
+        assert_eq!(law2.expiry.targets.len(), 1);
+        assert_eq!(law2.expiry.targets[0].expires, [2030, 12, 31]);
+        assert_eq!(law2.expiry.targets[0].prom, [2024, 1, 1]);
+    }
+}
+
