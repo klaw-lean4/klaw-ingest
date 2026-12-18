@@ -1,0 +1,303 @@
+use klaw_bills::auth::{AssemblyApiKey, AuthError};
+use klaw_bills::client::{
+    parse_open_assembly_response, BillQuery, BillSource, ClientError, OpenAssemblyClient,
+};
+use klaw_bills::crosscheck::{
+    cross_check_against_table, unit_coord_key, ComparisonRow, CrossCheckStatus,
+};
+use klaw_bills::patcher::{
+    build_legislative_patch, classify_bill, parse_partial_amend_ops, parse_unit_coord,
+    read_bill_patch_jsonl, write_bill_patch_jsonl, AmendmentKind, BILL_PATCH_PRODUCER,
+    BILL_PATCH_SCHEMA_ID,
+};
+use klaw_spec::bill_patch::{LegislativePatch, PartialAmendOp};
+use klaw_spec::{CalendarDate, Conservation, CorpusKind, DocUid, UnitCoord};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+fn fixture_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("assembly")
+        .join(name)
+}
+
+fn sample_doc() -> DocUid {
+    DocUid {
+        corpus: CorpusKind::Law,
+        raw_id: "011357".to_string(),
+        mst: "253527".to_string(),
+        eff_date: CalendarDate::new(2026, 1, 1).unwrap(),
+    }
+}
+
+#[test]
+fn auth_key_redacts_in_debug_display_and_errors() {
+    let secret = "TEST_SYNTHETIC_SECRET_VALUE_987654";
+    let key = AssemblyApiKey::from_raw(format!("  {secret}\r\n")).unwrap();
+
+    assert_eq!(format!("{key:?}"), "AssemblyApiKey([REDACTED])");
+    assert_eq!(format!("{key}"), "AssemblyApiKey([REDACTED])");
+    assert!(!format!("{key:?}").contains(secret));
+    assert!(!format!("{key}").contains(secret));
+
+    let redacted = key.redact_text(&format!(
+        "request failed for https://open.assembly.go.kr?KEY={secret}&AGE=22"
+    ));
+    assert!(!redacted.contains(secret));
+    assert!(redacted.contains("KEY=[REDACTED]"));
+
+    // Empty key must be rejected
+    assert!(matches!(
+        AssemblyApiKey::from_raw("  \r\n\t "),
+        Err(AuthError::EmptyKey)
+    ));
+
+    // Precedence: env_key > key_file > env_key_file
+    let tmp = std::env::temp_dir().join("klaw_bills_test_key_file.txt");
+    std::fs::write(&tmp, "FILE_SYNTHETIC_KEY\r\n").unwrap();
+
+    let from_env = AssemblyApiKey::load_with_env(Some(&tmp), Some(secret), None).unwrap();
+    assert_eq!(from_env, key);
+
+    let from_file = AssemblyApiKey::load_with_env(Some(&tmp), None, None).unwrap();
+    assert_eq!(
+        from_file,
+        AssemblyApiKey::from_raw("FILE_SYNTHETIC_KEY").unwrap()
+    );
+
+    let from_env_file =
+        AssemblyApiKey::load_with_env(None, None, Some(tmp.to_str().unwrap())).unwrap();
+    assert_eq!(from_env_file, from_file);
+
+    let _ = std::fs::remove_file(&tmp);
+
+    // Missing all sources
+    assert!(matches!(
+        AssemblyApiKey::load_with_env(None, None, None),
+        Err(AuthError::MissingKey)
+    ));
+}
+
+#[test]
+fn client_error_path_redacts_api_key() {
+    let secret = "TEST_ERR_PATH_SECRET_12345";
+    let key = AssemblyApiKey::from_raw(secret).unwrap();
+    // Invalid scheme triggers immediate error without any network call
+    let client = OpenAssemblyClient::with_endpoint(key, "http://[::1]:1/invalid").unwrap();
+    let err = client
+        .fetch_bills(&BillQuery::new("22", 1, 10))
+        .expect_err("connection to closed local port must fail");
+    let msg = err.to_string();
+    assert!(!msg.contains(secret), "error leaked secret: {msg}");
+}
+
+#[test]
+fn parse_openapi_fixture_with_sha256_provenance() {
+    let bytes = std::fs::read(fixture_path("openapi_sample.json")).unwrap();
+    let page = parse_open_assembly_response(
+        &bytes,
+        "https://open.assembly.go.kr/portal/openapi/nzmimeepazxkubdpn?KEY=[REDACTED]&AGE=22",
+    )
+    .unwrap();
+
+    assert_eq!(page.total_count, 2);
+    assert_eq!(page.result_code, "INFO-000");
+    assert_eq!(page.payload_sha256.len(), 64);
+    assert_eq!(page.items.len(), 2);
+
+    let first = &page.items[0];
+    assert_eq!(first.bill_no, "2200001");
+    assert_eq!(first.bill_name, "개인정보 보호법 일부개정법률안");
+    assert_eq!(first.propose_dt, CalendarDate::new(2026, 3, 15).unwrap());
+    assert_eq!(first.committee.as_deref(), Some("정무위원회"));
+    assert_eq!(first.proc_result.as_deref(), Some("계류"));
+    assert_eq!(first.age, "22");
+
+    let second = &page.items[1];
+    assert_eq!(second.bill_no, "2200002");
+    assert_eq!(second.proc_result, None);
+}
+
+#[test]
+fn parse_openapi_error_envelope_fails_cleanly() {
+    let body = r#"{"RESULT":{"CODE":"ERROR-300","MESSAGE":"필수 값이 누락되어 있습니다."}}"#.as_bytes();
+    let err = parse_open_assembly_response(body, "fixture://error").unwrap_err();
+    assert!(matches!(
+        err,
+        ClientError::ApiError { code, .. } if code == "ERROR-300"
+    ));
+}
+
+#[test]
+fn patcher_classifies_and_parses_all_ops_plus_addendum() {
+    let doc = sample_doc();
+    let body = std::fs::read_to_string(fixture_path("partial_amend_sample.txt")).unwrap();
+    let eff = CalendarDate::new(2026, 7, 1).unwrap();
+
+    assert_eq!(
+        classify_bill("개인정보 보호법 일부개정법률안", &body),
+        AmendmentKind::PartialAmend
+    );
+    assert_eq!(
+        classify_bill("개인정보 보호법 전부개정법률안", ""),
+        AmendmentKind::FullAmend
+    );
+    assert_eq!(
+        classify_bill("인공지능 기본법안", "제1조(목적) 이 법은 ..."),
+        AmendmentKind::Enact
+    );
+
+    let ops = parse_partial_amend_ops(&doc, &body, eff);
+    assert_eq!(ops.len(), 5, "expected 4 partial ops + 1 transitional op: {ops:?}");
+
+    assert_eq!(
+        ops[0],
+        PartialAmendOp::ReplaceSpan {
+            target: parse_unit_coord(&doc, "제1조제1항").unwrap(),
+            old_span: "기존 보호 기준".to_string(),
+            new_span: "강화된 보호 기준".to_string(),
+        }
+    );
+    assert_eq!(
+        ops[1],
+        PartialAmendOp::InsertUnit {
+            target: parse_unit_coord(&doc, "제10조의2제2항").unwrap(),
+            text: "② 개인정보처리자는 자동화된 결정에 대한 설명 요구권을 보장하여야 한다."
+                .to_string(),
+        }
+    );
+    assert_eq!(
+        ops[2],
+        PartialAmendOp::DeleteUnit {
+            target: parse_unit_coord(&doc, "제15조제3항제2호").unwrap(),
+        }
+    );
+    assert_eq!(
+        ops[3],
+        PartialAmendOp::RenumberUnit {
+            from: parse_unit_coord(&doc, "제20조제2항").unwrap(),
+            to: parse_unit_coord(&doc, "제20조제3항").unwrap(),
+        }
+    );
+    assert_eq!(
+        ops[4],
+        PartialAmendOp::TransitionalCondition {
+            target: UnitCoord(doc.clone(), "부칙".to_string(), None, None, None),
+            condition_text:
+                "제2조(경과조치) 이 법 시행 당시 종전의 규정에 따라 처리 중인 사안은 종전의 규정에 따른다."
+                    .to_string(),
+            effective_from: Some(CalendarDate::new(2026, 7, 1).unwrap()),
+        }
+    );
+}
+
+#[test]
+fn jsonl_roundtrip_and_conservation_check() {
+    let doc = sample_doc();
+    let eff = CalendarDate::new(2026, 7, 1).unwrap();
+    let body = std::fs::read_to_string(fixture_path("partial_amend_sample.txt")).unwrap();
+
+    let patches = vec![
+        build_legislative_patch(doc.clone(), "인공지능 기본법안", "", eff),
+        build_legislative_patch(doc.clone(), "개인정보 보호법 전부개정법률안", "", eff),
+        build_legislative_patch(doc, "개인정보 보호법 일부개정법률안", &body, eff),
+    ];
+
+    assert!(matches!(patches[0], LegislativePatch::EnactLaw { .. }));
+    assert!(matches!(patches[1], LegislativePatch::FullAmendLaw { .. }));
+    assert!(matches!(patches[2], LegislativePatch::PartialAmendOp { .. }));
+
+    // Bad conservation must fail
+    let mut bad_buf = Vec::new();
+    let bad = Conservation {
+        input: 3,
+        ok: 2,
+        failed: 0,
+        skipped: 0,
+    };
+    assert!(write_bill_patch_jsonl(&mut bad_buf, &patches, bad).is_err());
+
+    // Valid conservation succeeds and round-trips cleanly
+    let mut buf = Vec::new();
+    let good = Conservation {
+        input: 3,
+        ok: 3,
+        failed: 0,
+        skipped: 0,
+    };
+    write_bill_patch_jsonl(&mut buf, &patches, good).unwrap();
+
+    let serialized = String::from_utf8(buf).unwrap();
+    let (header, decoded) = read_bill_patch_jsonl(&serialized).unwrap();
+    assert_eq!(header.schema_id, BILL_PATCH_SCHEMA_ID);
+    assert_eq!(header.producer, BILL_PATCH_PRODUCER);
+    assert_eq!(header.expected_rows, 3);
+    assert_eq!(decoded, patches);
+}
+
+#[test]
+fn crosscheck_reports_verified_baseline_mismatch_and_needs_review() {
+    let doc = sample_doc();
+    let t_verified = parse_unit_coord(&doc, "제1조제1항").unwrap();
+    let t_baseline = parse_unit_coord(&doc, "제2조제1항").unwrap();
+    let t_review = parse_unit_coord(&doc, "제3조제1항").unwrap();
+
+    let mut baseline = BTreeMap::new();
+    baseline.insert(
+        unit_coord_key(&t_verified),
+        "① 이 법은 기존 보호 기준을 정한다.".to_string(),
+    );
+    baseline.insert(
+        unit_coord_key(&t_baseline),
+        "① 현행 스냅샷 조문 A.".to_string(),
+    );
+    baseline.insert(
+        unit_coord_key(&t_review),
+        "① 원래 문구 X를 적용한다.".to_string(),
+    );
+
+    let ops = vec![
+        PartialAmendOp::ReplaceSpan {
+            target: t_verified.clone(),
+            old_span: "기존 보호 기준".to_string(),
+            new_span: "강화된 보호 기준".to_string(),
+        },
+        PartialAmendOp::ReplaceSpan {
+            target: t_review.clone(),
+            old_span: "원래 문구 X".to_string(),
+            new_span: "개정 문구 Y".to_string(),
+        },
+    ];
+
+    let table_rows = vec![
+        ComparisonRow {
+            target: t_verified.clone(),
+            current_text: "①  이 법은 기존 보호 기준을 정한다.".to_string(),
+            amended_text: "① 이 법은 강화된 보호 기준을 정한다.".to_string(),
+        },
+        ComparisonRow {
+            target: t_baseline.clone(),
+            current_text: "① 타법개정으로 달라진 대비표 현행 문구 B.".to_string(),
+            amended_text: "① 개정안 문구.".to_string(),
+        },
+        ComparisonRow {
+            target: t_review.clone(),
+            current_text: "① 원래 문구 X를 적용한다.".to_string(),
+            amended_text: "① 대비표에 추가 오타가 있는 개정 문구 Z를 적용한다.".to_string(),
+        },
+    ];
+
+    let outcomes = cross_check_against_table(&baseline, &ops, &table_rows);
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(outcomes[0].status, CrossCheckStatus::Verified);
+    assert!(matches!(
+        outcomes[1].status,
+        CrossCheckStatus::BaselineMismatch { .. }
+    ));
+    assert!(matches!(
+        outcomes[2].status,
+        CrossCheckStatus::NeedsReview { .. }
+    ));
+}
