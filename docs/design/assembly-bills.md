@@ -1,6 +1,6 @@
 # M4: 국회 의안 수집기 및 개정안 패처 설계 (Assembly Bills Collector & Patcher)
 
-> 상태: **설계 문서 (Design Only)** — 열린국회정보 OpenAPI 인증키 미발급 상태이므로 본 문서는 구현 전 계약·인터페이스·검증 규칙만 정의합니다. 실제 API 호출 코드나 크레이트는 키 발급 및 픽스처 확보 후 별도 PR로 추가합니다.
+> 상태: **Phase 1 구현 완료 (`crates/klaw-bills`)** — 열린국회정보 OpenAPI(`nzmimeepazxkubdpn`) 클라이언트, 인증키 마스킹 로더(`KLAW_ASSEMBLY_KEY` / `--key-file`), `klaw.spec.v1.bill_patch` 개정문 패처, 신·구조문대비표 교차검증기 및 오프라인 픽스처 테스트가 구현되었습니다. LIKMS 첨부 원문/입법예고 수집기는 후속 Phase에서 확장합니다.
 
 ## 1. 목적 및 범위
 
