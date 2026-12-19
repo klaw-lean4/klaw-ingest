@@ -24,7 +24,7 @@ const MAX_JOBS: usize = 1024;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  klaw-xml parse [--ctx] [--strict] [--doc KIND] [--part K/N] [--jobs N] [--allow-errors] [--list FILE] FILE...\n  klaw-xml emit-ast [--corpus KIND] [--ctx] [--strict] [--doc KIND] [--part K/N] [--as-of YYYY-MM-DD] [--jobs N] [--allow-errors] [--list FILE] --out FILE|- FILE...\n  klaw-xml verify-ast FILE|-"
+        "usage:\n  klaw-xml --cache-sig\n  klaw-xml parse [--ctx] [--strict] [--doc KIND] [--part K/N] [--jobs N] [--allow-errors] [--list FILE] FILE...\n  klaw-xml emit-ast [--corpus KIND] [--ctx] [--strict] [--doc KIND] [--part K/N] [--as-of YYYY-MM-DD] [--jobs N] [--allow-errors] [--list FILE] --out FILE|- FILE...\n  klaw-xml verify-ast FILE|-"
     );
     std::process::exit(2);
 }
@@ -89,6 +89,9 @@ fn main() {
     let cmd = args.next().and_then(|a| a.into_string().ok());
     match cmd.as_deref() {
         Some("--cache-sig") => {
+            if args.next().is_some() {
+                usage_msg("--cache-sig takes no extra arguments");
+            }
             println!(
                 "{{\"schema\":1,\"bin\":\"klaw-xml\",\"code_sem_hash\":\"{}\"}}",
                 env!("KLAW_XML_CODE_SEM_HASH")
@@ -791,5 +794,26 @@ pub fn prod_logic() -> u8 { 2 }
             buildsig::hash_normalized_str(tok_b),
             "distinct operator token sequences (`&&` vs `& &`) must not collide"
         );
+
+        // 추가 변이: #[cfg(test)] const 내 세미콜론·배열 타입 [u8; N]·#[cfg(all(test, unix))] 는 테스트 전용이라 불변이어야 함
+        let t_semi_1 = "#[cfg(test)] const S: &str = \";alpha\"; pub fn g() -> u8 { 7 }";
+        let t_semi_2 = "#[cfg(test)] const S: &str = \";beta\"; pub fn g() -> u8 { 7 }";
+        assert_eq!(buildsig::hash_normalized_str(t_semi_1), buildsig::hash_normalized_str(t_semi_2));
+
+        let t_arr_1 = "#[cfg(test)] type A = [u8; 3]; pub fn g() -> u8 { 7 }";
+        let t_arr_2 = "#[cfg(test)] type A = [u8; 4]; pub fn g() -> u8 { 7 }";
+        assert_eq!(buildsig::hash_normalized_str(t_arr_1), buildsig::hash_normalized_str(t_arr_2));
+
+        let t_all_1 = "#[cfg(all(test, unix))] mod ut { fn x() { let _ = 1; } } pub fn g() -> u8 { 7 }";
+        let t_all_2 = "#[cfg(all(test, unix))] mod ut { fn x() { let _ = 2; } } pub fn g() -> u8 { 7 }";
+        assert_eq!(buildsig::hash_normalized_str(t_all_1), buildsig::hash_normalized_str(t_all_2));
+
+        // 추가 변이: 비어 있거나 없는 src 디렉터리는 침묵 통과 대신 패닉해야 함
+        let empty_crate = std::env::temp_dir().join(format!("klaw_xml_empty_crate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty_crate);
+        std::fs::create_dir_all(empty_crate.join("src")).unwrap();
+        let panic_res = std::panic::catch_unwind(|| buildsig::compute_crate_code_sem_hash(&empty_crate));
+        let _ = std::fs::remove_dir_all(&empty_crate);
+        assert!(panic_res.is_err(), "empty src/ directory must panic in buildsig");
     }
 }

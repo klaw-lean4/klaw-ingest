@@ -2787,6 +2787,9 @@ fn main() {
     // 비UTF-8 경로 인자에서 패닉하지 않도록 OsString으로 받는다.
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if args.first().map(|s| s.as_bytes()) == Some(b"--cache-sig".as_slice()) {
+        if args.len() != 1 {
+            die("--cache-sig 는 추가 인자를 받지 않습니다");
+        }
         println!(
             "{{\"schema\":1,\"bin\":\"klaw-audit\",\"code_sem_hash\":\"{}\"}}",
             env!("KLAW_AUDIT_CODE_SEM_HASH")
@@ -2804,9 +2807,15 @@ fn main() {
         while i < args.len() {
             let k = args[i].as_bytes();
             if k == b"--snap" && i + 1 < args.len() {
+                if snap.is_some() {
+                    die("--snap 중복");
+                }
                 snap = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             } else if (k == b"--out" || k == b"--manifest") && i + 1 < args.len() {
+                if file_arg.is_some() {
+                    die("--out/--manifest 중복");
+                }
                 file_arg = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             } else {
@@ -2819,10 +2828,8 @@ fn main() {
         if mode == b"seal-manifest" {
             match snap_manifest::write_snap_manifest(&snap, &manifest_path) {
                 Ok(root) => {
-                    println!(
-                        "{{\"schema\":1,\"root\":\"{root}\",\"manifest\":\"{}\"}}",
-                        manifest_path.display()
-                    );
+                    let m_json = J::Str(manifest_path.display().to_string()).compact();
+                    println!("{{\"schema\":1,\"root\":\"{root}\",\"manifest\":{m_json}}}");
                     return;
                 }
                 Err(e) => {

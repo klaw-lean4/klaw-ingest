@@ -25,11 +25,18 @@ pub fn compute_crate_code_sem_hash(manifest_dir: &Path) -> String {
 
     let mut hasher = Sha256State::new();
     hasher.update(b"klaw-buildsig-token-sha256-v2\0");
+    if files.is_empty() {
+        panic!(
+            "buildsig: no Rust source files found under {}",
+            src_dir.display()
+        );
+    }
     for path in files {
         println!("cargo:rerun-if-changed={}", path.display());
         let rel = path.strip_prefix(manifest_dir).unwrap_or(&path);
         let rel_s = rel_posix(rel);
-        let src = fs::read_to_string(&path).unwrap_or_default();
+        let src = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("buildsig: failed to read {}: {e}", path.display()));
         let norm = normalize_rust_tokens(&src);
         hasher.update(rel_s.as_bytes());
         hasher.update(&[0u8]);
@@ -40,7 +47,8 @@ pub fn compute_crate_code_sem_hash(manifest_dir: &Path) -> String {
     let cargo_toml = manifest_dir.join("Cargo.toml");
     if cargo_toml.exists() {
         println!("cargo:rerun-if-changed={}", cargo_toml.display());
-        let toml_src = fs::read_to_string(&cargo_toml).unwrap_or_default();
+        let toml_src = fs::read_to_string(&cargo_toml)
+            .unwrap_or_else(|e| panic!("buildsig: failed to read {}: {e}", cargo_toml.display()));
         let toml_norm = strip_toml_comments(&toml_src);
         hasher.update(b"Cargo.toml\0");
         hasher.update(&(toml_norm.len() as u64).to_le_bytes());
@@ -62,10 +70,11 @@ pub fn hash_normalized_str(src: &str) -> String {
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    for ent in rd.flatten() {
+    let rd = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("buildsig: failed to read directory {}: {e}", dir.display()));
+    for ent in rd {
+        let ent = ent
+            .unwrap_or_else(|e| panic!("buildsig: directory entry error in {}: {e}", dir.display()));
         let p = ent.path();
         if p.is_dir() {
             println!("cargo:rerun-if-changed={}", p.display());
