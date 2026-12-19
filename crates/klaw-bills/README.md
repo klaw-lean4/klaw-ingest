@@ -10,7 +10,7 @@
 |---|---|
 | `src/auth.rs` (`AssemblyApiKey`) | 열린국회정보 API 인증키 로드, `Debug`/`Display` 자동 마스킹(`AssemblyApiKey([REDACTED])`) 및 오류 메시지 내 원문 키 치환(`redact_text`) |
 | `src/client.rs` (`OpenAssemblyClient`, `BillQuery`) | 열린국회정보 REST 응답 파싱, 결과 코드 검증 및 페이지네이션 조회 |
-| `src/patcher.rs` (`build_all_legislative_patches`, `write_bill_patch_jsonl`) | 일부개정법률안 본칙·부칙 타법개정 문언을 구조화된 개정 연산(`InsertUnit`, `DeleteUnit`, `ReplaceSpan`, `RenumberUnit`, `CrossLawAddendumPatch`, `TransitionalCondition`) 및 보존 등식(`Conservation`) 헤더가 붙은 `klaw.spec.v1.bill_patch` JSONL로 변환 |
+| `src/patcher.rs` (`build_all_legislative_patches`, `write_bill_patch_jsonl`) | 일부개정법률안 본칙 및 부칙 타법개정 문언을 구조화된 개정 연산(`InsertUnit`, `DeleteUnit`, `ReplaceSpan`, `RenumberUnit`, `TransitionalCondition`; 부칙 타법개정은 피개정 법령별 `LegislativePatch::PartialAmendOp` 패치로 방출) 및 보존 등식(`Conservation`) 헤더가 붙은 `klaw.spec.v1.bill_patch` JSONL로 변환 |
 | `src/crosscheck.rs` | 수집 의안 메타데이터와 패치 추출 결과 간 정합성 대조 |
 
 ## 빌드 및 사용법
