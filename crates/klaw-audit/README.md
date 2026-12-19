@@ -1,6 +1,6 @@
 # klaw-audit
 
-`ksem/source_audit.py`(전체 빌드 `klaw-build full` 의 원문 XML 감사 단계)를 순수 Rust 로 구현한 도구입니다 (#180, #366, #10).
+구 파이썬 원문 감사 도구(현재 퇴역)를 대체해 전체 빌드(`klaw-build full`)의 스냅샷 원문 XML 감사를 순수 Rust 로 수행하는 도구입니다 (`klaw-lean4#180`, `#366`, `klaw-ingest#10`).
 Python 보조 프로세스 없이 빠른 부분집합 스캐너(`src/scan.rs`)와 표준 XML 폴백(`roxmltree`)만으로 `source_audit.json` 을 생성합니다.
 결정적 코드만 씁니다. 파이프라인에 LLM 은 없습니다.
 
@@ -26,6 +26,10 @@ target/release/klaw-audit --snap SNAP --out OUT [--jobs N] [--semantic-scope S].
 - 옛 호환 옵션(`--python`, `--ksem`)은 더 이상 쓰이지 않으며 전달 시 경고를 남기고 무시합니다.
 - 표준 오류에 `[klaw-audit] files=N invalid=M` 요약을 남기고, `source_audit.json` 최상위에 `invalid_xml_files`, `structural_error_count`, `structural_errors`, `categories` 를 기록합니다.
 - `klaw-audit scan FILE...` 은 대조·퍼징용으로 파일별 판정을 JSONL 로 출력합니다.
+
+## 환경변수
+
+`klaw-audit` 런타임은 환경변수를 읽지 않으며 모든 동작이 CLI 인자(`--snap`, `--out`, `--jobs`, `--semantic-scope`, `--prefetch`)로만 제어됩니다(구 파이썬 보조 경로용 `KLAW_KSEM_DIR` 환경변수는 퇴역해 효과가 없습니다).
 
 ## 판정과 폴백 방식
 
@@ -60,13 +64,13 @@ cargo test --locked -p klaw-audit
 - 인코딩 별칭, 심볼릭 링크 이중 계수(처리 순서 무관), 손상 JSONL `null`, `serial` 경계는
   `issue_10_*` 시험이 양성·음성 대조로 고정합니다.
 
-## 측정
+## 역사적 포팅 측정 기록 (2026-12-09 스냅샷)
 
-2026-12-09 스냅샷, `--jobs 2`, `/usr/bin/time -f "%e s %M KB"`. 모든 경우 `source_audit.json`·표준 출력·종료 코드가 바이트 단위로 같습니다.
+> 아래 표는 구 파이썬 원문 감사기를 Rust `klaw-audit` 로 이관할 당시(2026-12-09 스냅샷, `--jobs 2`, `/usr/bin/time -f "%e s %M KB"`) `source_audit.json`·표준 출력·종료 코드 바이트 일치를 확인한 역사적 측정 기록입니다.
 
-| 입력 | 파일 | 파이썬 | Rust | 결과 |
+| 입력 | 파일 | 구 파이썬 | Rust | 결과 |
 |---|---|---|---|---|
-| (a) 가짜 스냅샷(tests/samples + 깨진 XML 30개, 하위 디렉터리, 숨김·심볼릭 링크 파일, `.XML`, 목록만 있는 유형 등), jobs 1·2 | 46 | | | 불일치 0 (미룬 30개는 파이썬 도우미가 읽음) |
+| (a) 가짜 스냅샷(tests/samples + 깨진 XML 30개, 하위 디렉터리, 숨김·심볼릭 링크 파일, `.XML`, 목록만 있는 유형 등), jobs 1·2 | 46 | | | 불일치 0 (포팅 초기 미룬 30개도 현행은 내장 `roxmltree` 폴백이 단독 처리) |
 | (b) 9개 유형 전체에서 50번째마다(body+list) | 8192 | 306.7 s (차가움) / 30.7 s, 24 MB | 0.46–0.69 s, 7 MB | 불일치 0, 미룸 0 |
 | (c) `expc` 전체 | 9069 | 37.4 s (차가움) / 1.21 s, 29 MB | 0.32–0.45 s, 6 MB | 불일치 0, 미룸 0 |
 | (c) `decc` 전체 | 35706 | 4.6 s (따뜻함), 67 MB | 140 s (차가움, 미리 읽기 없음) / 1.5 s (jobs 2) / 2.6 s (jobs 1), 13 MB | 불일치 0, 미룸 0 |
@@ -91,6 +95,6 @@ cargo test --locked -p klaw-audit
 
 ## 현행 정책 및 주의 (v2 순수 Rust)
 
-- **파이프라인 통합**: 구 `kbuild.py`·파이썬 도우미 경로는 퇴역했으며 현행 v2는 순수 Rust 스캐너(`scan.rs`) + `roxmltree` 폴백으로 단독 동작합니다.
+- **파이프라인 통합**: 구 파이썬 빌드·도우미 경로는 퇴역했으며 현행 v2는 순수 Rust 스캐너(`scan.rs`) + `roxmltree` 폴백으로 단독 동작합니다.
 - **심볼릭 링크·하드링크 정책 (`INV-02`)**: 스냅샷 전역 `seen_xml_inodes`로 카테고리·`body`/`list` 교차 심볼릭 링크 XML의 이중 계수를 차단하고 `structural_errors`에 기록합니다. 일반 파일 하드링크(`!is_symlink`)는 의도적으로 각 경로별 실파일로 계수합니다.
 - **손상 JSONL 구분 (`INV-03`)**: 읽기·파싱에 실패한 `catalog.jsonl`·`manifest.jsonl`·`unavailable.jsonl`은 `0`과 혼동되지 않도록 JSON에서 `null`, 표준 출력 요약에서 `catalog=null`로 표기합니다.

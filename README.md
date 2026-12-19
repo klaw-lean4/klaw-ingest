@@ -7,6 +7,7 @@
 - [`crates/klaw-fetch`](crates/klaw-fetch/README.md): law.go.kr OpenAPI 93개 타깃 및 국세법령정보시스템(`klaw-fetch-nts`) 병렬 수집기
 - [`crates/klaw-xml`](crates/klaw-xml/README.md): 법제처 원문 XML → 조·항·호·목 구조화 AST 파서 및 `klaw.spec.v1.ast` 정규 스트림 방출·검증기 (`klaw_xml` 라이브러리 + `klaw-xml` CLI)
 - [`crates/klaw-audit`](crates/klaw-audit/README.md): 스냅샷 원문 XML 입력 범위·무결성 감사기
+- [`crates/klaw-bills`](crates/klaw-bills/README.md): 열린국회정보 법률안 수집기 및 `klaw.spec.v1.bill_patch` 개정안 패처 (`M4`)
 - [`scripts/fetch`](scripts/fetch/README.md): 스냅샷 전체 수집 진입점 래퍼 (`fetch_all.sh`, `fetch_all_rs.sh`)
 - [`docs/design/assembly-bills.md`](docs/design/assembly-bills.md): M4 국회 의안 수집기 및 개정안 패처 설계 문서
 
@@ -22,6 +23,7 @@ bash scripts/check.sh
 cargo build --locked --release -p klaw-fetch
 cargo build --locked --release -p klaw-xml
 cargo build --locked --release -p klaw-audit
+cargo build --locked --release -p klaw-bills
 ```
 
 ## 문서
