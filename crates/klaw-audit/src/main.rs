@@ -2466,12 +2466,12 @@ mod tests {
         std::os::unix::fs::symlink(&snap, snap.join("loop_cat")).unwrap();
         std::fs::write(snap.join("law/manifest.jsonl"), b"{broken json").unwrap();
 
-        let code = run(&snap_link, &out, 1, 0, &[]);
-        assert_eq!(code, 1);
+        let code = run_snapshot_audit(&snap_link, &out, 1, &[], 64);
+        assert_eq!(code, Ok(1));
         let report = std::fs::read_to_string(out.join("source_audit.json")).unwrap();
         assert!(report.contains("중복 대상을 가리키는 심볼릭 링크 XML 제외"), "{report}");
         assert!(report.contains("스냅샷 자신·조상을 가리킴"), "{report}");
-        assert!(report.contains("\"manifest\": null") || report.contains("\"manifest\":null"), "{report}");
+        assert!(report.contains("\"manifest_records\": null") || report.contains("\"manifest_records\":null"), "{report}");
 
         assert_eq!(record_id(r#"{"serial": null, "id": "fallback"}"#), None);
         assert_eq!(record_id(r#"{"serial": {}, "id": "fallback"}"#), None);
