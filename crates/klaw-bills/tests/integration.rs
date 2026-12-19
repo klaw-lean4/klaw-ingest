@@ -345,7 +345,7 @@ fn addendum_parses_cross_statute_amendments_and_extended_conditions() {
         &primary_ops[3],
         PartialAmendOp::TransitionalCondition { condition_text, effective_from, .. }
             if condition_text.contains("효력을 잃는다")
-                && *effective_from == Some(CalendarDate::new(2028, 12, 31).unwrap())
+                && *effective_from == Some(CalendarDate::new(2026, 9, 1).unwrap())
     ));
 
     let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
@@ -432,7 +432,7 @@ fn addendum_expiry_date_does_not_leak_and_insert_heading_not_truncated() {
     assert!(matches!(
         &ops[2],
         PartialAmendOp::TransitionalCondition { effective_from, .. }
-            if *effective_from == Some(CalendarDate::new(2028, 12, 31).unwrap())
+            if *effective_from == Some(CalendarDate::new(2026, 9, 1).unwrap())
     ));
     // Negative control: later 경과조치 gets 시행일, not the expiry date.
     assert!(matches!(
@@ -454,4 +454,46 @@ fn addendum_expiry_date_does_not_leak_and_insert_heading_not_truncated() {
             if text.contains("제10조(전자문서)") && text.contains("전자문서를 작성")
     ), "cross insert truncated: {cross:?}");
     assert_eq!(cross[1].effective_date, CalendarDate::new(2026, 9, 1).unwrap());
+}
+
+#[test]
+fn addendum_same_line_abolition_proviso_and_false_start_controls() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+    // Same-line header+target+directive, abolition block, 다만 proviso,
+    // 경과조치 기준일, and a body line starting with 부칙 that is not a heading.
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙 제1조에 따라 정하는 사항은 대통령령으로 정한다.
+제3조제1항 중 \"옛 기준\"을 \"새 기준\"으로 한다.
+부칙
+제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+다만, 제3조의 개정규정은 2027년 1월 1일부터 시행한다.
+제2조(경과조치) 2020년 1월 1일 당시 종전의 예에 따라 처리한 사항은 유효한 것으로 본다.
+제3조(다른 법률의 개정) ① 「전자정부법」 일부를 다음과 같이 개정한다. 제10조제2항 중 \"종전\"을 \"통합\"으로 한다.
+제4조(다른 법률의 폐지)
+① 「구 전자정부법」은 폐지한다.
+";
+    let ops = parse_partial_amend_ops(&doc, body, default_eff);
+    // Body directive after the false 부칙 start is preserved; 경과조치
+    // effective_from is 시행일, not its 2020 기준일 nor the 다만 date.
+    assert!(matches!(ops[0], PartialAmendOp::ReplaceSpan { .. }), "{ops:?}");
+    assert!(matches!(
+        &ops[1],
+        PartialAmendOp::TransitionalCondition { effective_from, .. }
+            if *effective_from == Some(CalendarDate::new(2026, 9, 1).unwrap())
+    ), "{ops:?}");
+
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    assert_eq!(cross.len(), 2, "{cross:?}");
+    assert_eq!(cross[0].target_statute, "전자정부법");
+    assert_eq!(cross[0].effective_date, CalendarDate::new(2026, 9, 1).unwrap());
+    assert!(matches!(cross[0].operations[0], PartialAmendOp::ReplaceSpan { .. }));
+    // Abolition is preserved explicitly, not silently dropped.
+    assert_eq!(cross[1].target_statute, "구 전자정부법");
+    assert!(matches!(
+        &cross[1].operations[0],
+        PartialAmendOp::TransitionalCondition { condition_text, .. }
+            if condition_text.contains("폐지한다")
+    ));
 }

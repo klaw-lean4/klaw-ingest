@@ -131,7 +131,8 @@ fn main() -> Result<()> {
                     eff_date: date,
                 };
                 let patches = build_all_legislative_patches(doc, &bill_name, &body, date);
-                let count = patches.len() as u64;
+                // Conservation counts input units (one bill text), not patches.
+                let count = 1u64;
                 let mut buf = Vec::new();
                 write_bill_patch_jsonl(
                     &mut buf,

@@ -137,11 +137,28 @@ fn cross_statute_target_re() -> &'static Regex {
 }
 
 fn is_addendum_start(line: &str) -> bool {
-    line == "부칙"
-        || line.starts_with("부 칙")
-        || line.starts_with("부칙 <")
-        || line.starts_with("부칙(")
-        || line.starts_with("부칙 ")
+    // Narrow: a body sentence starting "부칙 제1조에 따라…" is not an addendum
+    // heading. Only the bare heading, a promulgation bracket, a parenthesised
+    // title, or "부칙 제N조(제목)" article form starts the addendum.
+    if line == "부칙" || line == "부 칙" {
+        return true;
+    }
+    for prefix in ["부칙 <", "부 칙 <", "부칙(", "부 칙("] {
+        if line.starts_with(prefix) {
+            return true;
+        }
+    }
+    if let Some(rest) = line.strip_prefix("부칙 ") {
+        return addendum_article_re().is_match(rest.trim_start());
+    }
+    false
+}
+
+fn cross_statute_abolish_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:[①-⑳]|\d+\.)?\s*「([^」]+)」(?:은|는|을|를)\s*폐지한다\.?$").unwrap()
+    })
 }
 
 fn is_transitional_line(line: &str) -> bool {
@@ -152,6 +169,7 @@ fn is_transitional_line(line: &str) -> bool {
         || line.contains("종전의 예")
         || line.contains("유효기간")
         || line.contains("효력을 잃는다")
+        || line.contains("폐지한다")
 }
 
 fn parse_korean_date(text: &str) -> Option<CalendarDate> {
@@ -174,6 +192,44 @@ fn target_statute_doc(base_doc: &DocUid, statute_name: &str, eff_date: CalendarD
     }
 }
 
+
+/// Split same-line compounds so no segment is silently dropped:
+/// header + target + directive on one line becomes three lines.
+fn expand_compound_lines(body: &str) -> Vec<String> {
+    fn split_once(line: &str) -> Option<(String, String)> {
+        let trimmed = line.trim();
+        if let Some(caps) = cross_statute_header_re().captures(trimmed) {
+            let m = caps.get(0).unwrap();
+            let rest = trimmed[m.end()..].trim();
+            if !rest.is_empty() {
+                return Some((trimmed[..m.end()].to_string(), rest.to_string()));
+            }
+        }
+        for marker in ["개정한다.", "폐지한다."] {
+            if let Some(pos) = trimmed.find(marker) {
+                let end = pos + marker.len();
+                let rest = trimmed[end..].trim();
+                if !rest.is_empty()
+                    && (cross_statute_target_re().is_match(&trimmed[..end])
+                        || cross_statute_abolish_re().is_match(&trimmed[..end]))
+                {
+                    return Some((trimmed[..end].to_string(), rest.to_string()));
+                }
+            }
+        }
+        None
+    }
+    let mut out = Vec::new();
+    for line in body.lines() {
+        let mut rest = line.trim().to_string();
+        while let Some((head, tail)) = split_once(&rest) {
+            out.push(head);
+            rest = tail;
+        }
+        out.push(rest);
+    }
+    out
+}
 
 /// The addendum's default effective date comes only from its 시행일 article
 /// (or an unnumbered "…부터 시행한다" line), never from 유효기간/경과조치/
@@ -203,7 +259,9 @@ fn addendum_effective_date(lines: &[&str], default: CalendarDate) -> CalendarDat
             continue;
         }
         if in_effective_article {
-            if let Some(d) = parse_korean_date(line) {
+            // A 다만 proviso sets a later date for specific provisions only.
+            let main = line.split("다만").next().unwrap_or(line);
+            if let Some(d) = parse_korean_date(main) {
                 return d;
             }
         } else if line.contains("부터 시행") && !line.contains("유효기간") {
@@ -307,7 +365,8 @@ pub fn parse_addendum_cross_statute_amendments(
     default_effective_date: CalendarDate,
 ) -> Vec<CrossStatuteAmendment> {
     let mut results: Vec<CrossStatuteAmendment> = Vec::new();
-    let lines: Vec<&str> = body.lines().collect();
+    let owned = expand_compound_lines(body);
+    let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
     let mut idx = 0;
     let mut in_addendum = false;
     let addendum_eff_date = addendum_effective_date(&lines, default_effective_date);
@@ -377,6 +436,28 @@ pub fn parse_addendum_cross_statute_amendments(
             continue;
         }
 
+        if let Some(caps) = cross_statute_abolish_re().captures(line) {
+            // klaw.spec.v1.bill_patch has no abolition variant yet (spec RFC
+            // territory); preserve it explicitly instead of dropping it.
+            flush(&mut current_block, &mut results);
+            let statute_name = caps[1].trim().to_string();
+            let target_doc = target_statute_doc(doc, &statute_name, addendum_eff_date);
+            let target = UnitCoord(target_doc.clone(), "부칙".to_string(), None, None, None);
+            current_block = Some(CrossStatuteAmendment {
+                addendum_article: current_addendum_article.clone().unwrap_or_default(),
+                target_statute: statute_name,
+                target_doc,
+                effective_date: addendum_eff_date,
+                operations: vec![PartialAmendOp::TransitionalCondition {
+                    target,
+                    condition_text: line.to_string(),
+                    effective_from: Some(addendum_eff_date),
+                }],
+            });
+            idx += 1;
+            continue;
+        }
+
         if let Some(block) = current_block.as_mut() {
             if let Some((op, next_idx)) = parse_directive_at(&block.target_doc, &lines, idx, true) {
                 block.operations.push(op);
@@ -415,7 +496,8 @@ pub fn parse_partial_amend_ops(
     default_effective_date: CalendarDate,
 ) -> Vec<PartialAmendOp> {
     let mut ops = Vec::new();
-    let lines: Vec<&str> = body.lines().collect();
+    let owned = expand_compound_lines(body);
+    let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
     let mut idx = 0;
     let mut in_addendum = false;
     let mut in_cross_statute = false;
@@ -450,18 +532,9 @@ pub fn parse_partial_amend_ops(
                 continue;
             }
             if is_transitional_line(line) {
-                // A date on the transitional line itself (e.g. a 유효기간
-                // expiry) belongs to this condition only; it must not become
-                // the default for later articles or cross-statute patches.
-                let own_date = if line.contains("유효기간")
-                    || line.contains("효력을 잃는다")
-                    || line.contains("적용례")
-                {
-                    parse_korean_date(line)
-                } else {
-                    None
-                };
-                let effective_from = own_date.map(Some).unwrap_or(addendum_eff_date);
+                // effective_from is the addendum 시행일; dates inside the
+                // condition text (expiry, 기준일) are not effective-from.
+                let effective_from = addendum_eff_date;
                 let target = UnitCoord(doc.clone(), "부칙".to_string(), None, None, None);
                 ops.push(PartialAmendOp::TransitionalCondition {
                     target,
