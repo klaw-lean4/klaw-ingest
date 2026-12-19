@@ -5,6 +5,7 @@ use std::fmt::Write;
 
 pub enum J {
     Null,
+    Bool(bool),
     Int(i64),
     Str(String),
     Arr(Vec<J>),
@@ -48,6 +49,7 @@ impl J {
     fn write(&self, s: &mut String, level: Option<usize>) {
         match self {
             J::Null => s.push_str("null"),
+            J::Bool(b) => s.push_str(if *b { "true" } else { "false" }),
             J::Int(n) => write!(s, "{n}").unwrap(),
             J::Str(t) => esc(s, t),
             J::Arr(a) => {

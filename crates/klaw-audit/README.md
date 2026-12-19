@@ -1,6 +1,6 @@
 # klaw-audit
 
-구 파이썬 원문 감사 도구(현재 퇴역)를 대체해 전체 빌드(`klaw-build full`)의 스냅샷 원문 XML 감사를 순수 Rust 로 수행하는 도구입니다 (`klaw-lean4#180`, `#366`, `klaw-ingest#10`).
+구 파이썬 원문 감사 도구(현재 퇴역)를 대체해 전체 빌드(`klaw-build full`)의 스냅샷 원문 XML 감사를 순수 Rust 로 수행하는 도구입니다 (`klaw-lean4#180`, `#366`, `klaw-ingest#10`, `#13`).
 Python 보조 프로세스 없이 빠른 부분집합 스캐너(`src/scan.rs`)와 표준 XML 폴백(`roxmltree`)만으로 `source_audit.json` 을 생성합니다.
 결정적 코드만 씁니다. 파이프라인에 LLM 은 없습니다.
 
@@ -8,10 +8,10 @@ Python 보조 프로세스 없이 빠른 부분집합 스캐너(`src/scan.rs`)�
 
 | 단계 | Rust 구현 |
 |---|---|
-| 빠른 부분집합 판정 | `src/scan.rs` `scan_bytes_with_partial` (UTF-8·UTF-16 직접 판정 + 오류 위치 이전 부분 집계) |
-| 표준 XML 폴백 | `src/main.rs` `decode_xml_text` + `parse_fallback` (`roxmltree`, PI·DOCTYPE·이름공간·US-ASCII·ISO-8859-1 포함) |
-| 디렉터리·심볼릭 링크 수집 | `xml_files` 및 `run_snapshot_audit` (비일반 파일 거부, 심볼릭 링크 이중 계수 방지) |
-| JSONL 대조·결과 출력 | `audit_jsonl_records`, `src/json.rs` (`structural_error_count`·`structural_errors` 기록, 손상 JSONL `null` 구분) |
+| 빠른 부분집합 판정 | `src/scan.rs` `scan_bytes_with_partial` (UTF-8·UTF-16 직접 판정 + 오류 위치 이전 부분 집계 + `AttrSet` 선형 속성 중복 검사) |
+| 표준·반복 XML 폴백 | `src/main.rs` `decode_xml_text` + `parse_fallback`(`roxmltree`) / `parse_iterative_no_dtd`(깊은 중첩·대량 이름공간 비재귀 폴백) |
+| 디렉터리·심볼릭 링크·잔재 정리 | `xml_files`, `validate_out_path`, `purge_validated_stale_output` (비일반 파일 거부, 심볼릭 링크 이중 계수 방지, 실패 시 옛 `source_audit.json` 제거) |
+| JSONL 대조·결과 출력 | `audit_jsonl_records`, `src/json.rs` (`semantic_scope` 검증 필터링·`invalid_semantic_scope` 분리, `manifest == body` 양방향 대조, 손상 JSONL `null` 구분) |
 
 ## 빌드와 쓰기
 
@@ -24,8 +24,8 @@ target/release/klaw-audit --snap SNAP --out OUT [--jobs N] [--semantic-scope S].
 - `--out` 은 스냅샷 루트(`--snap`)와 다른 출력 디렉터리여야 합니다.
 - `--prefetch N`(기본 512): `posix_fadvise(WILLNEED)` 미리 읽기 창 크기(0 이면 끔).
 - 옛 호환 옵션(`--python`, `--ksem`)은 더 이상 쓰이지 않으며 전달 시 경고를 남기고 무시합니다.
-- 표준 오류에 `[klaw-audit] files=N invalid=M` 요약을 남기고, `source_audit.json` 최상위에 `invalid_xml_files`, `structural_error_count`, `structural_errors`, `categories` 를 기록합니다.
-- `klaw-audit scan FILE...` 은 대조·퍼징용으로 파일별 판정을 JSONL 로 출력합니다.
+- 표준 오류에 `[klaw-audit] files=N invalid=M` 요약을 남기고, `source_audit.json` 최상위에 검증된 `semantic_scope`(거부된 항목은 `invalid_semantic_scope`), `invalid_xml_files`, `structural_error_count`, `structural_errors`, `categories`(카테고리별 `in_semantic_scope` 포함)를 기록합니다.
+- `klaw-audit scan FILE...` 은 빠른 스캐너 + 폴백 검증까지 마친 파일별 판정을 JSONL 로 출력하며, 유효하지 않은 XML·읽기 실패가 하나라도 있으면 종료 코드 `1`(내부 파서 오류 시 `2`)을 돌려줍니다.
 
 ## 환경변수
 
@@ -62,7 +62,7 @@ cargo test --locked -p klaw-audit
 ```
 
 - 인코딩 별칭, 심볼릭 링크 이중 계수(처리 순서 무관), 손상 JSONL `null`, `serial` 경계는
-  `issue_10_*` 시험이 양성·음성 대조로 고정합니다.
+  `issue_10_*` 시험이, `semantic_scope` 필터링·실패 시 옛 결과 제거·`manifest == body`·`scan` 종료 코드·깊은 이름공간 비재귀 폴백·대량 속성 선형 검사는 `issue_13_*` 시험이 양성·음성 대조로 고정합니다.
 
 ## 역사적 포팅 측정 기록 (2026-12-09 스냅샷)
 
@@ -98,3 +98,6 @@ cargo test --locked -p klaw-audit
 - **파이프라인 통합**: 구 파이썬 빌드·도우미 경로는 퇴역했으며 현행 v2는 순수 Rust 스캐너(`scan.rs`) + `roxmltree` 폴백으로 단독 동작합니다.
 - **심볼릭 링크·하드링크 정책 (`INV-02`)**: 스냅샷 전역 `seen_xml_inodes`로 카테고리·`body`/`list` 교차 심볼릭 링크 XML의 이중 계수를 차단하고 `structural_errors`에 기록합니다. 일반 파일 하드링크(`!is_symlink`)는 의도적으로 각 경로별 실파일로 계수합니다.
 - **손상 JSONL 구분 (`INV-03`)**: 읽기·파싱에 실패한 `catalog.jsonl`·`manifest.jsonl`·`unavailable.jsonl`은 `0`과 혼동되지 않도록 JSON에서 `null`, 표준 출력 요약에서 `catalog=null`로 표기합니다.
+- **`semantic_scope` 및 전 카테고리 감사 계약 (`#13`)**: 하위 소비자인 `klaw-tools readme-sync`가 스냅샷 전 카테고리의 물리 집계를 필요로 하므로, `klaw-audit`는 항상 스냅샷 전체 카테고리의 XML·JSONL 물리 무결성을 감사하고 검증을 통과한 의미 분석 범위만 최상위 `semantic_scope`(및 카테고리별 `in_semantic_scope`)에 기록합니다. 잘못된 `--semantic-scope` 인자는 `structural_errors`와 `invalid_semantic_scope`로 분리되어 `semantic_scope`를 오염시키지 않습니다.
+- **실패 시 옛 결과 제거 및 결정론 유지 (`INV-06`, `INV-07`, `#13`)**: 동일 스냅샷 입력에 대해 바이트 단위로 동일한 `source_audit.json`을 보장하기 위해 실행 시각이나 `--out` 호스트 경로는 결과 JSON에 넣지 않으며, 대신 새 결과를 쓰지 못하고 종료되는 모든 실패 경로(종료 코드 1·2)에서 기존 `out/source_audit.json`을 먼저 제거해 낡은 결과가 현재 결과처럼 읽히지 않게 합니다.
+- **`manifest` 양방향 대조 및 `list` 페이지 역할 분리 (`INV-02`, `#13`)**: `manifest.jsonl`이 존재할 때는 `manifest ⊆ body`뿐 아니라 `body ⊆ manifest`(`manifest == body`)까지 양방향 검증합니다. 반면 `list/page_NNNNN.xml`은 개별 `serial` 파일이 아닌 페이지 단위 목록 응답(`TargetSpec`별 태그 스키마 상이)이므로 페이지→`catalog.jsonl` 추출 정합은 생성 주체인 `klaw-fetch`(`parse_list_page_checked`)가 검증하고 `klaw-audit`는 `list/*.xml` 전건의 XML 문법 유효성을 검증합니다.

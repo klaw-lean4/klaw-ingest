@@ -25,6 +25,56 @@
 //! expat 의 줄 끝 정규화(`\r\n`→`\n`, 홀로 선 `\r`→`\n`)를 따른다. `&#13;` 은 정규화하지 않는다.
 
 use memchr::memmem;
+use std::collections::HashSet;
+
+/// 태그당 속성 이름 중복 검사용 집합.
+/// 속성 8개 이하는 인라인 `Vec`만 써 해시 할당을 피하고, 9개 이상이면 `HashSet`으로 승격해
+/// 대량 속성 태그에서도 `O(k)` 선형 시간으로 검사한다 (#13).
+pub(crate) struct AttrSet<'a> {
+    small: Vec<&'a str>,
+    large: Option<HashSet<&'a str>>,
+}
+
+impl<'a> AttrSet<'a> {
+    pub(crate) fn new() -> Self {
+        Self {
+            small: Vec::with_capacity(8),
+            large: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.small.clear();
+        if let Some(set) = &mut self.large {
+            set.clear();
+        }
+    }
+
+    /// 처음 보는 이름이면 넣고 `true`, 이미 있으면 `false`를 돌려준다.
+    #[inline]
+    pub(crate) fn insert(&mut self, name: &'a str) -> bool {
+        if let Some(set) = &mut self.large {
+            if !set.is_empty() {
+                return set.insert(name);
+            }
+        }
+        if self.small.contains(&name) {
+            return false;
+        }
+        if self.small.len() < 8 {
+            self.small.push(name);
+            true
+        } else {
+            let set = self.large.get_or_insert_with(|| HashSet::with_capacity(32));
+            for &prev in &self.small {
+                set.insert(prev);
+            }
+            self.small.clear();
+            set.insert(name)
+        }
+    }
+}
 
 pub enum Verdict {
     Valid {
@@ -340,7 +390,7 @@ impl<'a> P<'a> {
     }
 
     /// 여는 태그(`<` 다음부터). 빈 요소면 true.
-    fn start_tag(&mut self, attrs: &mut Vec<&'a str>) -> R<(&'a str, bool)> {
+    fn start_tag(&mut self, attrs: &mut AttrSet<'a>) -> R<(&'a str, bool)> {
         let name = self.name()?;
         attrs.clear();
         loop {
@@ -368,10 +418,9 @@ impl<'a> P<'a> {
             if an == "xmlns" {
                 return Err("namespace");
             }
-            if attrs.iter().any(|&x| x == an) {
+            if !attrs.insert(an) {
                 return Err("dup-attr");
             }
-            attrs.push(an);
             self.eq()?;
             let q = self.peek().ok_or("eof")?;
             if q != b'"' && q != b'\'' {
@@ -426,6 +475,7 @@ fn flush(seg: &mut Seg, chars: &mut u64) {
     seg.nonspace = false;
 }
 
+#[cfg(test)]
 pub fn scan_bytes(data: &[u8]) -> Verdict {
     scan_bytes_with_partial(data).0
 }
@@ -631,7 +681,7 @@ fn parse_document(s: &str, data: &[u8], enc: Enc, counts: &mut Counts) -> R<()> 
         return Err("prolog");
     }
     let mut stack: Vec<&str> = Vec::with_capacity(64);
-    let mut attrs: Vec<&str> = Vec::with_capacity(16);
+    let mut attrs = AttrSet::new();
     // 뿌리 요소
     p.i += 1;
     let (name, empty) = p.start_tag(&mut attrs)?;
