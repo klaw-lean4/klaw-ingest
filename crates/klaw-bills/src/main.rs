@@ -4,7 +4,7 @@ use klaw_bills::auth::AssemblyApiKey;
 use klaw_bills::client::{
     parse_open_assembly_response, BillQuery, BillSource, OpenAssemblyClient,
 };
-use klaw_bills::patcher::{build_legislative_patch, write_bill_patch_jsonl};
+use klaw_bills::patcher::{build_all_legislative_patches, write_bill_patch_jsonl};
 use klaw_spec::{CalendarDate, Conservation, CorpusKind, DocUid};
 use std::fs;
 use std::io::{self, Write};
@@ -130,14 +130,15 @@ fn main() -> Result<()> {
                     mst: doc_mst,
                     eff_date: date,
                 };
-                let patch = build_legislative_patch(doc, &bill_name, &body, date);
+                let patches = build_all_legislative_patches(doc, &bill_name, &body, date);
+                let count = patches.len() as u64;
                 let mut buf = Vec::new();
                 write_bill_patch_jsonl(
                     &mut buf,
-                    &[patch],
+                    &patches,
                     Conservation {
-                        input: 1,
-                        ok: 1,
+                        input: count,
+                        ok: count,
                         failed: 0,
                         skipped: 0,
                     },
