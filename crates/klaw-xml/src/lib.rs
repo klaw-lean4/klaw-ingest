@@ -3,6 +3,7 @@
 //! 같은 XML 을 넣으면 파이썬이 돌려주는 dict 와 키·키 순서·값·형(정수/참거짓/문자열)이
 //! 모두 같은 JSON 을 낸다. 비교는 `compare.py` 가 한다.
 
+pub mod ast_v1;
 mod dom;
 pub mod expiry;
 pub mod kdocs;
@@ -14,6 +15,7 @@ pub use kdocs::parse_doc_xml;
 use py::{decimal_value, is_decimal, isdigit, mul1000_add, norm, prefix_chars, py_int, strip, Int};
 use regex::Regex;
 use dom::{Dom, El};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -264,47 +266,70 @@ fn para_split(text: &str) -> Vec<&str> {
 
 // ------------------------------------------------------------ AST
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn alias_text_empty(opt: &Option<String>) -> bool {
+    opt.as_deref().map_or(true, str::is_empty)
+}
+
+#[derive(Serialize)]
 pub struct Sub {
     pub no: Int,
     pub text: String,
+    #[serde(skip_serializing_if = "is_false")]
     pub deleted: bool,
 }
+#[derive(Serialize)]
 pub struct Item {
     pub no: Int,
     pub text: String,
     pub subs: Vec<Sub>,
+    #[serde(skip_serializing_if = "is_false")]
     pub deleted: bool,
 }
+#[derive(Serialize)]
 pub struct Para {
     pub no: Int,
     pub text: String,
     pub items: Vec<Item>,
     pub deleted: bool,
 }
+#[derive(Serialize)]
 pub struct FineText {
     pub all: String,
     pub paras: Vec<(Int, String)>,
 }
 /// 키 순서: code, title, text, deleted, paras, [effective], [note_date], [note_detc], [fine_text] — 파이썬 dict 삽입 순서와 같다.
+#[derive(Serialize)]
 pub struct Art {
     pub code: Int,
     pub title: String,
     pub text: String,
     pub deleted: bool,
     pub paras: Vec<Para>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub effective: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub note_date: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub note_detc: Vec<(String, Vec<String>, String)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fine_text: Option<FineText>,
+    #[serde(skip_serializing_if = "is_false")]
     pub no_sem: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub own_name: Option<String>,
 }
+#[derive(Serialize)]
 pub struct Annex {
     pub kind: i64,
     pub code: Int,
     pub title: String,
     pub text: String,
 }
+#[derive(Serialize)]
 pub struct EffValid {
     pub from: String,
     pub n: i64,
@@ -312,18 +337,67 @@ pub struct EffValid {
     pub text: String,
 }
 
+#[derive(Serialize)]
 pub struct EffClause {
     pub prom: [i64; 3],
     pub eff: [i64; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub form: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub n: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub date: Option<[i64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub proviso: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub valid: Option<EffValid>,
 }
 
+fn ser_add_signals<S: serde::Serializer>(
+    opt: &Option<Vec<(Option<String>, signals::Signal)>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::{SerializeMap, SerializeSeq};
+
+    struct SigInfoRef<'a>(&'a signals::SigInfo);
+    impl<'a> Serialize for SigInfoRef<'a> {
+        fn serialize<S2: serde::Serializer>(&self, s2: S2) -> Result<S2::Ok, S2::Error> {
+            match self.0 {
+                signals::SigInfo::Cite(c) => {
+                    let mut m = s2.serialize_map(Some(1))?;
+                    m.serialize_entry("cite", c)?;
+                    m.end()
+                }
+                signals::SigInfo::Date(y, mo, dd, t) => {
+                    let mut m = s2.serialize_map(Some(2))?;
+                    m.serialize_entry("date", &[*y, *mo, *dd])?;
+                    m.serialize_entry("text", t)?;
+                    m.end()
+                }
+                signals::SigInfo::Word(w) => {
+                    let mut m = s2.serialize_map(Some(1))?;
+                    m.serialize_entry("word", w)?;
+                    m.end()
+                }
+            }
+        }
+    }
+
+    let Some(items) = opt else {
+        return serializer.serialize_none();
+    };
+    let mut seq = serializer.serialize_seq(Some(items.len()))?;
+    for (d, g) in items {
+        seq.serialize_element(&(d, g.kind, SigInfoRef(&g.info), &g.quote))?;
+    }
+    seq.end()
+}
+
+#[derive(Serialize)]
 pub struct Law {
     pub file: String,
     pub sha256: String,
@@ -348,28 +422,44 @@ pub struct Law {
     pub base_date: String,
     /// 모든 부칙의 문언 신호 (부칙공포일자, 신호). 날짜가 없거나 달력에 없으면 날짜 자리는 None(JSON null)이다.
     /// 같은 부칙이 중복으로 실린 경우는 한 번만 싣는다 (#142/#843). 문맥 전용이면 키가 없다.
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "ser_add_signals")]
     pub add_signals: Option<Vec<(Option<String>, signals::Signal)>>,
     pub annex_known: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub annex_unsure: bool,
     pub annexes: Vec<Annex>,
     /// 부칙이 조항별로 정한 효력 기한 (#214)
     pub expiry: expiry::Expiry,
     /// skeleton() 이 맨 끝에 덧붙인다
+    #[serde(skip_serializing_if = "is_false")]
     pub context: bool,
     /// 비법령 문서 전용 메타데이터 (kdocs, #258/#419). 법령일 때는 모두 None.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub doc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub doc_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reg_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub old_version: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub own_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub level: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub case_atom: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fams: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fam: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ratified: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub doc_stats: Option<BTreeMap<String, i64>>,
+    #[serde(skip_serializing_if = "alias_text_empty")]
     pub alias_text: Option<String>,
     /// 비법령 문서처럼 검사 대상이 아닌 칸을 일부러 건너뛰었다는 표시 (#843). 보통은 비어 있다.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped_checks: Vec<&'static str>,
 }
 
@@ -1053,7 +1143,7 @@ pub fn parse_law_xml(path: &str, is_ctx: bool, part: Option<(i64, i64)>, strict:
 }
 
 /// 손상 수리(제어문자 제거, 맨 `&` 이스케이프)의 사실. 수리했는데 조용히 넘기지 않도록 레코드에 싣는다(#763).
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
 pub struct Repairs {
     /// XML 1.0 Char 가 아니어서 지운 글자 수
     pub bad_chars: usize,
@@ -1861,153 +1951,53 @@ mod md5 {
     }
 }
 
-// ------------------------------------------------------------ JSON (키 순서 = 파이썬 dict 삽입 순서)
+// ------------------------------------------------------------ JSON (serde_json + Python 호환 구분자)
+
+/// Python `json.dumps(..., ensure_ascii=False)` 와 동일한 `, ` / `: ` 구분자를 쓰는 포매터.
+pub struct PyJsonFormatter;
+
+impl serde_json::ser::Formatter for PyJsonFormatter {
+    fn begin_array_value<W>(&mut self, writer: &mut W, first: bool) -> std::io::Result<()>
+    where
+        W: ?Sized + std::io::Write,
+    {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+
+    fn begin_object_key<W>(&mut self, writer: &mut W, first: bool) -> std::io::Result<()>
+    where
+        W: ?Sized + std::io::Write,
+    {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+
+    fn begin_object_value<W>(&mut self, writer: &mut W) -> std::io::Result<()>
+    where
+        W: ?Sized + std::io::Write,
+    {
+        writer.write_all(b": ")
+    }
+}
+
+/// 정규 `serde::Serialize` 값을 Python 호환 JSON 문자열로 직렬화하여 `out` 에 덧붙인다.
+pub fn write_py_json<T: Serialize + ?Sized>(out: &mut String, val: &T) {
+    let mut buf = Vec::new();
+    let mut ser = serde_json::Serializer::with_formatter(&mut buf, PyJsonFormatter);
+    val.serialize(&mut ser).expect("infallible Law/JSON serialization");
+    let encoded = std::str::from_utf8(&buf).expect("serde_json always emits UTF-8");
+    out.push_str(encoded);
+}
 
 pub fn json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"), // json.dumps 는 \b·\f 를 짧게 쓴다
-            '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-struct Obj<'a> {
-    out: &'a mut String,
-    first: bool,
-}
-impl<'a> Obj<'a> {
-    fn new(out: &'a mut String) -> Self {
-        out.push('{');
-        Obj { out, first: true }
-    }
-    fn key(&mut self, k: &str) -> &mut String {
-        if !self.first {
-            self.out.push_str(", ");
-        }
-        self.first = false;
-        json_str(self.out, k);
-        self.out.push_str(": ");
-        self.out
-    }
-    fn s(&mut self, k: &str, v: &str) {
-        let o = self.key(k);
-        json_str(o, v);
-    }
-    fn i(&mut self, k: &str, v: &Int) {
-        let o = self.key(k);
-        v.write(o);
-    }
-    fn n(&mut self, k: &str, v: i64) {
-        let o = self.key(k);
-        o.push_str(&v.to_string());
-    }
-    fn b(&mut self, k: &str, v: bool) {
-        let o = self.key(k);
-        o.push_str(if v { "true" } else { "false" });
-    }
-    fn end(self) {
-        self.out.push('}');
-    }
-}
-
-fn list<T>(out: &mut String, xs: &[T], f: impl Fn(&mut String, &T)) {
-    out.push('[');
-    for (i, x) in xs.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        f(out, x);
-    }
-    out.push(']');
-}
-
-fn write_item(out: &mut String, it: &Item) {
-    let mut o = Obj::new(out);
-    o.i("no", &it.no);
-    o.s("text", &it.text);
-    list(o.key("subs"), &it.subs, |out, s| {
-        let mut o = Obj::new(out);
-        o.i("no", &s.no);
-        o.s("text", &s.text);
-        if s.deleted {
-            o.b("deleted", true);
-        }
-        o.end();
-    });
-    if it.deleted {
-        o.b("deleted", true);
-    }
-    o.end();
-}
-
-fn write_para(out: &mut String, p: &Para) {
-    let mut o = Obj::new(out);
-    o.i("no", &p.no);
-    o.s("text", &p.text);
-    list(o.key("items"), &p.items, write_item);
-    o.b("deleted", p.deleted);
-    o.end();
-}
-
-fn write_art(out: &mut String, a: &Art) {
-    let mut o = Obj::new(out);
-    o.i("code", &a.code);
-    o.s("title", &a.title);
-    o.s("text", &a.text);
-    o.b("deleted", a.deleted);
-    list(o.key("paras"), &a.paras, write_para);
-    if let Some(e) = &a.effective {
-        o.s("effective", e);
-    }
-    if let Some(nd) = &a.note_date {
-        o.s("note_date", nd);
-    }
-    if !a.note_detc.is_empty() {
-        list(o.key("note_detc"), &a.note_detc, |out, (ruling, cases, dt)| {
-            out.push('[');
-            json_str(out, ruling);
-            out.push_str(", [");
-            for (k, c) in cases.iter().enumerate() {
-                if k > 0 {
-                    out.push_str(", ");
-                }
-                json_str(out, c);
-            }
-            out.push_str("], ");
-            json_str(out, dt);
-            out.push(']');
-        });
-    }
-    if let Some(f) = &a.fine_text {
-        let out = o.key("fine_text");
-        let mut fo = Obj::new(out);
-        fo.s("all", &f.all);
-        list(fo.key("paras"), &f.paras, |out, (no, t)| {
-            out.push('[');
-            no.write(out);
-            out.push_str(", ");
-            json_str(out, t);
-            out.push(']');
-        });
-        fo.end();
-    }
-    if a.no_sem {
-        o.b("no_sem", true);
-    }
-    if let Some(on) = &a.own_name {
-        o.s("own_name", on);
-    }
-    o.end();
+    write_py_json(out, s);
 }
 
 fn ascii_digits(s: &str) -> String {
@@ -2223,180 +2213,9 @@ fn own_eff_clause(root: El, info: Option<El>, effective: &str) -> Option<EffClau
     }
 }
 
-/// 법령 dict 를 JSON 으로. 키 순서는 파이썬과 같다.
+/// 법령 dict 를 정규 `serde::Serialize` 를 통해 JSON 으로 직렬화한다 (키 순서·구분자는 파이썬과 같다).
 pub fn write_law(out: &mut String, l: &Law) {
-    let mut o = Obj::new(out);
-    o.s("file", &l.file);
-    o.s("sha256", &l.sha256);
-    o.s("id", &l.id);
-    o.s("name", &l.name);
-    o.s("kind", &l.kind);
-    o.s("effective", &l.effective);
-    o.s("prom_date", &l.prom_date);
-    o.s("org", &l.org);
-    list(o.key("articles"), &l.articles, write_art);
-    o.s("amendment", &l.amendment);
-    o.n("roundtrip_checked", l.roundtrip_checked);
-    o.n("roundtrip_ok", l.roundtrip_ok);
-    o.s("structure", l.structure);
-    match &l.eff_clause {
-        None => o.key("eff_clause").push_str("null"),
-        Some(ec) => {
-            let mut eo = Obj::new(o.key("eff_clause"));
-            eo.key("prom").push_str(&format!("[{}, {}, {}]", ec.prom[0], ec.prom[1], ec.prom[2]));
-            eo.key("eff").push_str(&format!("[{}, {}, {}]", ec.eff[0], ec.eff[1], ec.eff[2]));
-            if let Some(f) = ec.form {
-                eo.s("form", f);
-            }
-            if let Some(n) = ec.n {
-                eo.n("n", n);
-            }
-            if let Some(u) = ec.unit {
-                eo.s("unit", u);
-            }
-            if let Some(d) = ec.date {
-                eo.key("date").push_str(&format!("[{}, {}, {}]", d[0], d[1], d[2]));
-            }
-            if let Some(p) = ec.proviso {
-                eo.b("proviso", p);
-            }
-            if let Some(t) = &ec.text {
-                eo.s("text", t);
-            }
-            if let Some(v) = &ec.valid {
-                let mut vo = Obj::new(eo.key("valid"));
-                vo.s("from", &v.from);
-                vo.n("n", v.n);
-                vo.s("unit", v.unit);
-                vo.s("text", &v.text);
-                vo.end();
-            }
-            eo.end();
-        }
-    }
-    o.s("addendum", &l.addendum);
-    o.s("addendum_date", &l.addendum_date);
-    o.s("base_date", &l.base_date);
-    if let Some(sg) = &l.add_signals {
-        list(o.key("add_signals"), sg, |out, (d, g)| {
-            out.push('[');
-            match d {
-                Some(d) => json_str(out, d),
-                None => out.push_str("null"),
-            }
-            out.push_str(", ");
-            json_str(out, g.kind);
-            out.push_str(", ");
-            let mut io = Obj::new(out);
-            match &g.info {
-                signals::SigInfo::Cite(c) => io.s("cite", c),
-                signals::SigInfo::Date(y, m, dd, t) => {
-                    let o = io.key("date");
-                    o.push_str(&format!("[{y}, {m}, {dd}]"));
-                    io.s("text", t);
-                }
-                signals::SigInfo::Word(w) => io.s("word", w),
-            }
-            io.end();
-            out.push_str(", ");
-            json_str(out, &g.quote);
-            out.push(']');
-        });
-    }
-    o.b("annex_known", l.annex_known);
-    if l.annex_unsure {
-        o.b("annex_unsure", true);
-    }
-    list(o.key("annexes"), &l.annexes, |out, x| {
-        let mut o = Obj::new(out);
-        o.n("kind", x.kind);
-        o.i("code", &x.code);
-        o.s("title", &x.title);
-        o.s("text", &x.text);
-        o.end();
-    });
-    {
-        let mut eo = Obj::new(o.key("expiry"));
-        list(eo.key("targets"), &l.expiry.targets, |out, t| {
-            let mut to = Obj::new(out);
-            to.i("art", &t.art);
-            to.i("para", &t.para);
-            to.i("item", &t.item);
-            to.key("expires").push_str(&format!("[{}, {}, {}]", t.expires[0], t.expires[1], t.expires[2]));
-            to.key("prom").push_str(&format!("[{}, {}, {}]", t.prom[0], t.prom[1], t.prom[2]));
-            match t.mark {
-                Some(m) => to.key("mark").push_str(&format!("[{}, {}, {}]", m[0], m[1], m[2])),
-                None => to.key("mark").push_str("null"),
-            }
-            to.s("quote", &t.quote);
-            to.end();
-        });
-        list(eo.key("skipped"), &l.expiry.skipped, |out, sk| {
-            let mut so = Obj::new(out);
-            so.s("why", sk.why);
-            match sk.prom {
-                Some(p) => so.key("prom").push_str(&format!("[{}, {}, {}]", p[0], p[1], p[2])),
-                None => so.key("prom").push_str("null"),
-            }
-            so.s("quote", &sk.quote);
-            if let Some((a, p, it)) = &sk.tgt {
-                so.i("art", a);
-                so.i("para", p);
-                so.i("item", it);
-            }
-            so.end();
-        });
-        eo.end();
-    }
-    if l.context {
-        o.b("context", true);
-    }
-    if let Some(d) = &l.doc {
-        o.s("doc", d);
-    }
-    if let Some(dd) = &l.doc_date {
-        o.s("doc_date", dd);
-    }
-    if let Some(rd) = &l.reg_date {
-        o.s("reg_date", rd);
-    }
-    if let Some(ov) = l.old_version {
-        o.b("old_version", ov);
-    }
-    if let Some(on) = &l.own_name {
-        o.s("own_name", on);
-    }
-    if let Some(lv) = l.level {
-        o.n("level", lv);
-    }
-    if let Some(ca) = &l.case_atom {
-        o.s("case_atom", ca);
-    }
-    if let Some(fs) = &l.fams {
-        list(o.key("fams"), fs, |out, x| json_str(out, x));
-    }
-    if let Some(fm) = &l.fam {
-        o.s("fam", fm);
-    }
-    if let Some(rat) = &l.ratified {
-        o.s("ratified", rat);
-    }
-    if let Some(ds) = &l.doc_stats {
-        let mut dso = Obj::new(o.key("doc_stats"));
-        for (k, v) in ds {
-            dso.n(k, *v);
-        }
-        dso.end();
-    }
-    if let Some(at) = &l.alias_text {
-        if !at.is_empty() {
-            o.s("alias_text", at);
-        }
-    }
-    if !l.skipped_checks.is_empty() {
-        list(o.key("skipped_checks"), &l.skipped_checks, |out, x| json_str(out, x));
-    }
-    o.end();
+    write_py_json(out, l);
 }
 
 #[cfg(test)]

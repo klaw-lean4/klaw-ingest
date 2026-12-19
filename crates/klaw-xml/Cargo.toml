@@ -14,10 +14,13 @@ name = "klaw-xml"
 path = "src/main.rs"
 
 [dependencies]
-roxmltree = "0.20"
-regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
-rayon = "1"
-sha2 = "0.10"
-md-5 = "0.10"
 encoding_rs = "0.8"
+klaw-spec = { git = "https://github.com/klaw-lean4/klaw-spec.git", tag = "v0.1.0" }
+md-5 = "0.10"
 quick-xml = "0.37"
+rayon = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
