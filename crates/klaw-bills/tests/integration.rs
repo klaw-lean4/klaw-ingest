@@ -395,3 +395,63 @@ fn addendum_cross_statute_negative_control_ignores_body_mentions() {
     let ops = parse_partial_amend_ops(&doc, body, default_eff);
     assert_eq!(ops.len(), 1);
 }
+
+#[test]
+fn addendum_expiry_date_does_not_leak_and_insert_heading_not_truncated() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+    // 유효기간 (expiry 2028-12-31) precedes both the cross-statute article and
+    // a later 경과조치; 시행일 (2026-09-01) must remain their effective date.
+    // Inserted units start with their own article heading in body and 부칙.
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+제3조를 다음과 같이 신설한다.
+제3조(정의) 이 법에서 사용하는 용어의 뜻은 다음과 같다.
+1. \"개인정보\"란 살아 있는 개인에 관한 정보를 말한다.
+제4조제1항을 삭제한다.
+부칙
+제1조(유효기간) 제3조는 2028년 12월 31일까지 효력을 잃는다.
+제2조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제3조(다른 법률의 개정)
+① 「전자정부법」 일부를 다음과 같이 개정한다.
+제10조를 다음과 같이 신설한다.
+제10조(전자문서) 행정기관은 전자문서를 작성할 수 있다.
+② 「주민등록법」 일부를 다음과 같이 개정한다.
+제11조제1항 중 \"시장\"을 \"구청장\"으로 한다.
+제4조(경과조치) 이 법 시행 당시 종전의 예에 따라 처리한 사항은 유효한 것으로 본다.
+";
+    let ops = parse_partial_amend_ops(&doc, body, default_eff);
+    // Positive: body insert keeps heading + item line (not truncated at heading).
+    assert!(matches!(
+        &ops[0],
+        PartialAmendOp::InsertUnit { text, .. }
+            if text.contains("제3조(정의)") && text.contains("살아 있는 개인")
+    ), "body insert truncated: {ops:?}");
+    assert!(matches!(ops[1], PartialAmendOp::DeleteUnit { .. }));
+    // Expiry date stays on its own condition only.
+    assert!(matches!(
+        &ops[2],
+        PartialAmendOp::TransitionalCondition { effective_from, .. }
+            if *effective_from == Some(CalendarDate::new(2028, 12, 31).unwrap())
+    ));
+    // Negative control: later 경과조치 gets 시행일, not the expiry date.
+    assert!(matches!(
+        &ops[3],
+        PartialAmendOp::TransitionalCondition { condition_text, effective_from, .. }
+            if condition_text.contains("경과조치")
+                && *effective_from == Some(CalendarDate::new(2026, 9, 1).unwrap())
+    ), "expiry leaked into 경과조치: {ops:?}");
+
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    assert_eq!(cross.len(), 2, "{cross:?}");
+    // Negative control: cross-statute effective date is 시행일, not expiry.
+    assert_eq!(cross[0].effective_date, CalendarDate::new(2026, 9, 1).unwrap());
+    assert_eq!(cross[0].target_doc.eff_date, CalendarDate::new(2026, 9, 1).unwrap());
+    // Positive: cross insert keeps its own heading line.
+    assert!(matches!(
+        &cross[0].operations[0],
+        PartialAmendOp::InsertUnit { text, .. }
+            if text.contains("제10조(전자문서)") && text.contains("전자문서를 작성")
+    ), "cross insert truncated: {cross:?}");
+    assert_eq!(cross[1].effective_date, CalendarDate::new(2026, 9, 1).unwrap());
+}

@@ -162,6 +162,9 @@ fn parse_korean_date(text: &str) -> Option<CalendarDate> {
     CalendarDate::new(year, month, day).ok()
 }
 
+/// Placeholder identity for a cross-statute target before master-table lookup:
+/// `raw_id` is the statute name under a `statute:` prefix and `mst` is `"0"`, so
+/// downstream resolution must replace both before treating this as a real DocUid.
 fn target_statute_doc(base_doc: &DocUid, statute_name: &str, eff_date: CalendarDate) -> DocUid {
     DocUid {
         corpus: base_doc.corpus,
@@ -171,11 +174,53 @@ fn target_statute_doc(base_doc: &DocUid, statute_name: &str, eff_date: CalendarD
     }
 }
 
+
+/// The addendum's default effective date comes only from its 시행일 article
+/// (or an unnumbered "…부터 시행한다" line), never from 유효기간/경과조치/
+/// 적용례 articles: an expiry date must not leak into later articles or into
+/// cross-statute patches (INV-02/INV-06). Scanned up front so article order
+/// (e.g. 유효기간 before 시행일) does not matter.
+fn addendum_effective_date(lines: &[&str], default: CalendarDate) -> CalendarDate {
+    let mut in_addendum = false;
+    let mut in_effective_article = false;
+    for raw in lines {
+        let line = raw.trim();
+        if is_addendum_start(line) {
+            in_addendum = true;
+            in_effective_article = false;
+            continue;
+        }
+        if !in_addendum {
+            continue;
+        }
+        if let Some(caps) = addendum_article_re().captures(line) {
+            in_effective_article = caps[2].contains("시행일");
+            if in_effective_article {
+                if let Some(d) = parse_korean_date(line) {
+                    return d;
+                }
+            }
+            continue;
+        }
+        if in_effective_article {
+            if let Some(d) = parse_korean_date(line) {
+                return d;
+            }
+        } else if line.contains("부터 시행") && !line.contains("유효기간") {
+            if let Some(d) = parse_korean_date(line) {
+                return d;
+            }
+        }
+    }
+    default
+}
+
 /// Parses a single partial-amendment directive at `lines[idx]`, returning the op and next index.
 fn parse_directive_at(
     doc: &DocUid,
     lines: &[&str],
     idx: usize,
+    in_addendum: bool,
 ) -> Option<(PartialAmendOp, usize)> {
     let line = lines[idx].trim();
 
@@ -203,9 +248,21 @@ fn parse_directive_at(
         let mut next_idx = idx + 1;
         while next_idx < lines.len() {
             let next_trimmed = lines[next_idx].trim();
+            // An article heading is a boundary only inside 부칙, and not when it
+            // is the inserted unit's own heading (제3조 신설 -> 제3조(정의) …):
+            // in the main body such a heading is inserted content, not a
+            // terminator. 부칙-specific titles always terminate.
+            let heading_boundary = in_addendum
+                && addendum_article_re().captures(next_trimmed).is_some_and(|caps| {
+                    let title = &caps[2];
+                    let addendum_title = ["시행일", "경과조치", "적용례", "유효기간", "다른 법"]
+                        .iter()
+                        .any(|k| title.contains(k));
+                    addendum_title || caps[1] != target.1
+                });
             if next_trimmed.is_empty()
                 || is_addendum_start(next_trimmed)
-                || addendum_article_re().is_match(next_trimmed)
+                || heading_boundary
                 || cross_statute_target_re().is_match(next_trimmed)
                 || replace_re().is_match(next_trimmed)
                 || insert_re().is_match(next_trimmed)
@@ -253,7 +310,7 @@ pub fn parse_addendum_cross_statute_amendments(
     let lines: Vec<&str> = body.lines().collect();
     let mut idx = 0;
     let mut in_addendum = false;
-    let mut addendum_eff_date = default_effective_date;
+    let addendum_eff_date = addendum_effective_date(&lines, default_effective_date);
     let mut current_addendum_article: Option<String> = None;
     let mut current_block: Option<CrossStatuteAmendment> = None;
 
@@ -296,17 +353,11 @@ pub fn parse_addendum_cross_statute_amendments(
         if addendum_article_re().is_match(line) {
             flush(&mut current_block, &mut results);
             current_addendum_article = None;
-            if let Some(d) = parse_korean_date(line) {
-                addendum_eff_date = d;
-            }
             idx += 1;
             continue;
         }
 
         if current_addendum_article.is_none() {
-            if let Some(d) = parse_korean_date(line) {
-                addendum_eff_date = d;
-            }
             idx += 1;
             continue;
         }
@@ -327,7 +378,7 @@ pub fn parse_addendum_cross_statute_amendments(
         }
 
         if let Some(block) = current_block.as_mut() {
-            if let Some((op, next_idx)) = parse_directive_at(&block.target_doc, &lines, idx) {
+            if let Some((op, next_idx)) = parse_directive_at(&block.target_doc, &lines, idx, true) {
                 block.operations.push(op);
                 idx = next_idx;
                 continue;
@@ -368,7 +419,8 @@ pub fn parse_partial_amend_ops(
     let mut idx = 0;
     let mut in_addendum = false;
     let mut in_cross_statute = false;
-    let mut addendum_eff_date: Option<CalendarDate> = Some(default_effective_date);
+    let addendum_eff_date: Option<CalendarDate> =
+        Some(addendum_effective_date(&lines, default_effective_date));
 
     while idx < lines.len() {
         let line = lines[idx].trim();
@@ -397,22 +449,31 @@ pub fn parse_partial_amend_ops(
                 idx += 1;
                 continue;
             }
-            if let Some(d) = parse_korean_date(line) {
-                addendum_eff_date = Some(d);
-            }
             if is_transitional_line(line) {
+                // A date on the transitional line itself (e.g. a 유효기간
+                // expiry) belongs to this condition only; it must not become
+                // the default for later articles or cross-statute patches.
+                let own_date = if line.contains("유효기간")
+                    || line.contains("효력을 잃는다")
+                    || line.contains("적용례")
+                {
+                    parse_korean_date(line)
+                } else {
+                    None
+                };
+                let effective_from = own_date.map(Some).unwrap_or(addendum_eff_date);
                 let target = UnitCoord(doc.clone(), "부칙".to_string(), None, None, None);
                 ops.push(PartialAmendOp::TransitionalCondition {
                     target,
                     condition_text: line.to_string(),
-                    effective_from: addendum_eff_date,
+                    effective_from,
                 });
             }
             idx += 1;
             continue;
         }
 
-        if let Some((op, next_idx)) = parse_directive_at(doc, &lines, idx) {
+        if let Some((op, next_idx)) = parse_directive_at(doc, &lines, idx, false) {
             ops.push(op);
             idx = next_idx;
             continue;
