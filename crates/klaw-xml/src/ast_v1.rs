@@ -92,8 +92,10 @@ pub fn parse_calendar_date_flexible(raw: &str) -> Result<CalendarDate, String> {
                 let ok = digits.len() == 4
                     && digits.is_ascii()
                     && digits.bytes().all(|b| b.is_ascii_digit())
-                    && digits[0..2].parse::<u8>().is_ok_and(|h| h <= 14)
-                    && digits[2..4].parse::<u8>().is_ok_and(|m| m < 60);
+                    && match (digits[0..2].parse::<u8>(), digits[2..4].parse::<u8>()) {
+                        (Ok(h), Ok(m)) => (h < 14 && m < 60) || (h == 14 && m == 0),
+                        _ => false,
+                    };
                 (head, ok)
             } else {
                 (t, true)
@@ -164,7 +166,7 @@ pub fn parse_calendar_date_flexible(raw: &str) -> Result<CalendarDate, String> {
         }
     }
     Err(format!(
-        "expected YYYYMMDD, YYYYMMDDHHMMSS, or YYYY-MM-DD calendar date, got `{s}`"
+        "expected YYYYMMDD, YYYYMMDDHHMMSS, YYYY-MM-DD, or ISO timestamp (YYYY-MM-DD[ T]HH:MM:SS[.frac][Z|±HH:MM|±HHMM]), got `{s}`"
     ))
 }
 
@@ -935,12 +937,34 @@ pub fn law_to_ast_v1_with_as_of(
     })
 }
 
+fn push_len_prefixed(out: &mut String, s: &str) {
+    out.push_str(&s.len().to_string());
+    out.push(':');
+    out.push_str(s);
+    out.push(';');
+}
+
 fn coord_key(coord: &UnitCoord) -> String {
     let UnitCoord(doc, art, para, item, sub) = coord;
-    format!(
-        "{:?}|{}|{}|{}|{}|{:?}|{:?}|{:?}",
-        doc.corpus, doc.raw_id, doc.mst, doc.eff_date, art, para, item, sub
-    )
+    let mut out = String::new();
+    push_len_prefixed(&mut out, &format!("{:?}", doc.corpus));
+    push_len_prefixed(&mut out, &doc.raw_id);
+    push_len_prefixed(&mut out, &doc.mst);
+    push_len_prefixed(&mut out, &doc.eff_date.to_string());
+    push_len_prefixed(&mut out, art);
+    match para {
+        Some(p) => push_len_prefixed(&mut out, &format!("S{p}")),
+        None => push_len_prefixed(&mut out, "N"),
+    }
+    match item {
+        Some(i) => push_len_prefixed(&mut out, &format!("S{i}")),
+        None => push_len_prefixed(&mut out, "N"),
+    }
+    match sub {
+        Some(s) => push_len_prefixed(&mut out, &format!("S{s}")),
+        None => push_len_prefixed(&mut out, "N"),
+    }
+    out
 }
 
 fn validate_units_for_emit(
@@ -1675,6 +1699,44 @@ mod tests {
         mismatch.level = Some(5);
         assert!(law_to_ast_v1(&mismatch, Some(CorpusKind::Law)).is_err());
         assert!(law_to_ast_v1(&mismatch, Some(CorpusKind::LocalOrdinance)).is_ok());
+    }
+
+    #[test]
+    fn coord_key_handles_pipe_delimiter_and_tz_offset_cap() {
+        let mut law = sample_law();
+        law.addendum = String::new();
+        let ast = law_to_ast_v1(&law, None).unwrap();
+        let mut u1 = ast.units[0].clone();
+        u1.coord.0.raw_id = "x|y".to_string();
+        u1.coord.0.mst = "z".to_string();
+        let mut u2 = u1.clone();
+        u2.coord.0.raw_id = "x".to_string();
+        u2.coord.0.mst = "y|z".to_string();
+        let mut s = String::from(
+            "{\"schema_id\":\"klaw.spec.v1.ast\",\"producer\":\"klaw-xml\",\"expected_rows\":2}\n",
+        );
+        s.push_str(&serde_json::to_string(&u1).unwrap());
+        s.push('\n');
+        s.push_str(&serde_json::to_string(&u2).unwrap());
+        s.push('\n');
+        assert!(verify_ast_v1_reader(BufReader::new(s.as_bytes())).is_ok());
+
+        // True duplicate with pipe still rejected (negative control, INV-10).
+        let mut s_dup = String::from(
+            "{\"schema_id\":\"klaw.spec.v1.ast\",\"producer\":\"klaw-xml\",\"expected_rows\":2}\n",
+        );
+        s_dup.push_str(&serde_json::to_string(&u1).unwrap());
+        s_dup.push('\n');
+        s_dup.push_str(&serde_json::to_string(&u1).unwrap());
+        s_dup.push('\n');
+        assert!(verify_ast_v1_reader(BufReader::new(s_dup.as_bytes())).is_err());
+
+        // +14:00 and +0900 are valid; +14:59 exceeds the real UTC offset range.
+        assert!(parse_calendar_date_flexible("2026-01-01T09:00:00+14:00").is_ok());
+        assert!(parse_calendar_date_flexible("2026-01-01T09:00:00+0900").is_ok());
+        assert!(parse_calendar_date_flexible("2026-01-01T09:00:00+14:59").is_err());
+        let err = parse_calendar_date_flexible("not-a-date").unwrap_err();
+        assert!(err.contains("ISO timestamp"));
     }
 
 }
