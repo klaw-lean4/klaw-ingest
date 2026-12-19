@@ -840,11 +840,14 @@ name = "klaw-xml"
 version = "0.1.0"
 dependencies = [
  "encoding_rs",
+ "klaw-spec",
  "md-5",
  "quick-xml",
  "rayon",
  "regex",
  "roxmltree",
+ "serde",
+ "serde_json",
  "sha2",
 ]
 

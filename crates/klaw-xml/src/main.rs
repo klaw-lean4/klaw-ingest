@@ -1,26 +1,30 @@
-//! klaw-xml parse [--ctx] [--strict] [--doc KIND] [--part K/N] [--jobs N] [--allow-errors] [--list FILE] FILE...
+//! klaw-xml CLI:
+//!   - `klaw-xml parse [--ctx] [--strict] [--doc KIND] [--part K/N] [--jobs N] [--allow-errors] [--list FILE] FILE...`
+//!   - `klaw-xml emit-ast [--corpus KIND] [--ctx] [--strict] [--doc KIND] [--jobs N] [--allow-errors] [--list FILE] --out FILE FILE...`
+//!   - `klaw-xml verify-ast FILE`
 //!
-//! 파일마다 한 줄 JSON: {"file": 경로, "law": dict 또는 null, "err": 문자열 또는 null}.
-//! 손상 수리(제어문자 제거, 맨 `&` 이스케이프)가 일어난 줄에는 `"repairs": {"bad_chars": N, "amps": M}` 이 붙는다.
-//! 수리 후에도 다시 읽기에 실패한 `err` 줄에도 붙는다.
-//! 출력 순서는 입력 순서와 같다. 파일을 창(256개) 단위로 나눠 병렬로 읽고 바로 내보내므로
-//! 말뭉치 전체를 메모리에 들고 있지 않는다.
-//!
-//! 종료 코드: 0 = 전건 성공, 1 = 한 건 이상 `err`(수리된 줄은 성공으로 센다), 2 = 인자 오류.
-//! `--allow-errors` 는 호출부가 줄마다 `err` 를 직접 볼 때 쓴다(그때는 오류가 있어도 0).
-//! 입력 파일이 하나도 없거나 목록이 비면 착수하지 않고 2로 끝난다(#763).
+//! `parse` 모드는 기존 파이프라인 호환성을 위해 파일마다 한 줄 JSON(`ParseRow`)을 `serde::Serialize`로 방출한다.
+//! `emit-ast` / `verify-ast` 모드는 `klaw-spec@v0.1.0` 정규 `klaw.spec.v1.ast` 스트림을 원자적으로 방출·검증한다.
 
+use klaw_spec::{AstUnit, Conservation, CorpusKind};
+use klaw_xml::ast_v1::{
+    emit_ast_v1_stream, law_to_ast_v1, parse_corpus_kind, verify_ast_v1_stream,
+};
 use klaw_xml::kdocs::parse_doc_xml_report;
-use klaw_xml::{json_str, kdocs, parse_law_xml_report, write_law, Repairs};
+use klaw_xml::{kdocs, parse_law_xml_report, write_py_json, Law, Repairs};
 use rayon::prelude::*;
+use serde::Serialize;
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 
 const WINDOW: usize = 256;
 /// 스레드 수 상한. 이보다 크면 실수(또는 장난)로 보고 거부한다.
 const MAX_JOBS: usize = 1024;
 
 fn usage() -> ! {
-    eprintln!("usage: klaw-xml parse [--ctx] [--strict] [--doc KIND] [--part K/N] [--jobs N] [--allow-errors] [--list FILE] FILE...");
+    eprintln!(
+        "usage:\n  klaw-xml parse [--ctx] [--strict] [--doc KIND] [--part K/N] [--jobs N] [--allow-errors] [--list FILE] FILE...\n  klaw-xml emit-ast [--corpus KIND] [--ctx] [--strict] [--doc KIND] [--jobs N] [--allow-errors] [--list FILE] --out FILE FILE...\n  klaw-xml verify-ast FILE"
+    );
     std::process::exit(2);
 }
 
@@ -35,12 +39,34 @@ enum Input {
     Bad(String, &'static str),
 }
 
+#[derive(Serialize)]
+struct ParseRow<'a> {
+    file: &'a str,
+    law: Option<&'a Law>,
+    err: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repairs: Option<Repairs>,
+}
+
+fn encode_parse_row(row: &ParseRow<'_>) -> String {
+    let mut s = String::new();
+    write_py_json(&mut s, row);
+    s.push('\n');
+    s
+}
+
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let cmd = args.next().and_then(|a| a.into_string().ok());
-    if cmd.as_deref() != Some("parse") {
-        usage();
+    match cmd.as_deref() {
+        Some("parse") => cmd_parse(args),
+        Some("emit-ast") => cmd_emit_ast(args),
+        Some("verify-ast") => cmd_verify_ast(args),
+        _ => usage(),
     }
+}
+
+fn cmd_parse(mut args: impl Iterator<Item = std::ffi::OsString>) {
     let mut strict = false;
     let mut ctx = false;
     let mut doc: Option<String> = None;
@@ -52,8 +78,10 @@ fn main() {
         let a = match a.into_string() {
             Ok(s) => s,
             Err(os) => {
-                // `std::env::args()` 는 여기서 패닉한다. 경로로 받아 오류 줄로 낸다.
-                files.push(Input::Bad(os.to_string_lossy().into_owned(), "invalid UTF-8 in path"));
+                files.push(Input::Bad(
+                    os.to_string_lossy().into_owned(),
+                    "invalid UTF-8 in path",
+                ));
                 continue;
             }
         };
@@ -80,9 +108,16 @@ fn main() {
                 if doc.is_some() {
                     usage_msg("--doc given twice");
                 }
-                let v = args.next().and_then(|v| v.into_string().ok()).unwrap_or_else(|| usage());
+                let v = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .unwrap_or_else(|| usage());
                 if !kdocs::is_valid_doc(&v) {
-                    eprintln!("unknown --doc kind: {} (expected one of: {})", v, kdocs::KINDS.join(", "));
+                    eprintln!(
+                        "unknown --doc kind: {} (expected one of: {})",
+                        v,
+                        kdocs::KINDS.join(", ")
+                    );
                     std::process::exit(2);
                 }
                 doc = Some(v);
@@ -91,7 +126,10 @@ fn main() {
                 if part.is_some() {
                     usage_msg("--part given twice");
                 }
-                let v = args.next().and_then(|v| v.into_string().ok()).unwrap_or_else(|| usage());
+                let v = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .unwrap_or_else(|| usage());
                 let (k, n) = v.split_once('/').unwrap_or_else(|| usage());
                 let k = k.parse::<i64>().unwrap_or_else(|_| usage());
                 let n = n.parse::<i64>().unwrap_or_else(|_| usage());
@@ -105,7 +143,10 @@ fn main() {
                 if jobs.is_some() {
                     usage_msg("--jobs given twice");
                 }
-                let v = args.next().and_then(|v| v.into_string().ok()).unwrap_or_else(|| usage());
+                let v = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .unwrap_or_else(|| usage());
                 let n: usize = v.parse().unwrap_or_else(|_| {
                     eprintln!("invalid --jobs {v}: expected an integer 1..={MAX_JOBS}");
                     std::process::exit(2)
@@ -117,14 +158,19 @@ fn main() {
                 jobs = Some(n);
             }
             "--list" => {
-                let p = args.next().and_then(|v| v.into_string().ok()).unwrap_or_else(|| usage());
+                let p = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .unwrap_or_else(|| usage());
                 let rd: Box<dyn BufRead> = if p == "-" {
                     Box::new(std::io::BufReader::new(std::io::stdin()))
                 } else {
-                    Box::new(std::io::BufReader::new(std::fs::File::open(&p).unwrap_or_else(|e| {
-                        eprintln!("{}: {}", p, e);
-                        std::process::exit(2)
-                    })))
+                    Box::new(std::io::BufReader::new(
+                        std::fs::File::open(&p).unwrap_or_else(|e| {
+                            eprintln!("{}: {}", p, e);
+                            std::process::exit(2)
+                        }),
+                    ))
                 };
                 read_list(rd, &mut files);
             }
@@ -132,7 +178,10 @@ fn main() {
                 for a in args.by_ref() {
                     match a.into_string() {
                         Ok(s) => files.push(Input::Path(s)),
-                        Err(os) => files.push(Input::Bad(os.to_string_lossy().into_owned(), "invalid UTF-8 in path")),
+                        Err(os) => files.push(Input::Bad(
+                            os.to_string_lossy().into_owned(),
+                            "invalid UTF-8 in path",
+                        )),
                     }
                 }
             }
@@ -163,12 +212,13 @@ fn main() {
             win.par_iter()
                 .map(|f| match f {
                     Input::Bad(name, why) => {
-                        let mut s = String::from("{\"file\": ");
-                        json_str(&mut s, name);
-                        s.push_str(", \"law\": null, \"err\": ");
-                        json_str(&mut s, why);
-                        s.push_str("}\n");
-                        (s, true)
+                        let row = ParseRow {
+                            file: name,
+                            law: None,
+                            err: Some(why),
+                            repairs: None,
+                        };
+                        (encode_parse_row(&row), true)
                     }
                     Input::Path(f) => one_file(f, doc.as_deref(), ctx, part, strict),
                 })
@@ -187,7 +237,6 @@ fn main() {
         if write_err.is_none() {
             write_err = out.flush().err();
         }
-        // 출력이 닫혔거나(EPIPE) 디스크가 찼으면 패닉 대신 사유를 남기고 멈춘다.
         if let Some(e) = write_err {
             eprintln!("klaw-xml: cannot write to stdout: {e}");
             std::process::exit(1);
@@ -196,6 +245,269 @@ fn main() {
     if failed > 0 {
         eprintln!("klaw-xml: {failed} of {} input(s) failed", files.len());
         if !allow_errors {
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_emit_ast(mut args: impl Iterator<Item = std::ffi::OsString>) {
+    let mut strict = false;
+    let mut ctx = false;
+    let mut doc: Option<String> = None;
+    let mut corpus_hint: Option<CorpusKind> = None;
+    let mut jobs: Option<usize> = None;
+    let mut allow_errors = false;
+    let mut out_path: Option<PathBuf> = None;
+    let mut files: Vec<Input> = Vec::new();
+
+    while let Some(a) = args.next() {
+        let a = match a.into_string() {
+            Ok(s) => s,
+            Err(os) => {
+                files.push(Input::Bad(
+                    os.to_string_lossy().into_owned(),
+                    "invalid UTF-8 in path",
+                ));
+                continue;
+            }
+        };
+        match a.as_str() {
+            "--ctx" => {
+                if ctx {
+                    usage_msg("--ctx given twice");
+                }
+                ctx = true;
+            }
+            "--strict" => {
+                if strict {
+                    usage_msg("--strict given twice");
+                }
+                strict = true;
+            }
+            "--allow-errors" => {
+                if allow_errors {
+                    usage_msg("--allow-errors given twice");
+                }
+                allow_errors = true;
+            }
+            "--corpus" => {
+                if corpus_hint.is_some() {
+                    usage_msg("--corpus given twice");
+                }
+                let v = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .unwrap_or_else(|| usage());
+                corpus_hint = Some(parse_corpus_kind(&v).unwrap_or_else(|e| usage_msg(&e)));
+            }
+            "--doc" => {
+                if doc.is_some() {
+                    usage_msg("--doc given twice");
+                }
+                let v = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .unwrap_or_else(|| usage());
+                if !kdocs::is_valid_doc(&v) {
+                    eprintln!(
+                        "unknown --doc kind: {} (expected one of: {})",
+                        v,
+                        kdocs::KINDS.join(", ")
+                    );
+                    std::process::exit(2);
+                }
+                doc = Some(v);
+            }
+            "--jobs" => {
+                if jobs.is_some() {
+                    usage_msg("--jobs given twice");
+                }
+                let v = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .unwrap_or_else(|| usage());
+                let n: usize = v.parse().unwrap_or_else(|_| {
+                    eprintln!("invalid --jobs {v}: expected an integer 1..={MAX_JOBS}");
+                    std::process::exit(2)
+                });
+                if n == 0 || n > MAX_JOBS {
+                    eprintln!("invalid --jobs {n}: expected an integer 1..={MAX_JOBS}");
+                    std::process::exit(2);
+                }
+                jobs = Some(n);
+            }
+            "--out" => {
+                if out_path.is_some() {
+                    usage_msg("--out given twice");
+                }
+                let v = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .unwrap_or_else(|| usage());
+                out_path = Some(PathBuf::from(v));
+            }
+            "--list" => {
+                let p = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .unwrap_or_else(|| usage());
+                let rd: Box<dyn BufRead> = if p == "-" {
+                    Box::new(std::io::BufReader::new(std::io::stdin()))
+                } else {
+                    Box::new(std::io::BufReader::new(
+                        std::fs::File::open(&p).unwrap_or_else(|e| {
+                            eprintln!("{}: {}", p, e);
+                            std::process::exit(2)
+                        }),
+                    ))
+                };
+                read_list(rd, &mut files);
+            }
+            "--" => {
+                for a in args.by_ref() {
+                    match a.into_string() {
+                        Ok(s) => files.push(Input::Path(s)),
+                        Err(os) => files.push(Input::Bad(
+                            os.to_string_lossy().into_owned(),
+                            "invalid UTF-8 in path",
+                        )),
+                    }
+                }
+            }
+            _ if a.starts_with("--") => usage(),
+            _ => files.push(Input::Path(a)),
+        }
+    }
+
+    let Some(out_path) = out_path else {
+        usage_msg("--out FILE is required for emit-ast");
+    };
+    if doc.is_some() && (ctx || strict) {
+        eprintln!("--doc cannot be combined with --ctx or --strict");
+        std::process::exit(2);
+    }
+    if files.is_empty() {
+        eprintln!("klaw-xml: no input files (give FILE... or --list FILE)");
+        std::process::exit(2);
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs.unwrap_or(0))
+        .build()
+        .unwrap_or_else(|e| {
+            eprintln!("klaw-xml: cannot build a thread pool: {e}");
+            std::process::exit(2)
+        });
+
+    enum FileOutcome {
+        Units(Vec<AstUnit>),
+        Skipped,
+        Failed(String),
+    }
+
+    let mut all_units: Vec<AstUnit> = Vec::new();
+    let mut ok_files: u64 = 0;
+    let mut skipped_files: u64 = 0;
+    let mut failed_files: u64 = 0;
+
+    for win in files.chunks(WINDOW) {
+        let outcomes: Vec<FileOutcome> = pool.install(|| {
+            win.par_iter()
+                .map(|inp| match inp {
+                    Input::Bad(name, why) => FileOutcome::Failed(format!("{name}: {why}")),
+                    Input::Path(f) => {
+                        let parsed_law: Result<Option<Law>, String> = if let Some(d) = doc.as_deref()
+                        {
+                            parse_doc_xml_report(f, d)
+                                .map(|(l, _)| l)
+                                .map_err(|e| e.message)
+                        } else {
+                            parse_law_xml_report(f, ctx, None, strict)
+                                .map(|p| Some(p.law))
+                                .map_err(|e| e.message)
+                        };
+                        match parsed_law {
+                            Err(e) => FileOutcome::Failed(format!("{f}: {e}")),
+                            Ok(None) => FileOutcome::Skipped,
+                            Ok(Some(law)) => match law_to_ast_v1(&law, corpus_hint) {
+                                Ok(doc_ast) if doc_ast.units.is_empty() => FileOutcome::Skipped,
+                                Ok(doc_ast) => FileOutcome::Units(doc_ast.units),
+                                Err(e) => FileOutcome::Failed(format!("{f}: {e}")),
+                            },
+                        }
+                    }
+                })
+                .collect()
+        });
+        for o in outcomes {
+            match o {
+                FileOutcome::Units(u) => {
+                    ok_files += 1;
+                    all_units.extend(u);
+                }
+                FileOutcome::Skipped => {
+                    skipped_files += 1;
+                }
+                FileOutcome::Failed(msg) => {
+                    failed_files += 1;
+                    eprintln!("klaw-xml emit-ast error: {msg}");
+                }
+            }
+        }
+    }
+
+    let conservation = Conservation {
+        input: files.len() as u64,
+        ok: ok_files,
+        failed: failed_files,
+        skipped: skipped_files,
+    };
+
+    if failed_files > 0 && !allow_errors {
+        eprintln!(
+            "klaw-xml emit-ast: {failed_files} of {} input(s) failed",
+            files.len()
+        );
+        std::process::exit(1);
+    }
+
+    match emit_ast_v1_stream(&out_path, &all_units, &conservation) {
+        Ok(hdr) => {
+            println!(
+                "EMIT_AST_OK rows={} input={} ok={} failed={} skipped={}",
+                hdr.expected_rows,
+                conservation.input,
+                conservation.ok,
+                conservation.failed,
+                conservation.skipped
+            );
+        }
+        Err(e) => {
+            eprintln!("klaw-xml emit-ast: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_verify_ast(mut args: impl Iterator<Item = std::ffi::OsString>) {
+    let Some(path_os) = args.next() else {
+        usage_msg("verify-ast requires a single FILE argument");
+    };
+    if args.next().is_some() {
+        usage_msg("verify-ast takes exactly one FILE argument");
+    }
+    let path = PathBuf::from(path_os);
+    match verify_ast_v1_stream(&path) {
+        Ok((hdr, units)) => {
+            println!(
+                "VERIFY_AST_OK schema={} producer={} rows={}",
+                hdr.schema_id,
+                hdr.producer,
+                units.len()
+            );
+        }
+        Err(e) => {
+            eprintln!("klaw-xml verify-ast: {e}");
             std::process::exit(1);
         }
     }
@@ -231,58 +543,38 @@ fn read_list(mut rd: Box<dyn BufRead>, files: &mut Vec<Input>) {
         match std::str::from_utf8(line) {
             Ok(t) if t.trim().is_empty() => continue,
             Ok(t) => files.push(Input::Path(t.to_string())),
-            Err(_) => files.push(Input::Bad(String::from_utf8_lossy(line).into_owned(), "invalid UTF-8 in path")),
+            Err(_) => files.push(Input::Bad(
+                String::from_utf8_lossy(line).into_owned(),
+                "invalid UTF-8 in path",
+            )),
         }
     }
 }
 
-fn one_file(f: &str, doc: Option<&str>, ctx: bool, part: Option<(i64, i64)>, strict: bool) -> (String, bool) {
-    let mut s = String::from("{\"file\": ");
-    json_str(&mut s, f);
-    let (law_out, err, repairs): (Option<String>, Option<String>, Repairs) = if let Some(d) = doc {
+fn one_file(
+    f: &str,
+    doc: Option<&str>,
+    ctx: bool,
+    part: Option<(i64, i64)>,
+    strict: bool,
+) -> (String, bool) {
+    let (law_opt, err_opt, repairs): (Option<Law>, Option<String>, Repairs) = if let Some(d) = doc {
         match parse_doc_xml_report(f, d) {
-            Ok((law, rep)) => (law.map(|l| {
-                let mut b = String::new();
-                write_law(&mut b, &l);
-                b
-            }), None, rep),
+            Ok((law, rep)) => (law, None, rep),
             Err(e) => (None, Some(e.message), e.repairs),
         }
     } else {
         match parse_law_xml_report(f, ctx, part, strict) {
-            Ok(p) => {
-                let mut b = String::new();
-                write_law(&mut b, &p.law);
-                (Some(b), None, p.repairs)
-            }
+            Ok(p) => (Some(p.law), None, p.repairs),
             Err(e) => (None, Some(e.message), e.repairs),
         }
     };
-    match law_out {
-        Some(b) => {
-            s.push_str(", \"law\": ");
-            s.push_str(&b);
-        }
-        None => s.push_str(", \"law\": null"),
-    }
-    let failed = match err {
-        Some(e) => {
-            s.push_str(", \"err\": ");
-            json_str(&mut s, &e);
-            true
-        }
-        None => {
-            s.push_str(", \"err\": null");
-            false
-        }
+    let failed = err_opt.is_some();
+    let row = ParseRow {
+        file: f,
+        law: law_opt.as_ref(),
+        err: err_opt.as_deref(),
+        repairs: (!repairs.is_empty()).then_some(repairs),
     };
-    // 수리 후에도 실패한 줄에도 수리 사실을 남긴다.
-    if !repairs.is_empty() {
-        s.push_str(&format!(
-            ", \"repairs\": {{\"bad_chars\": {}, \"amps\": {}}}",
-            repairs.bad_chars, repairs.amps
-        ));
-    }
-    s.push_str("}\n");
-    (s, failed)
+    (encode_parse_row(&row), failed)
 }

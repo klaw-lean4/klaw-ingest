@@ -145,10 +145,23 @@ impl Int {
             Int::Big(t.to_string())
         }
     }
-    fn to_dec(&self) -> String {
+    pub fn to_dec(&self) -> String {
         match self {
             Int::Small(v) => v.to_string(),
             Int::Big(s) => s.clone(),
+        }
+    }
+}
+
+impl serde::Serialize for Int {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Int::Small(v) => serializer.serialize_i64(*v),
+            Int::Big(s) => {
+                let raw = serde_json::value::RawValue::from_string(s.clone())
+                    .map_err(serde::ser::Error::custom)?;
+                raw.serialize(serializer)
+            }
         }
     }
 }
