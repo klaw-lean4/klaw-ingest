@@ -702,3 +702,410 @@ fn addendum_abolish_does_not_capture_ordinary_sentence() {
     assert_eq!(cross[0].operations.len(), 1, "{:?}", cross[0].operations);
     assert!(matches!(cross[0].operations[0], PartialAmendOp::ReplaceSpan { .. }));
 }
+
+#[test]
+fn insert_boundary_same_number_addendum_article_and_branch_addendum_controls() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+
+    // Case A: inserted target number (제3조) collides with the bill's next 부칙 article (제3조).
+    // First 제3조(신고) is own heading (kept); following 제3조(경과조치) is 부칙 boundary (not swallowed).
+    let body_same_no = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제2조(다른 법률의 개정)
+① 「전자정부법」 일부를 다음과 같이 개정한다.
+제3조를 다음과 같이 신설한다.
+제3조(신고) 사업자는 변경 사항을 지체 없이 신고하여야 한다.
+제3조(경과조치) 이 법 시행 당시 종전의 예에 따라 한 신고는 유효한 것으로 본다.
+";
+    let cross_a = parse_addendum_cross_statute_amendments(&doc, body_same_no, default_eff);
+    assert_eq!(cross_a.len(), 1, "{cross_a:?}");
+    assert_eq!(cross_a[0].operations.len(), 1, "{:?}", cross_a[0].operations);
+    match &cross_a[0].operations[0] {
+        PartialAmendOp::InsertUnit { text, .. } => {
+            assert!(
+                text.contains("제3조(신고) 사업자는 변경 사항을 지체 없이 신고하여야 한다."),
+                "own heading must be preserved: {text:?}"
+            );
+            assert!(
+                !text.contains("경과조치"),
+                "subsequent 부칙 제3조(경과조치) must not be swallowed: {text:?}"
+            );
+        }
+        other => panic!("expected InsertUnit, got {other:?}"),
+    }
+    let primary_a = parse_partial_amend_ops(&doc, body_same_no, default_eff);
+    assert_eq!(
+        primary_a.len(),
+        1,
+        "부칙 제3조(경과조치) must still be emitted on primary bill: {primary_a:?}"
+    );
+    assert!(matches!(
+        &primary_a[0],
+        PartialAmendOp::TransitionalCondition { condition_text, .. }
+            if condition_text.contains("제3조(경과조치)")
+    ));
+
+    // Case B: branched addendum article `제2조의2(다른 법률의 개정)` followed by a general-title
+    // next addendum article `제3조(준비행위)` (and `제2조의3(준비행위)` variant).
+    for next_hdr in [
+        "제3조(준비행위) 행정기관은 이 법 시행 전에 필요한 준비행위를 할 수 있다.",
+        "제2조의3(준비행위) 행정기관은 이 법 시행 전에 필요한 준비행위를 할 수 있다.",
+    ] {
+        let body_branch = format!(
+            "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제2조의2(다른 법률의 개정)
+① 「전자정부법」 일부를 다음과 같이 개정한다.
+제3조를 다음과 같이 신설한다.
+제3조(신고) 사업자는 변경 사항을 신고하여야 한다.
+{next_hdr}
+"
+        );
+        let cross_b = parse_addendum_cross_statute_amendments(&doc, &body_branch, default_eff);
+        assert_eq!(cross_b.len(), 1, "{cross_b:?}");
+        match &cross_b[0].operations[0] {
+            PartialAmendOp::InsertUnit { text, .. } => {
+                assert!(text.contains("제3조(신고)"), "missing own heading: {text:?}");
+                assert!(
+                    !text.contains("준비행위"),
+                    "general-title next 부칙 article swallowed after 제2조의2: {text:?}"
+                );
+            }
+            other => panic!("expected InsertUnit, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn same_line_numbered_directives_and_insert_combinations_preserve_all_ops() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+
+    // Positive A: numbered directives on one line (`1. … 2. …`).
+    let numbered = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제2조(다른 법률의 개정) ① 「전자정부법」 일부를 다음과 같이 개정한다.
+1. 제10조제2항 중 \"종전\"을 \"통합\"으로 한다. 2. 제11조제1항을 삭제한다.
+";
+    let cross_num = parse_addendum_cross_statute_amendments(&doc, numbered, default_eff);
+    assert_eq!(cross_num.len(), 1, "{cross_num:?}");
+    assert_eq!(
+        cross_num[0].operations.len(),
+        2,
+        "second numbered directive dropped: {:?}",
+        cross_num[0].operations
+    );
+    assert!(matches!(
+        cross_num[0].operations[0],
+        PartialAmendOp::ReplaceSpan { .. }
+    ));
+    assert!(matches!(
+        cross_num[0].operations[1],
+        PartialAmendOp::DeleteUnit { .. }
+    ));
+
+    // Positive B: insert + delete on the same line (both bare and with inline body + numbering).
+    let insert_combo = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+제5조를 다음과 같이 신설한다. 제6조제1항을 삭제한다.
+1. 제7조를 다음과 같이 신설한다. 제7조(신고) 사업자는 신고하여야 한다. 2. 제8조제1항을 삭제한다.
+";
+    let ops = parse_partial_amend_ops(&doc, insert_combo, default_eff);
+    assert_eq!(ops.len(), 4, "insert+delete combo lost op: {ops:?}");
+    assert!(matches!(
+        &ops[0],
+        PartialAmendOp::InsertUnit { target, text } if target.1 == "제5조" && text.is_empty()
+    ));
+    assert!(matches!(
+        &ops[1],
+        PartialAmendOp::DeleteUnit { target } if target.1 == "제6조" && target.2 == Some(1)
+    ));
+    assert!(matches!(
+        &ops[2],
+        PartialAmendOp::InsertUnit { target, text }
+            if target.1 == "제7조" && text.contains("제7조(신고) 사업자는 신고하여야 한다.") && !text.contains("제8조")
+    ));
+    assert!(matches!(
+        &ops[3],
+        PartialAmendOp::DeleteUnit { target } if target.1 == "제8조" && target.2 == Some(1)
+    ));
+
+    // Negative control: quoted directive-like text inside ReplaceSpan must not be split mid-quote.
+    let quoted_guard = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+제10조제2항 중 \"제1조를 삭제한다.\"를 \"제2조를 다음과 같이 신설한다.\"로 한다. 제11조제1항을 삭제한다.
+";
+    let guarded_ops = parse_partial_amend_ops(&doc, quoted_guard, default_eff);
+    assert_eq!(guarded_ops.len(), 2, "{guarded_ops:?}");
+    assert!(matches!(
+        &guarded_ops[0],
+        PartialAmendOp::ReplaceSpan { old_span, new_span, .. }
+            if old_span == "제1조를 삭제한다." && new_span == "제2조를 다음과 같이 신설한다."
+    ));
+    assert!(matches!(
+        &guarded_ops[1],
+        PartialAmendOp::DeleteUnit { target } if target.1 == "제11조"
+    ));
+}
+
+#[test]
+fn quoted_abolish_rejects_qualified_non_statute_sentences_and_keeps_following_ops() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제2조(다른 법률의 개정 및 폐지)
+① 「전자정부법」 일부를 다음과 같이 개정한다.
+제10조제2항 중 \"종전\"을 \"통합\"으로 한다.
+「전자정부법」에 따른 「정보화위원회」는 폐지한다.
+「정보화추진위원회」는 폐지한다.
+제11조제1항을 삭제한다.
+② 「구 주민등록법」은 폐지한다.
+";
+
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    // Negative: neither `「전자정부법」에 따른 「정보화위원회」는 폐지한다.` nor `「정보화추진위원회」는 폐지한다.`
+    // may create false abolition blocks or flush `전자정부법` before `제11조제1항을 삭제한다.`.
+    // Positive: `② 「구 주민등록법」은 폐지한다.` is still captured as a real statute abolition.
+    assert_eq!(cross.len(), 2, "unexpected cross-statute entries: {cross:?}");
+    assert_eq!(cross[0].target_statute, "전자정부법");
+    assert_eq!(
+        cross[0].operations.len(),
+        2,
+        "following delete op lost after committee abolition sentence: {:?}",
+        cross[0].operations
+    );
+    assert!(matches!(
+        cross[0].operations[0],
+        PartialAmendOp::ReplaceSpan { .. }
+    ));
+    assert!(matches!(
+        cross[0].operations[1],
+        PartialAmendOp::DeleteUnit { .. }
+    ));
+    assert_eq!(cross[1].target_statute, "구 주민등록법");
+    assert!(matches!(
+        &cross[1].operations[0],
+        PartialAmendOp::TransitionalCondition { condition_text, .. }
+            if condition_text.contains("폐지한다")
+    ));
+}
+
+#[test]
+fn effective_date_ignores_leading_proviso_on_header_and_body_lines() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+
+    // Case A: Proviso sentence precedes main effective-date sentence on the 시행일 header line.
+    let proviso_first_header = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 다만, 제5조는 2027년 1월 1일부터 시행한다. 이 법은 2026년 9월 1일부터 시행한다.
+제2조(다른 법률의 개정) ① 전자정부법 일부를 다음과 같이 개정한다.
+제10조제2항 중 \"종전\"을 \"통합\"으로 한다.
+";
+    let cross_a =
+        parse_addendum_cross_statute_amendments(&doc, proviso_first_header, default_eff);
+    assert_eq!(cross_a.len(), 1);
+    assert_eq!(
+        cross_a[0].effective_date,
+        CalendarDate::new(2026, 9, 1).unwrap(),
+        "leading 다만 proviso date on header line leaked into default effective_date"
+    );
+
+    // Case B: Proviso on header line, main sentence on next line; plus proviso-only + relative main.
+    let proviso_split_lines = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 다만, 제5조는 2027년 1월 1일부터 시행한다.
+이 법은 2026년 10월 15일부터 시행한다.
+제2조(다른 법률의 개정) ① 전자정부법 일부를 다음과 같이 개정한다.
+제10조제2항 중 \"종전\"을 \"통합\"으로 한다.
+";
+    let cross_b =
+        parse_addendum_cross_statute_amendments(&doc, proviso_split_lines, default_eff);
+    assert_eq!(
+        cross_b[0].effective_date,
+        CalendarDate::new(2026, 10, 15).unwrap()
+    );
+
+    let proviso_with_relative_main = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 다만, 제5조는 2027년 1월 1일부터 시행한다. 이 법은 공포한 날부터 시행한다.
+제2조(다른 법률의 개정) ① 전자정부법 일부를 다음과 같이 개정한다.
+제10조제2항 중 \"종전\"을 \"통합\"으로 한다.
+";
+    let cross_c =
+        parse_addendum_cross_statute_amendments(&doc, proviso_with_relative_main, default_eff);
+    assert_eq!(
+        cross_c[0].effective_date, default_eff,
+        "proviso date must never substitute for relative main effective date"
+    );
+}
+
+#[test]
+fn unquoted_multi_statute_abolition_splits_statutes_without_breaking_conjunctive_titles() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제2조(다른 법률의 폐지)
+① 구 전자정부법 및 구 주민등록법은 폐지한다.
+② 법률 제100호 구 행정절차법, 정보통신망 이용촉진 및 정보보호 등에 관한 법률 및 초ㆍ중등교육법은 폐지한다.
+종전의 법률은 폐지한다.
+";
+
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    let targets: Vec<&str> = cross.iter().map(|c| c.target_statute.as_str()).collect();
+    assert_eq!(
+        targets,
+        vec![
+            "구 전자정부법",
+            "구 주민등록법",
+            "구 행정절차법",
+            "정보통신망 이용촉진 및 정보보호 등에 관한 법률",
+            "초ㆍ중등교육법",
+        ],
+        "unquoted multi-statute abolition split mismatch: {cross:?}"
+    );
+}
+
+#[test]
+fn bill_fixture_conservation_accounts_skipped_failed_ok_and_rejects_vacuous_cli_output() {
+    use klaw_bills::patcher::{parse_bill_fixture_with_conservation, PatcherError};
+    use std::process::Command;
+
+    let doc = sample_doc();
+    let eff = CalendarDate::new(2026, 7, 1).unwrap();
+    let valid_body = std::fs::read_to_string(fixture_path("partial_amend_sample.txt")).unwrap();
+
+    // Positive: valid partial-amendment fixture -> ok = 1, failed = 0, skipped = 0.
+    let (ok_patches, ok_cons) = parse_bill_fixture_with_conservation(
+        doc.clone(),
+        "개인정보 보호법 일부개정법률안",
+        &valid_body,
+        eff,
+    );
+    assert_eq!(
+        ok_cons,
+        Conservation {
+            input: 1,
+            ok: 1,
+            failed: 0,
+            skipped: 0,
+        }
+    );
+    let mut ok_buf = Vec::new();
+    write_bill_patch_jsonl(&mut ok_buf, &ok_patches, ok_cons).unwrap();
+
+    // Negative 1: empty / whitespace-only body -> skipped = 1, write_bill_patch_jsonl rejects.
+    let (skip_patches, skip_cons) = parse_bill_fixture_with_conservation(
+        doc.clone(),
+        "개인정보 보호법 일부개정법률안",
+        "   \n\t  ",
+        eff,
+    );
+    assert!(skip_patches.is_empty());
+    assert_eq!(
+        skip_cons,
+        Conservation {
+            input: 1,
+            ok: 0,
+            failed: 0,
+            skipped: 1,
+        }
+    );
+    let mut skip_buf = Vec::new();
+    assert!(matches!(
+        write_bill_patch_jsonl(&mut skip_buf, &skip_patches, skip_cons),
+        Err(PatcherError::VacuousOutput {
+            ok: 0,
+            failed: 0,
+            skipped: 1,
+            ..
+        })
+    ));
+
+    // Negative 2: non-empty partial-amendment body with zero parseable ops -> failed = 1.
+    let (fail_patches, fail_cons) = parse_bill_fixture_with_conservation(
+        doc,
+        "개인정보 보호법 일부개정법률안",
+        "유효한 개정 지시문이 하나도 없는 깨진 본문입니다.\n",
+        eff,
+    );
+    assert!(fail_patches.is_empty());
+    assert_eq!(
+        fail_cons,
+        Conservation {
+            input: 1,
+            ok: 0,
+            failed: 1,
+            skipped: 0,
+        }
+    );
+    let mut fail_buf = Vec::new();
+    assert!(matches!(
+        write_bill_patch_jsonl(&mut fail_buf, &fail_patches, fail_cons),
+        Err(PatcherError::VacuousOutput {
+            ok: 0,
+            failed: 1,
+            skipped: 0,
+            ..
+        })
+    ));
+
+    // End-to-end CLI verification on `klaw-bills parse-fixture --bill-text`.
+    let bin = env!("CARGO_BIN_EXE_klaw-bills");
+    let pid = std::process::id();
+    let empty_file = std::env::temp_dir().join(format!("klaw_bills_empty_{pid}.txt"));
+    let broken_file = std::env::temp_dir().join(format!("klaw_bills_broken_{pid}.txt"));
+    std::fs::write(&empty_file, "  \n").unwrap();
+    std::fs::write(&broken_file, "개정 지시문이 없는 일부개정 텍스트\n").unwrap();
+
+    let ok_run = Command::new(bin)
+        .args([
+            "parse-fixture",
+            "--bill-text",
+            fixture_path("partial_amend_sample.txt").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(ok_run.status.success(), "valid fixture CLI failed: {ok_run:?}");
+
+    let empty_run = Command::new(bin)
+        .args(["parse-fixture", "--bill-text", empty_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        !empty_run.status.success(),
+        "empty fixture CLI must not silently succeed"
+    );
+
+    let broken_run = Command::new(bin)
+        .args([
+            "parse-fixture",
+            "--bill-text",
+            broken_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !broken_run.status.success(),
+        "unparseable partial-amend fixture CLI must not silently succeed"
+    );
+
+    let _ = std::fs::remove_file(&empty_file);
+    let _ = std::fs::remove_file(&broken_file);
+}

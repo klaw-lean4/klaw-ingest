@@ -4,8 +4,8 @@ use klaw_bills::auth::AssemblyApiKey;
 use klaw_bills::client::{
     parse_open_assembly_response, BillQuery, BillSource, OpenAssemblyClient,
 };
-use klaw_bills::patcher::{build_all_legislative_patches, write_bill_patch_jsonl};
-use klaw_spec::{CalendarDate, Conservation, CorpusKind, DocUid};
+use klaw_bills::patcher::{parse_bill_fixture_with_conservation, write_bill_patch_jsonl};
+use klaw_spec::{CalendarDate, CorpusKind, DocUid};
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -130,20 +130,10 @@ fn main() -> Result<()> {
                     mst: doc_mst,
                     eff_date: date,
                 };
-                let patches = build_all_legislative_patches(doc, &bill_name, &body, date);
-                // Conservation counts input units (one bill text), not patches.
-                let count = 1u64;
+                let (patches, conservation) =
+                    parse_bill_fixture_with_conservation(doc, &bill_name, &body, date);
                 let mut buf = Vec::new();
-                write_bill_patch_jsonl(
-                    &mut buf,
-                    &patches,
-                    Conservation {
-                        input: count,
-                        ok: count,
-                        failed: 0,
-                        skipped: 0,
-                    },
-                )?;
+                write_bill_patch_jsonl(&mut buf, &patches, conservation)?;
                 write_output(out, &buf)?;
             } else {
                 anyhow::bail!("provide either --openapi-json <PATH> or --bill-text <PATH>");
