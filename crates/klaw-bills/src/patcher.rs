@@ -162,8 +162,12 @@ fn is_addendum_start(line: &str) -> bool {
             return true;
         }
     }
-    if let Some(rest) = line.strip_prefix("부칙 ") {
-        return addendum_article_re().is_match(rest.trim_start());
+    for prefix in ["부칙 ", "부 칙 "] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            if addendum_article_re().is_match(rest.trim_start()) {
+                return true;
+            }
+        }
     }
     false
 }
@@ -172,10 +176,36 @@ fn cross_statute_abolish_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"^(?:[①-⑳]|\d+\.)?\s*(?:법률\s*제\d+호\s*)?(?:「\s*([^」]+?)\s*」|(.+?))\s*(?:은|는|을|를)?\s*폐지한다\.?$",
+            r"^(?:[①-⑳]|\d+\.)?\s*(?:법률\s*제\d+호\s*)?(?:「\s*([^」]+?)\s*」|([가-힣A-Za-z0-9ㆍ·,\s()]*?(?:법률|법|령|규칙|조례)))\s*(?:은|는|을|를)?\s*폐지한다\.?$",
         )
         .unwrap()
     })
+}
+
+/// Statute names of a whole-statute abolition line. Multiple quoted names
+/// (`「A」 및 「B」은 폐지한다.`) each become their own entry; the unquoted form accepts only a
+/// statute-name suffix so ordinary sentences ending in `폐지한다` are not captured.
+fn cross_statute_abolish_names(line: &str) -> Vec<String> {
+    static QUOTED: OnceLock<Regex> = OnceLock::new();
+    let quoted = QUOTED.get_or_init(|| Regex::new(r"「\s*([^」]+?)\s*」").unwrap());
+    let trimmed = line.trim_end();
+    if !trimmed.ends_with("폐지한다.") && !trimmed.ends_with("폐지한다") {
+        return Vec::new();
+    }
+    let names: Vec<String> = quoted
+        .captures_iter(line)
+        .map(|c| c[1].trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !names.is_empty() {
+        return names;
+    }
+    if let Some(caps) = cross_statute_abolish_re().captures(line) {
+        if let Some(name) = cross_statute_target_name(&caps) {
+            return vec![name];
+        }
+    }
+    Vec::new()
 }
 
 fn is_transitional_line(line: &str) -> bool {
@@ -228,9 +258,25 @@ fn expand_compound_lines(body: &str) -> Vec<String> {
                 let rest = trimmed[end..].trim();
                 if !rest.is_empty()
                     && (cross_statute_target_re().is_match(&trimmed[..end])
-                        || cross_statute_abolish_re().is_match(&trimmed[..end]))
+                        || !cross_statute_abolish_names(&trimmed[..end]).is_empty())
                 {
                     return Some((trimmed[..end].to_string(), rest.to_string()));
+                }
+            }
+        }
+        // Multiple directives on one line: split after a directive terminator so the
+        // second directive is not silently dropped.
+        for re in [replace_re(), delete_re(), renumber_re()] {
+            if let Some(m) = re.find(trimmed) {
+                if m.start() == 0 {
+                    let mut end = m.end();
+                    if trimmed[end..].starts_with('.') {
+                        end += 1;
+                    }
+                    let rest = trimmed[end..].trim();
+                    if !rest.is_empty() {
+                        return Some((trimmed[..end].to_string(), rest.to_string()));
+                    }
                 }
             }
         }
@@ -239,6 +285,19 @@ fn expand_compound_lines(body: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in body.lines() {
         let mut rest = line.trim().to_string();
+        // `부칙 제1조(시행일) …` / `부 칙 제1조(시행일) …`: split the addendum heading from the
+        // article so both the addendum start and the article header (시행일, 다른 법률의 개정,
+        // …) are processed.
+        for prefix in ["부칙 ", "부 칙 "] {
+            if let Some(tail) = rest.strip_prefix(prefix) {
+                let tail = tail.trim_start();
+                if addendum_article_re().is_match(tail) {
+                    out.push(prefix.trim().to_string());
+                    rest = tail.to_string();
+                    break;
+                }
+            }
+        }
         while let Some((head, tail)) = split_once(&rest) {
             out.push(head);
             rest = tail;
@@ -255,11 +314,13 @@ fn expand_compound_lines(body: &str) -> Vec<String> {
 /// (e.g. 유효기간 before 시행일) does not matter.
 fn addendum_effective_date(lines: &[&str], default: CalendarDate) -> CalendarDate {
     let mut in_addendum = false;
+    let mut in_article = false;
     let mut in_effective_article = false;
     for raw in lines {
         let line = raw.trim();
         if is_addendum_start(line) {
             in_addendum = true;
+            in_article = false;
             in_effective_article = false;
             continue;
         }
@@ -267,6 +328,7 @@ fn addendum_effective_date(lines: &[&str], default: CalendarDate) -> CalendarDat
             continue;
         }
         if let Some(caps) = addendum_article_re().captures(line) {
+            in_article = true;
             in_effective_article = caps[2].contains("시행일");
             if in_effective_article {
                 if let Some(d) = parse_korean_date(line) {
@@ -281,13 +343,26 @@ fn addendum_effective_date(lines: &[&str], default: CalendarDate) -> CalendarDat
             if let Some(d) = parse_korean_date(main) {
                 return d;
             }
-        } else if line.contains("부터 시행") && !line.contains("유효기간") {
+        } else if !in_article && line.contains("부터 시행") && !line.contains("유효기간") {
+            // Only an unnumbered effective-date sentence outside any article may set the
+            // addendum date; dates inside 경과조치/적용례 articles are their own dates.
             if let Some(d) = parse_korean_date(line) {
                 return d;
             }
         }
     }
     default
+}
+
+/// Titles of the bill's own `부칙` provisions. Only these end an inserted-unit body inside a
+/// cross-statute block; inserted article headings such as `다른 법률과의 관계` or `신고` do not.
+fn is_addendum_provision_title(title: &str) -> bool {
+    ["시행일", "경과조치", "적용례", "유효기간", "재검토"]
+        .iter()
+        .any(|k| title.contains(k))
+        || ["다른 법률의 개정", "다른 법률의 폐지", "다른 법령의 개정", "다른 법령의 폐지"]
+            .iter()
+            .any(|k| title.contains(k))
 }
 
 /// Parses a single partial-amendment directive at `lines[idx]`, returning the op and next index.
@@ -329,11 +404,14 @@ fn parse_directive_at(
             // terminator. 부칙-specific titles always terminate.
             let heading_boundary = in_addendum
                 && addendum_article_re().captures(next_trimmed).is_some_and(|caps| {
-                    let title = &caps[2];
-                    let addendum_title = ["시행일", "경과조치", "적용례", "유효기간", "다른 법"]
-                        .iter()
-                        .any(|k| title.contains(k));
-                    addendum_title || caps[1] != target.1
+                    let article = caps[1].trim();
+                    if article == target.1 {
+                        // The inserted article's own heading (`제5조(다른 법률과의 관계) …`) is
+                        // body text regardless of its title.
+                        return false;
+                    }
+                    let title = caps[2].trim();
+                    is_addendum_provision_title(title)
                 });
             if next_trimmed.is_empty()
                 || is_addendum_start(next_trimmed)
@@ -454,11 +532,12 @@ pub fn parse_addendum_cross_statute_amendments(
             continue;
         }
 
-        if let Some(caps) = cross_statute_abolish_re().captures(line) {
+        let abolish_names = cross_statute_abolish_names(line);
+        if !abolish_names.is_empty() {
             // klaw.spec.v1.bill_patch has no abolition variant yet (spec RFC
-            // territory); preserve it explicitly instead of dropping it.
-            if let Some(statute_name) = cross_statute_target_name(&caps) {
-                flush(&mut current_block, &mut results);
+            // territory); preserve each statute explicitly instead of dropping it.
+            flush(&mut current_block, &mut results);
+            for statute_name in abolish_names {
                 let target_doc = target_statute_doc(doc, &statute_name, addendum_eff_date);
                 let target = UnitCoord(target_doc.clone(), "부칙".to_string(), None, None, None);
                 current_block = Some(CrossStatuteAmendment {
@@ -472,6 +551,7 @@ pub fn parse_addendum_cross_statute_amendments(
                         effective_from: Some(addendum_eff_date),
                     }],
                 });
+                flush(&mut current_block, &mut results);
             }
             idx += 1;
             continue;
