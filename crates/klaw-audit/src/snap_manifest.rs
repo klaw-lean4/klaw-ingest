@@ -162,10 +162,6 @@ pub fn compute_root_hash(entries: &[ManifestEntry]) -> String {
     hex_lower(&hasher.finalize())
 }
 
-pub fn scan_snap_entries(snap_dir: &Path) -> io::Result<Vec<ManifestEntry>> {
-    scan_snap_entries_excluding(snap_dir, None)
-}
-
 fn scan_snap_entries_excluding(
     snap_dir: &Path,
     manifest_path: Option<&Path>,
