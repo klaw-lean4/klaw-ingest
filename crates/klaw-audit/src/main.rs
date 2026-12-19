@@ -1235,7 +1235,7 @@ fn cmd_scan(files: &[PathBuf]) -> i32 {
     exit_code
 }
 
-/// 출력 디렉터리의 절대 경로(없으면 부모를 정규화해 붙인다). 스냅샷 안 출력 제외용.
+/// 출력 디렉터리의 절대 경로(없으면 존재하는 가장 깊은 조상을 canonicalize 해 나머지를 붙인다). 스냅샷 안 출력 제외용.
 fn absolute_normalized(p: &Path) -> PathBuf {
     if let Ok(c) = std::fs::canonicalize(p) {
         return c;
@@ -1255,7 +1255,42 @@ fn absolute_normalized(p: &Path) -> PathBuf {
             c => out.push(c.as_os_str()),
         }
     }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = out.as_path();
+    while let Some(name) = probe.file_name() {
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        if let Ok(mut canon_parent) = std::fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                canon_parent.push(part);
+            }
+            return canon_parent;
+        }
+        probe = parent;
+    }
     out
+}
+
+/// `root` 아래 상대 경로 구성 요소 중 하나라도 심볼릭 링크이면 true (디렉터리 링크 경유 파일 포함).
+fn path_traverses_symlink(root: &Path, p: &Path) -> bool {
+    let Ok(rel) = p.strip_prefix(root) else {
+        return std::fs::symlink_metadata(p)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+    };
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp.as_os_str());
+        if std::fs::symlink_metadata(&cur)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// 유일한 임시 파일(create_new + O_NOFOLLOW)에 쓰고 동기화한 뒤 rename한다.
@@ -1345,6 +1380,24 @@ fn run_snapshot_audit(
             2,
             format!("--out 경로가 디렉터리가 아닙니다: {}", out.display()),
         ));
+    }
+    if out_abs.starts_with(&snap_abs) {
+        let is_direct_child = out_abs.parent() == Some(snap_abs.as_path());
+        let collides_with_category = std::fs::symlink_metadata(&out_abs).is_ok()
+            && (out_abs.join("catalog.jsonl").exists()
+                || out_abs.join("manifest.jsonl").exists()
+                || out_abs.join("unavailable.jsonl").exists()
+                || out_abs.join("body").exists()
+                || out_abs.join("list").exists());
+        if !is_direct_child || collides_with_category {
+            return Err((
+                2,
+                format!(
+                    "--out 경로가 스냅샷 하위 구조를 오염시킵니다: {}",
+                    out.display()
+                ),
+            ));
+        }
     }
     // 하위 디렉터리 중 카테고리 모양(catalog.jsonl 또는 body/list 보유)이 있으면 스냅샷 루트로 본다.
     // 그래야 body·list·catalog.jsonl이라는 이름의 카테고리도 오거부하지 않는다.
@@ -1506,16 +1559,20 @@ fn run_snapshot_audit(
                             ));
                             return Vec::new();
                         }
-                        if let Some(prev) = seen_xml_dirs.get(&canon) {
-                            if prev != &label {
-                                structural_errors.push(format!(
-                                    "{label}가 {prev}와 같은 디렉터리를 가리켜 제외함"
-                                ));
-                                return Vec::new();
-                            }
-                        } else {
-                            seen_xml_dirs.insert(canon, label);
+                        if let Some((_, prev)) =
+                            seen_xml_dirs.iter().find(|(dir_canon, prev_label)| {
+                                *prev_label != &label
+                                    && (canon == **dir_canon
+                                        || canon.starts_with(*dir_canon)
+                                        || dir_canon.starts_with(&canon))
+                            })
+                        {
+                            structural_errors.push(format!(
+                                "{label}가 {prev}와 같거나 겹치는 디렉터리를 가리켜 제외함"
+                            ));
+                            return Vec::new();
                         }
+                        seen_xml_dirs.insert(canon, label);
                     }
                 }
             }
@@ -1540,10 +1597,8 @@ fn run_snapshot_audit(
         let mut real_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
         for (bf, lf) in &lists {
             for p in bf.iter().chain(lf.iter()) {
-                let is_sym = std::fs::symlink_metadata(p)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false);
-                if !is_sym {
+                let via_sym = path_traverses_symlink(snapshot, p);
+                if !via_sym {
                     if let Ok(md) = std::fs::metadata(p) {
                         real_inodes.insert((md.dev(), md.ino()));
                     }
@@ -1554,10 +1609,8 @@ fn run_snapshot_audit(
         for (bf, lf) in &mut lists {
             for files in [bf, lf] {
                 files.retain(|p| {
-                    let is_sym = std::fs::symlink_metadata(p)
-                        .map(|m| m.file_type().is_symlink())
-                        .unwrap_or(false);
-                    if !is_sym {
+                    let via_sym = path_traverses_symlink(snapshot, p);
+                    if !via_sym {
                         return true;
                     }
                     let Ok(md) = std::fs::metadata(p) else {
@@ -2585,6 +2638,44 @@ mod tests {
             run_snapshot_audit(&snap_link, &snap, 1, &[], 64),
             Err((2, _))
         ));
+
+        // Directory symlink to another category's subdirectory (`aaa/body -> ../zzz/body/sub`) must NOT double-count.
+        let sub_snap = base.join("sub_dir_link_snap");
+        let sub_out = base.join("sub_dir_link_out");
+        std::fs::create_dir_all(sub_snap.join("aaa/list")).unwrap();
+        std::fs::create_dir_all(sub_snap.join("zzz/body/sub")).unwrap();
+        std::fs::create_dir_all(sub_snap.join("zzz/list")).unwrap();
+        std::fs::write(sub_snap.join("zzz/body/sub/1.xml"), b"<a>ok</a>").unwrap();
+        symlink(sub_snap.join("zzz/body/sub"), sub_snap.join("aaa/body")).unwrap();
+        std::fs::write(sub_snap.join("aaa/catalog.jsonl"), b"{\"serial\":\"1\"}\n").unwrap();
+        std::fs::write(sub_snap.join("zzz/catalog.jsonl"), b"{\"serial\":\"1\"}\n").unwrap();
+        assert_eq!(run_snapshot_audit(&sub_snap, &sub_out, 1, &[], 64), Ok(1));
+        let sub_rep = std::fs::read_to_string(sub_out.join("source_audit.json")).unwrap();
+        let a_i = sub_rep.find("\"aaa\"").unwrap();
+        let z_i = sub_rep.find("\"zzz\"").unwrap();
+        assert!(sub_rep[a_i..z_i].contains("\"files\": 0"), "{sub_rep}");
+        assert!(sub_rep[z_i..].contains("\"files\": 1"), "{sub_rep}");
+
+        // Nonexistent --out under a symlink alias of --snap: direct child stays excluded on repeat runs, nested/category path is rejected.
+        let clean_snap = base.join("clean_alias_snap");
+        let clean_link = base.join("clean_alias_link");
+        std::fs::create_dir_all(clean_snap.join("law/body")).unwrap();
+        std::fs::create_dir_all(clean_snap.join("law/list")).unwrap();
+        std::fs::write(clean_snap.join("law/body/1.xml"), b"<a>ok</a>").unwrap();
+        std::fs::write(clean_snap.join("law/catalog.jsonl"), b"{\"serial\":\"1\"}\n").unwrap();
+        symlink(&clean_snap, &clean_link).unwrap();
+        let alias_out = clean_link.join("audit-out");
+        assert_eq!(run_snapshot_audit(&clean_snap, &alias_out, 1, &[], 64), Ok(0));
+        assert_eq!(run_snapshot_audit(&clean_snap, &alias_out, 1, &[], 64), Ok(0));
+        assert!(matches!(
+            run_snapshot_audit(&clean_snap, &clean_link.join("nested/audit-out"), 1, &[], 64),
+            Err((2, _))
+        ));
+        assert!(matches!(
+            run_snapshot_audit(&clean_snap, &clean_link.join("law"), 1, &[], 64),
+            Err((2, _))
+        ));
+
         let _ = std::fs::remove_dir_all(&base);
     }
 
