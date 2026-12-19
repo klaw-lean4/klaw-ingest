@@ -1,20 +1,18 @@
 # klaw-xml
 
-`ksem/klawc.py` 의 1단계 `parse_law_xml(path, is_ctx=False, part=None)` 을 Rust 로 옮긴 것입니다.
-법제처 XML(법령·행정규칙·자치법규)을 조·항·호·목 AST dict 로 바꿉니다. 같은 입력에서
-파이썬 dict 와 키, 키 순서, 값, 형(정수·참거짓·문자열)까지 같은 JSON 을 냅니다 (#180).
+법제처 원문 XML(법령·행정규칙·자치법규·판례·해석례 등)을 조·항·호·목 구조화 AST JSONL 및 `klaw-spec@v0.1.0` 정규 `klaw.spec.v1.ast` 스트림으로 파싱·검증하는 순수 Rust 크레이트입니다 (`klaw-lean4#180`, `klaw-ingest#7`).
+구 파이썬 `ksem/klawc.py` 의 `parse_law_xml(path, is_ctx=False, part=None)`(현재 퇴역)과 키, 키 순서, 값, 형(정수·참거짓·문자열)까지 동일한 JSON 출력을 보장합니다.
 
-부칙의 문언 신호(#142) `add_signals` 를 만드는 `text_signals`·`days_in` 도 옮겼습니다(`src/signals.rs`).
+부칙의 문언 신호(`klaw-lean4#142`) `add_signals` 를 만드는 `text_signals`·`days_in` 도 내장되어 있습니다(`src/signals.rs`).
 
-결정적 코드만 씁니다. 파이프라인에 LLM 은 없습니다.
+결정적 코드만 씁니다. 파이프라인에 파이썬이나 LLM 은 없습니다.
 
 ## 빌드
 
 ```bash
-source ~/.cargo/env
-cd crates/klaw-xml
-cargo build --release -j 2      # 공용 서버에서는 메모리 상한(systemd-run ... MemoryMax) 아래에서
-cargo test --release -j 2
+# 워크스페이스 루트(klaw-ingest/)에서 빌드 및 시험
+cargo build --locked --release -p klaw-xml
+cargo test --locked -p klaw-xml
 ```
 
 ## 쓰기
@@ -56,19 +54,21 @@ target/release/klaw-xml verify-ast FILE|-
   `"err": "invalid UTF-8 in path"` 줄로 나갑니다. 명령행 인자로 준 비UTF-8 경로도 같습니다.
 - 표준 출력 쓰기·flush 실패(EPIPE 등)는 패닉이 아니라 사유 한 줄과 함께 종료 코드 1 입니다.
 
-## 파이썬과 견주기
+## 환경변수
+
+`klaw-xml` 런타임은 환경변수를 읽지 않으며 모든 파싱·방출·검증 동작이 CLI 플래그로만 결정됩니다(구 파이썬 드라이버 전환용 `KLAW_RUST_XML` 환경변수는 퇴역해 효과가 없으며, 통합 시험에서 Cargo 가 자동 주입하는 `CARGO_BIN_EXE_klaw-xml` 만 시험 바이너리 탐색에 사용합니다).
+
+## 현행 검증
+
+구 파이썬 대조 스크립트(`compare.py`, `gen_tables.py`, `tests/test_rust_xml.py`, `scripts/compare_build.py`)는 순수 Rust 워크스페이스 분리와 함께 퇴역했습니다. 현행 파싱 동치·인코딩 수리·`klaw.spec.v1.ast` 보존 등식 및 절단 스트림 음성 대조는 아래 명령으로 검증합니다.
 
 ```bash
-python3 rust/klaw-xml/compare.py [--ctx] [--strict] [--part K/N] [--jobs 2] [--limit N] [--from 목록] 경로...
+# 단위·경계·클라이언트 CLI 통합 시험 (issue763, ast_v1_cli 포함)
+cargo test --locked -p klaw-xml
+
+# 워크스페이스 전체 빌드·시험 및 emit-ast / verify-ast 스모크·절단 거부 검증
+bash scripts/check.sh
 ```
-
-`--from` 은 한 줄에 경로 하나인 목록 파일입니다(경로가 많아 명령행 길이를 넘을 때). 끝 줄에 견준 `add_signals` 의 종류별 수를 적습니다.
-
-경로가 디렉터리면 그 아래 `*.xml` 을 이름순으로 모읍니다(`--limit N` 이면 앞의 N개).
-디코드한 값의 첫 차이 자리(JSON 경로)와, `json.dumps(…, ensure_ascii=False)` 바이트 일치(키 순서)를 모두 봅니다.
-양쪽이 모두 오류면 일치로 셉니다. 불일치가 있으면 종료 코드 1.
-
-`gen_tables.py` 는 파이썬의 유니코드 판정 표(`src/pytables.rs`)를 만듭니다. 파이썬(유니코드) 판이 바뀌면 다시 돌립니다.
 
 ## 맞춘 파이썬 의미 (함정)
 
@@ -140,7 +140,9 @@ CDATA 는 `<![CDATA[` 가 본문 자리에서 시작할 때만 열립니다. 문
 파일 전체를 EUC-KR 로 손실 디코드하고 `had_errors` 를 버려, UTF-8 문서에 비UTF-8 바이트 두 개만 섞여도
 태그가 깨진 채 `law: null, err: null` 로 사라졌습니다. 지금은 선언을 읽고, 풀지 못하면 `err` 입니다.
 
-## 견준 결과 (2026-12-09 스냅샷, 이름순 앞부분)
+## 역사적 포팅 동치 대조 기록 (2026-12-09 · 2026-12-12 스냅샷)
+
+> 아래 표와 수치는 구 파이썬 `lxml` 파서를 Rust `klaw-xml` 로 이관할 당시(`klaw-lean4#180`, `#142`) 퇴역한 대조 하네스로 측정한 역사적 기준 기록입니다.
 
 | 표본 | 파일 | 불일치 |
 |---|---:|---:|
@@ -165,9 +167,7 @@ CDATA 는 `<![CDATA[` 가 본문 자리에서 시작할 때만 열립니다. 문
 | ordin 5개마다 하나 | 32469 | 0 |
 | 부칙에 무작위 조각(인용 번호 열, 날짜 두 꼴, 유니코드 숫자, 따옴표, 표 글자, 같은 어절)을 넣은 합성 XML, 시드 3개 (citeOrder 13538, invalidDate 20470, repeatedWord 66122) | 20000 | 0 |
 
-`python3 tests/test_rust_xml.py` 도 ok 입니다(Rust 쪽 `add_signals` 를 튜플로 되돌려야 파싱 캐시가 같습니다).
-
-## 잰 값
+## 잰 값 (2026-12-09 · 2026-12-12 포팅 당시 측정)
 
 12코어 공용 서버, 페이지 캐시가 데워진 상태, 세 번 잰 값이 같았습니다. 파이썬은 한 프로세스에서 파일마다
 `parse_law_xml` 만 부르고(결과를 내보내지 않음, import 0.07 s 포함), Rust 는 JSONL 직렬화까지 포함합니다.
@@ -179,19 +179,13 @@ CDATA 는 `<![CDATA[` 가 본문 자리에서 시작할 때만 열립니다. 문
 
 law 표본에서 XML 읽기만 보면 roxmltree 1.55 s, quick-xml DOM 0.5 s 였습니다. 그래서 기본을 quick-xml 로 두었습니다.
 
-## 파이프라인에서 쓰기
+## 파이프라인 연동 (v2 순수 Rust)
 
-`KLAW_RUST_XML=1 python3 ksem/klawc.py all …` 이면 1단계(`stage_parse`)가 파싱 캐시에 없는 파일을 이 실행 파일로 읽습니다.
-값이 경로면 그 실행 파일을 씁니다. 켰는데 실행 파일이 없으면 파이썬으로 돌아가지 않고 멈춥니다.
-Rust 가 오류를 낸 파일은 파이썬으로 다시 읽어 오류 문구(`bad`)까지 같게 하고, `fine_text.paras` 와 `add_signals` 는 튜플로 되돌립니다.
-`tests/test_rust_xml.py` 가 견본 두 묶음에서 두 파서의 빌드 출력이 같은지(`scripts/compare_build.py`) 봅니다.
+현행 v2 파이프라인(`klaw-lean4` 의 `klaw-build`)은 환경변수 분기 없이 `klaw-xml` 을 기본 1단계 파서로 직접 호출하거나 라이브러리로 링크해 사용합니다(구 `KLAW_RUST_XML` 전환 스위치와 구 파이썬 파서 폴백 경로는 퇴역).
 
-2026-12-12 개발 서버, `klawc.py all --no-sem --no-lean --jobs 2`, 2026-12-09 스냅샷 표본, 빌드 출력 비교는 모두 SAME:
+아래 표는 포팅 완료 직후(2026-12-12, 2026-12-09 스냅샷 표본) 구 파이썬 파서와 Rust 파서의 빌드 출력을 비교했던 역사적 측정치입니다(산출물 전건 SAME):
 
-| 표본 | 파이썬 파서 | Rust 파서 | 최고 RSS |
+| 표본 | 구 파이썬 파서 | Rust 파서 (`klaw-xml`) | 당시 주 프로세스 최고 RSS |
 |---|---:|---:|---:|
 | 법령 282 + 행정규칙 500 | 9.6초 | 3.9초 | 둘 다 약 150MB |
 | 자치법규 2000 + 법령 문맥 5640 | 42.5초 | 28.0초 | 둘 다 약 730MB |
-
-최고 메모리가 같은 것은 최고치가 파싱이 아니라 주 프로세스가 쥔 법령 목록에서 나오기 때문입니다. 메모리를 줄이려면
-다음 단계들도 법령별 파일로 흘려 쓰거나 Rust 로 옮겨야 합니다(#180).

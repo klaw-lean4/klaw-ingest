@@ -1,6 +1,6 @@
 # klaw-fetch — law.go.kr OpenAPI 전체 스냅샷 수집기 (Rust)
 
-국가법령정보 공동활용 OPEN API 활용가이드(`https://open.law.go.kr/LSO/openApi/guideList.do`, 전체 195개 가이드) 기준 열거 가능한 **93개 타깃**을 수집하는 Rust 도구입니다. 기존 `scripts/fetch/fetch_law.py`와 동일한 스냅샷 디렉터리 구조를 생성합니다.
+국가법령정보 공동활용 OPEN API 활용가이드(`https://open.law.go.kr/LSO/openApi/guideList.do`, 전체 195개 가이드) 기준 열거 가능한 **93개 타깃**을 수집하는 순수 Rust 도구입니다(구 파이썬 수집기는 퇴역했으며 동일한 스냅샷 디렉터리 계약을 유지합니다).
 
 ## 특징
 
@@ -46,6 +46,17 @@ KLAW_OC=<인증키> target/release/klaw-fetch \
 - `--rps`·`--nts-rps` 는 유한한 양수, `--workers`·`--nts-workers` 는 `1..=512` 만 받고, 없는 `--reuse-from`·`--nts-staging` 경로와 `--targets` 의 중복 항목은 실행 전에 걸러집니다.
 
 단독 국세법령정보시스템 CLI(`klaw-fetch-nts`)도 판례(`batch`, `scrape`)와 법령해석(`batch-cgm`, `scrape-cgm`)을 지원합니다.
+
+## 환경변수
+
+| 우선순위 | 환경변수 / 옵션 | 설명 |
+|---:|---|---|
+| 1 | `--oc <KEY>` | 명령행 `OC` 인증키 직접 지정 (`klaw-fetch`) |
+| 2 | `--oc-file <PATH>` | 인증키 파일 경로 직접 지정 (`klaw-fetch`) |
+| 3 | `KLAW_OC` | 국가법령정보 OpenAPI `OC` 인증키 환경변수 (권장; 로그·오류·목록 XML·`failed.jsonl`에서 자동 마스킹) |
+| 4 | `LAW_OC` | `KLAW_OC` 미설정 시 하위 호환 폴백 환경변수 |
+
+`klaw-fetch-nts`는 공개 국세법령정보시스템 엔드포인트를 조회하므로 별도 인증키 환경변수를 읽지 않습니다.
 
 ## 타깃 구성 (93개)
 
