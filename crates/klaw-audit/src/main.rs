@@ -1,16 +1,17 @@
-//! `ksem/source_audit.py` 의 Rust 구현 (#180, #366).
+//! `ksem/source_audit.py` 의 Rust 구현 (#180, #366, klaw-ingest#10, #13).
 //!
 //! `klaw-audit --snap DIR --out DIR [--jobs N] [--semantic-scope S]...` 는
 //! Python 없이 Rust 스캐너만으로 `source_audit.json` 을 생성한다.
 //!
-//! `klaw-audit scan FILE...` 은 파일마다 스캐너 판정만 JSONL 로 낸다.
+//! `klaw-audit scan FILE...` 은 빠른 스캐너 + 폴백 검증 결과를 파일별 JSONL 로 내며
+//! 유효하지 않은 XML·읽기 실패 시 종료 코드 1(내부 엔진 오류 시 2)을 돌려준다.
 
 mod json;
 mod scan;
 
 use json::J;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -274,6 +275,7 @@ fn validate_xml_decl_and_encoding(text: &str, bom: BomKind) -> Result<(usize, De
 fn validate_strict_xml_tokens(text: &str, start_offset: usize) -> Result<(), String> {
     let b = text.as_bytes();
     let mut i = start_offset;
+    let mut seen_attrs = scan::AttrSet::new();
     while i < b.len() {
         let Some(rel_lt) = memchr::memchr(b'<', &b[i..]) else {
             break;
@@ -435,7 +437,7 @@ fn validate_strict_xml_tokens(text: &str, start_offset: usize) -> Result<(), Str
         if !is_valid_qname(el_name) {
             return Err(format!("invalid element QName `{el_name}`"));
         }
-        let mut seen_attrs: Vec<&str> = Vec::new();
+        seen_attrs.clear();
         loop {
             let mut had_ws = false;
             while i < b.len() {
@@ -482,10 +484,9 @@ fn validate_strict_xml_tokens(text: &str, start_offset: usize) -> Result<(), Str
             if !is_valid_qname(attr_name) {
                 return Err(format!("invalid attribute QName `{attr_name}`"));
             }
-            if seen_attrs.contains(&attr_name) {
+            if !seen_attrs.insert(attr_name) {
                 return Err(format!("duplicate attribute `{attr_name}`"));
             }
-            seen_attrs.push(attr_name);
             while i < b.len() {
                 let ch = text[i..].chars().next().unwrap();
                 if ch == '\u{FEFF}' {
@@ -558,7 +559,7 @@ fn validate_strict_xml_tokens(text: &str, start_offset: usize) -> Result<(), Str
     Ok(())
 }
 
-fn decode_xml_text(data: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
+fn decode_xml_text(data: &[u8]) -> Result<(std::borrow::Cow<'_, str>, usize), String> {
     if data.is_empty() {
         return Err("empty input".into());
     }
@@ -573,7 +574,7 @@ fn decode_xml_text(data: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
         }
         let (decl_end, _) = validate_xml_decl_and_encoding(s, BomKind::Utf8)?;
         validate_strict_xml_tokens(s, decl_end)?;
-        return Ok(std::borrow::Cow::Borrowed(s));
+        return Ok((std::borrow::Cow::Borrowed(s), decl_end));
     }
     if let Some((be, out)) = scan::decode_utf16(data) {
         // BOM 있는 UTF-16과, 선언·첫 코드 단위 패턴으로 식별되는 BOM 없는 UTF-16.
@@ -584,7 +585,7 @@ fn decode_xml_text(data: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
         };
         let (decl_end, _) = validate_xml_decl_and_encoding(&out, bom)?;
         validate_strict_xml_tokens(&out, decl_end)?;
-        return Ok(std::borrow::Cow::Owned(out));
+        return Ok((std::borrow::Cow::Owned(out), decl_end));
     }
     if data.len() >= 2 && (data[0] == 0 || data[1] == 0) {
         return Err("utf16: odd byte length, unpaired surrogate, or double BOM".into());
@@ -602,17 +603,19 @@ fn decode_xml_text(data: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
                         }
                         let s = std::str::from_utf8(data).map_err(|e| format!("utf8: {e}"))?;
                         validate_strict_xml_tokens(s, decl_end)?;
-                        Ok(std::borrow::Cow::Borrowed(s))
+                        Ok((std::borrow::Cow::Borrowed(s), decl_end))
                     }
                     DeclEnc::Latin1 => {
                         let owned: String = data.iter().map(|&b| b as char).collect();
-                        validate_strict_xml_tokens(&owned, decl_end)?;
-                        Ok(std::borrow::Cow::Owned(owned))
+                        let (owned_decl_end, _) =
+                            validate_xml_decl_and_encoding(&owned, BomKind::None)?;
+                        validate_strict_xml_tokens(&owned, owned_decl_end)?;
+                        Ok((std::borrow::Cow::Owned(owned), owned_decl_end))
                     }
                     _ => {
                         let s = std::str::from_utf8(data).map_err(|e| format!("utf8: {e}"))?;
                         validate_strict_xml_tokens(s, decl_end)?;
-                        Ok(std::borrow::Cow::Borrowed(s))
+                        Ok((std::borrow::Cow::Borrowed(s), decl_end))
                     }
                 };
             }
@@ -621,7 +624,540 @@ fn decode_xml_text(data: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
     let s = std::str::from_utf8(data).map_err(|e| format!("utf8: {e}"))?;
     let (decl_end, _) = validate_xml_decl_and_encoding(s, BomKind::None)?;
     validate_strict_xml_tokens(s, decl_end)?;
-    Ok(std::borrow::Cow::Borrowed(s))
+    Ok((std::borrow::Cow::Borrowed(s), decl_end))
+}
+
+#[inline]
+fn is_xml_char_u32(c: u32) -> bool {
+    matches!(c, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
+}
+
+fn decode_xml_ref(raw: &str) -> Result<char, String> {
+    match raw {
+        "lt" => Ok('<'),
+        "gt" => Ok('>'),
+        "amp" => Ok('&'),
+        "apos" => Ok('\''),
+        "quot" => Ok('"'),
+        _ if raw.starts_with("#x") => {
+            let hex = &raw[2..];
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("invalid hex char ref `&#x{hex};`"));
+            }
+            let mut v = 0u32;
+            for &d in hex.as_bytes() {
+                v = v
+                    .saturating_mul(16)
+                    .saturating_add((d as char).to_digit(16).unwrap());
+            }
+            if !is_xml_char_u32(v) {
+                return Err(format!("non-XML char ref `&#x{hex};`"));
+            }
+            char::from_u32(v).ok_or_else(|| format!("invalid scalar `&#x{hex};`"))
+        }
+        _ if raw.starts_with('#') => {
+            let dec = &raw[1..];
+            if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("invalid decimal char ref `&#{dec};`"));
+            }
+            let mut v = 0u32;
+            for &d in dec.as_bytes() {
+                v = v
+                    .saturating_mul(10)
+                    .saturating_add((d as char).to_digit(10).unwrap());
+            }
+            if !is_xml_char_u32(v) {
+                return Err(format!("non-XML char ref `&#{dec};`"));
+            }
+            char::from_u32(v).ok_or_else(|| format!("invalid scalar `&#{dec};`"))
+        }
+        _ => Err(format!("undefined entity `&{raw};`")),
+    }
+}
+
+fn unescape_attr_value(raw: &str) -> Result<String, String> {
+    if !raw.contains('&') && !raw.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n')) {
+        return Ok(raw.to_string());
+    }
+    let b = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'\r' => {
+                if b.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                out.push(' ');
+            }
+            b'\n' | b'\t' => {
+                out.push(' ');
+                i += 1;
+            }
+            b'&' => {
+                let Some(semi) = memchr::memchr(b';', &b[i + 1..]) else {
+                    return Err("unterminated reference in attribute value".into());
+                };
+                let ch = decode_xml_ref(&raw[i + 1..i + 1 + semi])?;
+                out.push(ch);
+                i += semi + 2;
+            }
+            _ => {
+                let ch = raw[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn has_doctype_decl(text: &str, decl_end: usize) -> bool {
+    let b = text.as_bytes();
+    let mut i = decl_end;
+    while i < b.len() {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if b[i..].starts_with(b"<!--") {
+            let Some(end) = memchr::memmem::find(&b[i + 4..], b"-->") else {
+                return false;
+            };
+            i += 4 + end + 3;
+        } else if b[i..].starts_with(b"<?") {
+            let Some(end) = memchr::memmem::find(&b[i + 2..], b"?>") else {
+                return false;
+            };
+            i += 2 + end + 2;
+        } else {
+            return b[i..].starts_with(b"<!DOCTYPE");
+        }
+    }
+    false
+}
+
+/// 실제 최대 요소 중첩 깊이와 `xmlns` 토큰 등장 수를 한 번에 센다.
+/// 형제 요소만 많은 평탄한 문서에서 불필요한 대용량 스택 스레드를 띄우지 않기 위함이다.
+fn measure_nesting_and_xmlns(text: &str, decl_end: usize) -> (usize, usize) {
+    let b = text.as_bytes();
+    let mut i = decl_end;
+    let mut depth = 0usize;
+    let mut max_depth = 0usize;
+    let xmlns_hits = memchr::memmem::find_iter(&b[decl_end..], b"xmlns").count();
+    while i < b.len() {
+        let Some(rel) = memchr::memchr(b'<', &b[i..]) else {
+            break;
+        };
+        i += rel;
+        if b[i..].starts_with(b"<!--") {
+            let Some(end) = memchr::memmem::find(&b[i + 4..], b"-->") else {
+                break;
+            };
+            i += 4 + end + 3;
+        } else if b[i..].starts_with(b"<![CDATA[") {
+            let Some(end) = memchr::memmem::find(&b[i + 9..], b"]]>") else {
+                break;
+            };
+            i += 9 + end + 3;
+        } else if b[i..].starts_with(b"<?") {
+            let Some(end) = memchr::memmem::find(&b[i + 2..], b"?>") else {
+                break;
+            };
+            i += 2 + end + 2;
+        } else if b[i..].starts_with(b"<!DOCTYPE") {
+            i += 9;
+            let mut br = 0usize;
+            while i < b.len() {
+                match b[i] {
+                    b'"' | b'\'' => {
+                        let q = b[i];
+                        i += 1;
+                        while i < b.len() && b[i] != q {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    b'[' => {
+                        br += 1;
+                        i += 1;
+                    }
+                    b']' => {
+                        br = br.saturating_sub(1);
+                        i += 1;
+                    }
+                    b'>' if br == 0 => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+        } else if b[i..].starts_with(b"</") {
+            depth = depth.saturating_sub(1);
+            let Some(end) = memchr::memchr(b'>', &b[i + 2..]) else {
+                break;
+            };
+            i += 2 + end + 1;
+        } else {
+            i += 1;
+            let mut empty = false;
+            while i < b.len() {
+                match b[i] {
+                    b'"' | b'\'' => {
+                        let q = b[i];
+                        i += 1;
+                        while i < b.len() && b[i] != q {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    b'/' if b.get(i + 1) == Some(&b'>') => {
+                        empty = true;
+                        i += 2;
+                        break;
+                    }
+                    b'>' => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            if empty {
+                max_depth = max_depth.max(depth + 1);
+            } else {
+                depth += 1;
+                max_depth = max_depth.max(depth);
+            }
+        }
+    }
+    (max_depth, xmlns_hits)
+}
+
+/// DOCTYPE이 없는 XML 1.0 + Namespaces 1.0 문서를 호출 스택 재귀 없이 힙 스택과
+/// undo 로그만으로 검증·집계한다 (#13).
+/// 깊게 중첩되거나 이름공간 선언이 2^16개를 넘는 문서에서도 `roxmltree` 재귀 스택·
+/// `ShortRange`/`NamespaceIdx` 한계 패닉 없이 선형 시간에 동일한 `(root, elements, chars)`를 낸다.
+fn parse_iterative_no_dtd<'a>(text: &'a str, decl_end: usize) -> Result<(String, u64, u64), String> {
+    enum NsUndo<'a> {
+        Default(String),
+        Prefix(&'a str, Option<String>),
+    }
+
+    if let Some(bad) = text.chars().find(|&c| !is_xml_char_u32(c as u32)) {
+        return Err(format!("non-XML character U+{:04X}", bad as u32));
+    }
+
+    let b = text.as_bytes();
+    let mut i = decl_end;
+    while i < b.len() {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i >= b.len() {
+            return Err("no root element".into());
+        }
+        if b[i..].starts_with(b"<!--") {
+            let end = memchr::memmem::find(&b[i + 4..], b"-->").ok_or("unclosed comment")?;
+            i += 4 + end + 3;
+        } else if b[i..].starts_with(b"<?") {
+            let end = memchr::memmem::find(&b[i + 2..], b"?>").ok_or("unclosed PI")?;
+            i += 2 + end + 2;
+        } else if b[i] == b'<' && !matches!(b.get(i + 1), Some(b'!') | Some(b'?') | Some(b'/')) {
+            break;
+        } else {
+            return Err("unexpected content before root element".into());
+        }
+    }
+    if i >= b.len() {
+        return Err("no root element".into());
+    }
+
+    let mut default_ns = String::new();
+    let mut prefix_map: HashMap<&'a str, String> = HashMap::new();
+    prefix_map.insert("xml", "http://www.w3.org/XML/1998/namespace".to_string());
+    let mut undo_log: Vec<NsUndo<'a>> = Vec::new();
+    let mut elem_stack: Vec<(&'a str, usize)> = Vec::new();
+    let mut prefixed_attrs: Vec<(&'a str, &'a str)> = Vec::new();
+
+    let mut root_name: Option<String> = None;
+    let mut elements = 0u64;
+    let mut chars = 0u64;
+    let mut seg_len = 0u64;
+    let mut seg_nonspace = false;
+
+    let flush_seg = |chars: &mut u64, seg_len: &mut u64, seg_nonspace: &mut bool| {
+        if *seg_nonspace {
+            *chars += *seg_len;
+        }
+        *seg_len = 0;
+        *seg_nonspace = false;
+    };
+    let add_text_run = |run: &str, seg_len: &mut u64, seg_nonspace: &mut bool| {
+        let rb = run.as_bytes();
+        let mut cp = 0u64;
+        for &x in rb {
+            cp += ((x & 0xC0) != 0x80) as u64;
+        }
+        let crlf = memchr::memmem::find_iter(rb, b"\r\n").count() as u64;
+        *seg_len += cp - crlf;
+        if !*seg_nonspace && run.chars().any(|c| !scan::py_isspace(c)) {
+            *seg_nonspace = true;
+        }
+    };
+    let rollback_ns = |undo_log: &mut Vec<NsUndo<'a>>,
+                       mark: usize,
+                       default_ns: &mut String,
+                       prefix_map: &mut HashMap<&'a str, String>| {
+        while undo_log.len() > mark {
+            match undo_log.pop().unwrap() {
+                NsUndo::Default(prev) => *default_ns = prev,
+                NsUndo::Prefix(pfx, Some(prev)) => {
+                    prefix_map.insert(pfx, prev);
+                }
+                NsUndo::Prefix(pfx, None) => {
+                    prefix_map.remove(pfx);
+                }
+            }
+        }
+    };
+
+    loop {
+        if b.get(i) == Some(&b'<') && !matches!(b.get(i + 1), Some(b'!') | Some(b'?') | Some(b'/'))
+        {
+            flush_seg(&mut chars, &mut seg_len, &mut seg_nonspace);
+            i += 1;
+            let st = i;
+            while i < b.len() {
+                let ch = text[i..].chars().next().unwrap();
+                if is_xml_ws(ch) || ch == '>' || ch == '/' {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+            let el_name = &text[st..i];
+            if el_name == "xmlns" || el_name.starts_with("xmlns:") {
+                return Err(format!("invalid element QName `{el_name}`"));
+            }
+            let undo_mark = undo_log.len();
+            prefixed_attrs.clear();
+            let empty;
+            loop {
+                while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+                    i += 1;
+                }
+                if b.get(i) == Some(&b'>') {
+                    i += 1;
+                    empty = false;
+                    break;
+                }
+                if b.get(i) == Some(&b'/') {
+                    i += 2;
+                    empty = true;
+                    break;
+                }
+                let ast = i;
+                while i < b.len() {
+                    let ch = text[i..].chars().next().unwrap();
+                    if is_xml_ws(ch) || ch == '=' {
+                        break;
+                    }
+                    i += ch.len_utf8();
+                }
+                let attr_name = &text[ast..i];
+                while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+                    i += 1;
+                }
+                i += 1; // '='
+                while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+                    i += 1;
+                }
+                let q = b[i];
+                i += 1;
+                let vst = i;
+                let q_end = memchr::memchr(q, &b[i..]).ok_or("unclosed attribute value")?;
+                let raw_val = &text[vst..vst + q_end];
+                i += q_end + 1;
+
+                let val = unescape_attr_value(raw_val)?;
+                if attr_name == "xmlns" {
+                    if val == "http://www.w3.org/2000/xmlns/"
+                        || val == "http://www.w3.org/XML/1998/namespace"
+                    {
+                        return Err(format!("reserved default namespace URI `{val}`"));
+                    }
+                    let prev = std::mem::replace(&mut default_ns, val);
+                    undo_log.push(NsUndo::Default(prev));
+                } else if let Some(pfx) = attr_name.strip_prefix("xmlns:") {
+                    if pfx == "xmlns" {
+                        return Err("illegal `xmlns:xmlns` declaration".into());
+                    }
+                    if val.is_empty() {
+                        return Err(format!(
+                            "prefix undeclaring `xmlns:{pfx}=\"\"` forbidden in XML 1.0"
+                        ));
+                    }
+                    if val == "http://www.w3.org/2000/xmlns/" {
+                        return Err("reserved xmlns namespace URI".into());
+                    }
+                    if (pfx == "xml") != (val == "http://www.w3.org/XML/1998/namespace") {
+                        return Err(format!("invalid xml namespace binding for `{pfx}`"));
+                    }
+                    let prev = prefix_map.insert(pfx, val);
+                    undo_log.push(NsUndo::Prefix(pfx, prev));
+                } else if let Some((apfx, alocal)) = attr_name.split_once(':') {
+                    prefixed_attrs.push((apfx, alocal));
+                }
+            }
+
+            if let Some((epfx, elocal)) = el_name.split_once(':') {
+                let Some(uri) = prefix_map.get(epfx).filter(|u| !u.is_empty()) else {
+                    return Err(format!("unbound element namespace prefix `{epfx}`"));
+                };
+                if root_name.is_none() {
+                    root_name = Some(format!("{{{uri}}}{elocal}"));
+                }
+            } else if root_name.is_none() {
+                root_name = Some(if default_ns.is_empty() {
+                    el_name.to_string()
+                } else {
+                    format!("{{{default_ns}}}{el_name}")
+                });
+            }
+
+            if !prefixed_attrs.is_empty() {
+                if prefixed_attrs.len() <= 8 {
+                    let mut expanded_small: Vec<(&str, &str)> =
+                        Vec::with_capacity(prefixed_attrs.len());
+                    for &(apfx, alocal) in &prefixed_attrs {
+                        let Some(uri) = prefix_map.get(apfx).filter(|u| !u.is_empty()) else {
+                            return Err(format!("unbound attribute namespace prefix `{apfx}`"));
+                        };
+                        let pair = (uri.as_str(), alocal);
+                        if expanded_small.contains(&pair) {
+                            return Err(format!(
+                                "duplicate expanded attribute `{{{}}}{alocal}`",
+                                uri
+                            ));
+                        }
+                        expanded_small.push(pair);
+                    }
+                } else {
+                    let mut expanded_set: HashSet<(&str, &str)> =
+                        HashSet::with_capacity(prefixed_attrs.len());
+                    for &(apfx, alocal) in &prefixed_attrs {
+                        let Some(uri) = prefix_map.get(apfx).filter(|u| !u.is_empty()) else {
+                            return Err(format!("unbound attribute namespace prefix `{apfx}`"));
+                        };
+                        if !expanded_set.insert((uri.as_str(), alocal)) {
+                            return Err(format!(
+                                "duplicate expanded attribute `{{{}}}{alocal}`",
+                                uri
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if empty {
+                elements += 1;
+                rollback_ns(&mut undo_log, undo_mark, &mut default_ns, &mut prefix_map);
+                if elem_stack.is_empty() {
+                    break;
+                }
+            } else {
+                elem_stack.push((el_name, undo_mark));
+            }
+            continue;
+        }
+
+        let Some(rel) = memchr::memchr2(b'<', b'&', &b[i..]) else {
+            return Err("unclosed element before EOF".into());
+        };
+        if rel > 0 {
+            let run = &text[i..i + rel];
+            if memchr::memmem::find(run.as_bytes(), b"]]>").is_some() {
+                return Err("`]]>` is not allowed in element text content".into());
+            }
+            add_text_run(run, &mut seg_len, &mut seg_nonspace);
+            i += rel;
+        }
+        if b[i] == b'&' {
+            let Some(semi) = memchr::memchr(b';', &b[i + 1..]) else {
+                return Err("unterminated entity or character reference".into());
+            };
+            let ch = decode_xml_ref(&text[i + 1..i + 1 + semi])?;
+            seg_len += 1;
+            if !scan::py_isspace(ch) {
+                seg_nonspace = true;
+            }
+            i += semi + 2;
+            continue;
+        }
+
+        if b[i..].starts_with(b"<!--") {
+            let end = memchr::memmem::find(&b[i + 4..], b"-->").ok_or("unclosed comment")?;
+            i += 4 + end + 3;
+        } else if b[i..].starts_with(b"<?") {
+            let end = memchr::memmem::find(&b[i + 2..], b"?>").ok_or("unclosed PI")?;
+            i += 2 + end + 2;
+        } else if b[i..].starts_with(b"<![CDATA[") {
+            let end = memchr::memmem::find(&b[i + 9..], b"]]>").ok_or("unclosed CDATA")?;
+            add_text_run(&text[i + 9..i + 9 + end], &mut seg_len, &mut seg_nonspace);
+            i += 9 + end + 3;
+        } else if b[i..].starts_with(b"</") {
+            i += 2;
+            let st = i;
+            while i < b.len() {
+                let ch = text[i..].chars().next().unwrap();
+                if is_xml_ws(ch) || ch == '>' {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+            let close_name = &text[st..i];
+            let end = memchr::memchr(b'>', &b[i..]).ok_or("unclosed end tag")?;
+            i += end + 1;
+            let Some((open_name, undo_mark)) = elem_stack.pop() else {
+                return Err(format!("unexpected closing tag `</{close_name}>`"));
+            };
+            if open_name != close_name {
+                return Err(format!(
+                    "mismatched closing tag `</{close_name}>` for `<{open_name}>`"
+                ));
+            }
+            flush_seg(&mut chars, &mut seg_len, &mut seg_nonspace);
+            elements += 1;
+            rollback_ns(&mut undo_log, undo_mark, &mut default_ns, &mut prefix_map);
+            if elem_stack.is_empty() {
+                break;
+            }
+        } else if b[i..].starts_with(b"<!DOCTYPE") {
+            return Err("DOCTYPE declaration inside element content".into());
+        }
+    }
+
+    while i < b.len() {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        if b[i..].starts_with(b"<!--") {
+            let end = memchr::memmem::find(&b[i + 4..], b"-->").ok_or("unclosed comment")?;
+            i += 4 + end + 3;
+        } else if b[i..].starts_with(b"<?") {
+            let end = memchr::memmem::find(&b[i + 2..], b"?>").ok_or("unclosed PI")?;
+            i += 2 + end + 2;
+        } else {
+            return Err("unexpected content after root element".into());
+        }
+    }
+
+    Ok((root_name.unwrap_or_default(), elements, chars))
 }
 
 fn parse_fallback(text: &str) -> Result<(String, u64, u64), String> {
@@ -640,57 +1176,147 @@ fn parse_fallback(text: &str) -> Result<(String, u64, u64), String> {
     Ok((root, elements, chars))
 }
 
-fn audit_xml_bytes(data: &[u8]) -> FileRes {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AuditOutcome {
+    File(FileRes),
+    EngineError(String),
+}
+
+fn audit_xml_bytes_checked(data: &[u8]) -> (AuditOutcome, Option<&'static str>) {
     let (verdict, partial) = scan::scan_bytes_with_partial(data);
     match verdict {
         scan::Verdict::Valid {
             root,
             elements,
             chars,
-        } => FileRes {
-            root,
-            elements,
-            chars,
-            error: String::new(),
-        },
+        } => (
+            AuditOutcome::File(FileRes {
+                root,
+                elements,
+                chars,
+                error: String::new(),
+            }),
+            None,
+        ),
         scan::Verdict::Defer(reason) => {
             // 실패가 확정되면 오류 앞까지의 부분 집계를 합계에 남긴다(파이썬 동작과 같음).
-            let fail = |e: String| FileRes {
-                root: partial.root.clone().unwrap_or_default(),
-                elements: partial.elements,
-                chars: partial.chars,
-                error: format!("xml-invalid: {reason} ({e})"),
+            let fail = |e: String| {
+                AuditOutcome::File(FileRes {
+                    root: partial.root.clone().unwrap_or_default(),
+                    elements: partial.elements,
+                    chars: partial.chars,
+                    error: format!("xml-invalid: {reason} ({e})"),
+                })
             };
-            let text = match decode_xml_text(data) {
+            let (text, decl_end) = match decode_xml_text(data) {
                 Ok(t) => t,
-                Err(e) => return fail(e),
+                Err(e) => return (fail(e), Some(reason)),
             };
-            // roxmltree 파싱 자체가 재귀라 깊게 중첩된 문서는 큰 스택 스레드에서 읽는다.
-            let rough_depth = text.matches('<').count();
-            let parsed = if rough_depth > 500 {
-                let owned = text.into_owned();
-                match std::thread::Builder::new()
-                    .stack_size(512 << 20)
-                    .spawn(move || parse_fallback(&owned))
-                {
-                    Ok(h) => h
-                        .join()
-                        .unwrap_or_else(|_| Err("fallback parser panicked".into())),
-                    Err(e) => Err(e.to_string()),
-                }
-            } else {
-                parse_fallback(&text)
-            };
-            match parsed {
-                Ok((root, elements, chars)) => FileRes {
-                    root,
-                    elements,
-                    chars,
-                    error: String::new(),
-                },
-                Err(e) => fail(e),
+            let has_doctype = has_doctype_decl(&text, decl_end);
+            let (max_depth, xmlns_hits) = measure_nesting_and_xmlns(&text, decl_end);
+
+            // DOCTYPE이 없는 깊은 중첩·대량 이름공간 문서는 비재귀 반복 파서로 직접 검증해
+            // roxmltree 호출 스택/ShortRange/u16 이름공간 상한 패닉을 원천 회피한다 (#13).
+            if !has_doctype && (max_depth > 256 || xmlns_hits > 1024) {
+                return match parse_iterative_no_dtd(&text, decl_end) {
+                    Ok((root, elements, chars)) => (
+                        AuditOutcome::File(FileRes {
+                            root,
+                            elements,
+                            chars,
+                            error: String::new(),
+                        }),
+                        Some(reason),
+                    ),
+                    Err(e) => (fail(e), Some(reason)),
+                };
+            }
+
+            if !has_doctype {
+                let roxml_res =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse_fallback(&text)));
+                return match roxml_res {
+                    Ok(Ok((root, elements, chars))) => (
+                        AuditOutcome::File(FileRes {
+                            root,
+                            elements,
+                            chars,
+                            error: String::new(),
+                        }),
+                        Some(reason),
+                    ),
+                    Ok(Err(e)) if e.contains("more than 2^16 unique namespaces") => {
+                        match parse_iterative_no_dtd(&text, decl_end) {
+                            Ok((root, elements, chars)) => (
+                                AuditOutcome::File(FileRes {
+                                    root,
+                                    elements,
+                                    chars,
+                                    error: String::new(),
+                                }),
+                                Some(reason),
+                            ),
+                            Err(ie) => (fail(ie), Some(reason)),
+                        }
+                    }
+                    Ok(Err(e)) => (fail(e), Some(reason)),
+                    Err(_) => match parse_iterative_no_dtd(&text, decl_end) {
+                        Ok((root, elements, chars)) => (
+                            AuditOutcome::File(FileRes {
+                                root,
+                                elements,
+                                chars,
+                                error: String::new(),
+                            }),
+                            Some(reason),
+                        ),
+                        Err(ie) => (fail(ie), Some(reason)),
+                    },
+                };
+            }
+
+            // DOCTYPE 보유 문서: 중첩 깊이가 깊을 때만 확장 스택 스레드에서 실행하고,
+            // 스레드 생성 실패나 파서 내부 패닉은 절대 xml-invalid로 접지 않고 EngineError로 분리한다 (#13).
+            let doctype_res: Result<Result<(String, u64, u64), String>, String> =
+                if max_depth > 256 {
+                    let owned = text.into_owned();
+                    let stack_mib = ((max_depth / 512) + 16).min(256);
+                    match std::thread::Builder::new()
+                        .stack_size(stack_mib << 20)
+                        .spawn(move || parse_fallback(&owned))
+                    {
+                        Ok(h) => h
+                            .join()
+                            .map_err(|_| "DOCTYPE 폴백 파서 스레드 내부 패닉".to_string()),
+                        Err(e) => Err(format!("DOCTYPE 폴백 스레드 생성 실패: {e}")),
+                    }
+                } else {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse_fallback(&text)))
+                        .map_err(|_| "DOCTYPE 폴백 파서 내부 패닉".to_string())
+                };
+
+            match doctype_res {
+                Ok(Ok((root, elements, chars))) => (
+                    AuditOutcome::File(FileRes {
+                        root,
+                        elements,
+                        chars,
+                        error: String::new(),
+                    }),
+                    Some(reason),
+                ),
+                Ok(Err(e)) => (fail(e), Some(reason)),
+                Err(engine_err) => (AuditOutcome::EngineError(engine_err), Some(reason)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+fn audit_xml_bytes(data: &[u8]) -> FileRes {
+    match audit_xml_bytes_checked(data).0 {
+        AuditOutcome::File(res) => res,
+        AuditOutcome::EngineError(err) => panic!("unexpected EngineError in audit_xml_bytes: {err}"),
     }
 }
 
@@ -1203,29 +1829,48 @@ fn cmd_scan(files: &[PathBuf]) -> i32 {
         let shown = p.to_string_lossy().into_owned();
         let line = match read_regular(p) {
             Err(e) => {
-                exit_code = 1;
+                exit_code = exit_code.max(1);
                 let msg = match std::fs::metadata(p) {
                     Ok(md) if md.is_dir() => "io: Is a directory".to_string(),
                     Ok(md) if !md.is_file() => "io: not a regular file".to_string(),
                     _ => format!("io: {e}"),
                 };
-                J::obj(vec![("file", J::Str(shown)), ("defer", J::Str(msg))])
+                J::obj(vec![
+                    ("file", J::Str(shown)),
+                    ("defer", J::Str(msg.clone())),
+                    ("error", J::Str(msg)),
+                ])
             }
-            Ok(data) => match scan::scan_bytes(&data) {
-                scan::Verdict::Valid {
-                    root,
-                    elements,
-                    chars,
-                } => J::obj(vec![
+            Ok(data) => match audit_xml_bytes_checked(&data) {
+                (AuditOutcome::File(res), None) => J::obj(vec![
                     ("file", J::Str(shown)),
-                    ("root", J::Str(root)),
-                    ("elements", J::Int(elements as i64)),
-                    ("chars", J::Int(chars as i64)),
+                    ("root", J::Str(res.root)),
+                    ("elements", J::Int(res.elements as i64)),
+                    ("chars", J::Int(res.chars as i64)),
                 ]),
-                scan::Verdict::Defer(why) => J::obj(vec![
+                (AuditOutcome::File(res), Some(why)) if res.error.is_empty() => J::obj(vec![
                     ("file", J::Str(shown)),
+                    ("root", J::Str(res.root)),
+                    ("elements", J::Int(res.elements as i64)),
+                    ("chars", J::Int(res.chars as i64)),
                     ("defer", J::Str(why.to_string())),
                 ]),
+                (AuditOutcome::File(res), Some(why)) => {
+                    exit_code = exit_code.max(1);
+                    J::obj(vec![
+                        ("file", J::Str(shown)),
+                        ("defer", J::Str(why.to_string())),
+                        ("error", J::Str(res.error)),
+                    ])
+                }
+                (AuditOutcome::EngineError(err), why_opt) => {
+                    exit_code = 2;
+                    J::obj(vec![
+                        ("file", J::Str(shown)),
+                        ("defer", J::Str(why_opt.unwrap_or("engine-error").to_string())),
+                        ("internal_error", J::Str(err)),
+                    ])
+                }
             },
         };
         if !write_line(&mut out, &line.compact()) {
@@ -1352,6 +1997,110 @@ fn sample_ids<'a>(ids: impl Iterator<Item = &'a String>) -> String {
     v.join(", ")
 }
 
+/// `--out`이 스냅샷 자신·카테고리 하위 구조와 충돌하거나 일반 파일이 아닌지 검증한다.
+fn validate_out_path(out: &Path, snap: Option<&Path>) -> Result<PathBuf, (i32, String)> {
+    let out_abs = absolute_normalized(out);
+    if std::fs::symlink_metadata(out).is_ok() && !is_dir(out) {
+        return Err((
+            2,
+            format!("--out 경로가 디렉터리가 아닙니다: {}", out.display()),
+        ));
+    }
+    if let Some(snapshot) = snap {
+        let snap_abs = absolute_normalized(snapshot);
+        let same_as_snap = out_abs == snap_abs
+            || match (std::fs::canonicalize(out), std::fs::canonicalize(snapshot)) {
+                (Ok(c), Ok(s)) => c == s,
+                _ => false,
+            };
+        if same_as_snap {
+            return Err((
+                2,
+                format!(
+                    "--out 경로가 스냅샷 루트와 같아 스냅샷을 오염시킵니다: {}",
+                    out.display()
+                ),
+            ));
+        }
+        let snap_canon = std::fs::canonicalize(snapshot).unwrap_or_else(|_| snap_abs.clone());
+        for base_snap in [&snap_abs, &snap_canon] {
+            if out_abs == *base_snap {
+                return Err((
+                    2,
+                    format!(
+                        "--out 경로가 스냅샷 루트와 같아 스냅샷을 오염시킵니다: {}",
+                        out.display()
+                    ),
+                ));
+            }
+            if out_abs.starts_with(base_snap) {
+                let is_direct_child = out_abs.parent() == Some(base_snap.as_path());
+                let collides_with_category = std::fs::symlink_metadata(&out_abs).is_ok()
+                    && (out_abs.join("catalog.jsonl").exists()
+                        || out_abs.join("manifest.jsonl").exists()
+                        || out_abs.join("unavailable.jsonl").exists()
+                        || out_abs.join("body").exists()
+                        || out_abs.join("list").exists());
+                if !is_direct_child || collides_with_category {
+                    return Err((
+                        2,
+                        format!(
+                            "--out 경로가 스냅샷 하위 구조를 오염시킵니다: {}",
+                            out.display()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out_abs)
+}
+
+/// 스냅샷과 충돌하지 않는 출력 디렉터리에서 이전 실행의 `source_audit.json`을 제거한다 (#13, INV-07).
+/// 실행이 중간에 종료 코드 1·2로 중단되더라도 낡은 결과 파일이 현재 결과처럼 남지 않게 한다.
+fn purge_validated_stale_output(out: &Path) -> Result<(), (i32, String)> {
+    let target = out.join("source_audit.json");
+    match std::fs::symlink_metadata(&target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) if std::fs::symlink_metadata(out).is_err() => Ok(()),
+        Err(e) => Err((
+            2,
+            format!(
+                "이전 source_audit.json 상태 확인 실패 ({}): {e}",
+                target.display()
+            ),
+        )),
+        Ok(md) => {
+            if md.is_dir() {
+                return Err((
+                    2,
+                    format!(
+                        "이전 source_audit.json 경로가 디렉터리라 정리할 수 없습니다: {}",
+                        target.display()
+                    ),
+                ));
+            }
+            std::fs::remove_file(&target).map_err(|e| {
+                (
+                    2,
+                    format!(
+                        "이전 source_audit.json 제거 실패 ({}): {e}",
+                        target.display()
+                    ),
+                )
+            })
+        }
+    }
+}
+
+fn best_effort_purge_stale_output(out: &Path, snap: Option<&Path>) {
+    if validate_out_path(out, snap).is_ok() {
+        if let Err((_, msg)) = purge_validated_stale_output(out) {
+            eprintln!("klaw-audit: {msg}");
+        }
+    }
+}
+
 fn run_snapshot_audit(
     snapshot: &Path,
     out: &Path,
@@ -1359,46 +2108,8 @@ fn run_snapshot_audit(
     scope: &[String],
     prefetch: usize,
 ) -> Result<i32, (i32, String)> {
-    let out_abs = absolute_normalized(out);
-    let snap_abs = absolute_normalized(snapshot);
-    let same_as_snap = out_abs == snap_abs
-        || match (std::fs::canonicalize(out), std::fs::canonicalize(snapshot)) {
-            (Ok(c), Ok(s)) => c == s,
-            _ => false,
-        };
-    if same_as_snap {
-        return Err((
-            2,
-            format!(
-                "--out 경로가 스냅샷 루트와 같아 스냅샷을 오염시킵니다: {}",
-                out.display()
-            ),
-        ));
-    }
-    if std::fs::symlink_metadata(out).is_ok() && !is_dir(out) {
-        return Err((
-            2,
-            format!("--out 경로가 디렉터리가 아닙니다: {}", out.display()),
-        ));
-    }
-    if out_abs.starts_with(&snap_abs) {
-        let is_direct_child = out_abs.parent() == Some(snap_abs.as_path());
-        let collides_with_category = std::fs::symlink_metadata(&out_abs).is_ok()
-            && (out_abs.join("catalog.jsonl").exists()
-                || out_abs.join("manifest.jsonl").exists()
-                || out_abs.join("unavailable.jsonl").exists()
-                || out_abs.join("body").exists()
-                || out_abs.join("list").exists());
-        if !is_direct_child || collides_with_category {
-            return Err((
-                2,
-                format!(
-                    "--out 경로가 스냅샷 하위 구조를 오염시킵니다: {}",
-                    out.display()
-                ),
-            ));
-        }
-    }
+    let out_abs = validate_out_path(out, Some(snapshot))?;
+    purge_validated_stale_output(out)?;
     // 하위 디렉터리 중 카테고리 모양(catalog.jsonl 또는 body/list 보유)이 있으면 스냅샷 루트로 본다.
     // 그래야 body·list·catalog.jsonl이라는 이름의 카테고리도 오거부하지 않는다.
     let mut has_category_shape = false;
@@ -1499,24 +2210,75 @@ fn run_snapshot_audit(
     }
     categories.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
-    // 의미 범위: 빈 값·중복·없는 카테고리(복합 범위는 +로 나눠 각각)를 구조 오류로 드러낸다.
+    // 의미 범위(#13): 빈 값·공백·빈 `+` 조각·내부 중복·중복 선언·없는 카테고리를 구조 오류로 드러내고,
+    // 검증을 통과한 항목만 `semantic_scope`에 기록한다(거부된 원본 항목은 `invalid_semantic_scope`로 분리).
+    let mut valid_scope: Vec<String> = Vec::new();
+    let mut invalid_scope: Vec<String> = Vec::new();
+    let mut scoped_categories: BTreeSet<String> = BTreeSet::new();
     {
         let cat_names: BTreeSet<&str> = categories.iter().map(|(n, _)| n.as_str()).collect();
-        let mut seen_scope: BTreeSet<&str> = BTreeSet::new();
+        let mut seen_raw_scope: BTreeSet<&str> = BTreeSet::new();
+        let mut seen_canonical_scope: BTreeSet<String> = BTreeSet::new();
         for sc in scope {
             if sc.trim().is_empty() {
                 structural_errors.push("semantic-scope 빈 값".to_string());
-            } else if !seen_scope.insert(sc.as_str()) {
+                invalid_scope.push(sc.clone());
+                continue;
+            }
+            if sc.chars().any(|c| c.is_whitespace()) {
+                structural_errors.push(format!("semantic-scope 공백 포함: {sc}"));
+                invalid_scope.push(sc.clone());
+                continue;
+            }
+            if !seen_raw_scope.insert(sc.as_str()) {
                 structural_errors.push(format!("semantic-scope 중복: {sc}"));
-            } else {
-                for part in sc.split('+') {
-                    if !cat_names.contains(part) {
-                        structural_errors.push(format!(
-                            "semantic-scope {sc}의 {part} 카테고리가 스냅샷에 없음"
-                        ));
-                    }
+                invalid_scope.push(sc.clone());
+                continue;
+            }
+            let parts: Vec<&str> = sc.split('+').collect();
+            if parts.iter().any(|p| p.is_empty()) {
+                structural_errors.push(format!("semantic-scope 빈 구분 조각: {sc}"));
+                invalid_scope.push(sc.clone());
+                continue;
+            }
+            let mut part_set: BTreeSet<&str> = BTreeSet::new();
+            let mut dup_part = None;
+            for &part in &parts {
+                if !part_set.insert(part) {
+                    dup_part = Some(part);
+                    break;
                 }
             }
+            if let Some(dp) = dup_part {
+                structural_errors.push(format!(
+                    "semantic-scope 내부 카테고리 중복: {sc} ({dp})"
+                ));
+                invalid_scope.push(sc.clone());
+                continue;
+            }
+            let mut missing_any = false;
+            for &part in &parts {
+                if !cat_names.contains(part) {
+                    structural_errors.push(format!(
+                        "semantic-scope {sc}의 {part} 카테고리가 스냅샷에 없음"
+                    ));
+                    missing_any = true;
+                }
+            }
+            if missing_any {
+                invalid_scope.push(sc.clone());
+                continue;
+            }
+            let canon_key = part_set.iter().copied().collect::<Vec<_>>().join("+");
+            if !seen_canonical_scope.insert(canon_key) {
+                structural_errors.push(format!("semantic-scope 중복 조합: {sc}"));
+                invalid_scope.push(sc.clone());
+                continue;
+            }
+            for &part in &parts {
+                scoped_categories.insert(part.to_string());
+            }
+            valid_scope.push(sc.clone());
         }
     }
 
@@ -1660,18 +2422,33 @@ fn run_snapshot_audit(
                 }));
             }
         }
-        let part: Vec<FileRes> = chunk
+        let part: Vec<Result<FileRes, String>> = chunk
             .par_iter()
             .with_min_len(8)
             .map(|p| match read_regular(p) {
-                Err(e) => FileRes {
+                Err(e) => Ok(FileRes {
                     error: format!("io: {e}"),
                     ..Default::default()
+                }),
+                Ok(data) => match audit_xml_bytes_checked(&data).0 {
+                    AuditOutcome::File(res) => Ok(res),
+                    AuditOutcome::EngineError(err) => {
+                        Err(format!("내부 폴백 파서 오류 ({}): {err}", p.display()))
+                    }
                 },
-                Ok(data) => audit_xml_bytes(&data),
             })
             .collect();
-        verdicts.extend(part);
+        for item in part {
+            match item {
+                Ok(res) => verdicts.push(res),
+                Err(engine_err) => {
+                    if let Some(h) = pending.take() {
+                        let _ = h.join();
+                    }
+                    return Err((2, engine_err));
+                }
+            }
+        }
     }
     if let Some(h) = pending.take() {
         let _ = h.join();
@@ -1719,6 +2496,7 @@ fn run_snapshot_audit(
                 }
             }
         };
+        let manifest_exists = std::fs::symlink_metadata(c.join("manifest.jsonl")).is_ok();
         let catalog = load("catalog.jsonl", true);
         let unavailable = load("unavailable.jsonl", false);
         let manifest = load("manifest.jsonl", false);
@@ -1745,10 +2523,33 @@ fn run_snapshot_audit(
             ));
         }
 
+        let body_set: BTreeSet<&String> = body_ids.keys().collect();
+        if let Some(man) = &manifest {
+            let man_set: BTreeSet<&String> = man.ids.keys().collect();
+            let man_outside: Vec<&String> = man_set.difference(&body_set).copied().collect();
+            if !man_outside.is_empty() {
+                structural_errors.push(format!(
+                    "{name}: 본문 파일이 없는 manifest serial {}건 (예: {})",
+                    man_outside.len(),
+                    sample_ids(man_outside.into_iter())
+                ));
+            }
+            if manifest_exists {
+                let body_untracked: Vec<&String> =
+                    body_set.difference(&man_set).copied().collect();
+                if !body_untracked.is_empty() {
+                    structural_errors.push(format!(
+                        "{name}: manifest에 없는 본문 serial {}건 (예: {})",
+                        body_untracked.len(),
+                        sample_ids(body_untracked.into_iter())
+                    ));
+                }
+            }
+        }
+
         if let (Some(cat), Some(unav)) = (&catalog, &unavailable) {
             let cat_set: BTreeSet<&String> = cat.ids.keys().collect();
             let unav_set: BTreeSet<&String> = unav.ids.keys().collect();
-            let body_set: BTreeSet<&String> = body_ids.keys().collect();
             let overlap: Vec<&String> = body_set.intersection(&unav_set).copied().collect();
             if !overlap.is_empty() {
                 structural_errors.push(format!(
@@ -1782,17 +2583,6 @@ fn run_snapshot_audit(
                         "{name}: 본문도 unavailable도 없는 catalog serial {}건 (예: {})",
                         missing.len(),
                         sample_ids(missing.into_iter())
-                    ));
-                }
-            }
-            if let Some(man) = &manifest {
-                let man_set: BTreeSet<&String> = man.ids.keys().collect();
-                let man_outside: Vec<&String> = man_set.difference(&body_set).copied().collect();
-                if !man_outside.is_empty() {
-                    structural_errors.push(format!(
-                        "{name}: 본문 파일이 없는 manifest serial {}건 (예: {})",
-                        man_outside.len(),
-                        sample_ids(man_outside.into_iter())
                     ));
                 }
             }
@@ -1841,6 +2631,10 @@ fn run_snapshot_audit(
                 ("list", listing),
                 ("body_missing_records", body_missing),
                 ("mode", J::Str(mode.to_string())),
+                (
+                    "in_semantic_scope",
+                    J::Bool(scoped_categories.contains(name)),
+                ),
             ]),
         ));
     }
@@ -1857,7 +2651,11 @@ fn run_snapshot_audit(
         ("jobs", J::Int(max_workers as i64)),
         (
             "semantic_scope",
-            J::Arr(scope.iter().map(|s| J::Str(s.clone())).collect()),
+            J::Arr(valid_scope.into_iter().map(J::Str).collect()),
+        ),
+        (
+            "invalid_semantic_scope",
+            J::Arr(invalid_scope.into_iter().map(J::Str).collect()),
         ),
         ("category_count", J::Int(ncat as i64)),
         ("invalid_xml_files", J::Int(invalid_total)),
@@ -1948,6 +2746,42 @@ fn run_snapshot_audit(
     })
 }
 
+/// CLI 인자 파싱 실패(종료 1·2) 시에도 지정된 `--out`의 옛 `source_audit.json`을 정리할 수 있도록
+/// `--out`·`--snap` 원시 값을 먼저 훑는다 (#13).
+fn peek_cli_out_and_snap(args: &[std::ffi::OsString]) -> (Option<PathBuf>, Option<PathBuf>) {
+    let mut out = None;
+    let mut snap = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let ab = args[i].as_bytes();
+        if let Some(rest) = ab.strip_prefix(b"--out=") {
+            if !rest.is_empty() && out.is_none() {
+                out = Some(PathBuf::from(std::ffi::OsStr::from_bytes(rest)));
+            }
+        } else if ab == b"--out" {
+            if let Some(next) = args.get(i + 1) {
+                if !next.is_empty() && !next.as_bytes().starts_with(b"--") && out.is_none() {
+                    out = Some(PathBuf::from(next));
+                }
+            }
+            i += 1;
+        } else if let Some(rest) = ab.strip_prefix(b"--snap=") {
+            if !rest.is_empty() && snap.is_none() {
+                snap = Some(PathBuf::from(std::ffi::OsStr::from_bytes(rest)));
+            }
+        } else if ab == b"--snap" {
+            if let Some(next) = args.get(i + 1) {
+                if !next.is_empty() && !next.as_bytes().starts_with(b"--") && snap.is_none() {
+                    snap = Some(PathBuf::from(next));
+                }
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    (out, snap)
+}
+
 fn main() {
     // 비UTF-8 경로 인자에서 패닉하지 않도록 OsString으로 받는다.
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -1955,6 +2789,13 @@ fn main() {
         let files: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
         std::process::exit(cmd_scan(&files));
     }
+    let (peek_out, peek_snap) = peek_cli_out_and_snap(&args);
+    let die_cli = |msg: &str| -> ! {
+        if let Some(ref o) = peek_out {
+            best_effort_purge_stale_output(o, peek_snap.as_deref());
+        }
+        die(msg)
+    };
     let mut snap: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
     let mut jobs: Option<i64> = None;
@@ -1975,44 +2816,44 @@ fn main() {
         let val = |it: &mut std::iter::Peekable<std::vec::IntoIter<std::ffi::OsString>>| {
             if let Some(v) = inline.clone() {
                 if v.is_empty() {
-                    die(&format!("{k_str} 값이 비어 있습니다"));
+                    die_cli(&format!("{k_str} 값이 비어 있습니다"));
                 }
                 return v;
             }
             match it.peek() {
-                None => die(&format!("{k_str} 값이 없습니다")),
+                None => die_cli(&format!("{k_str} 값이 없습니다")),
                 Some(next) if next.as_bytes().starts_with(b"--") => {
-                    die(&format!("{k_str} 값이 없습니다(다음 옵션 흡수 방지)"))
+                    die_cli(&format!("{k_str} 값이 없습니다(다음 옵션 흡수 방지)"))
                 }
                 Some(_) => it.next().unwrap(),
             }
         };
         let val_str = |v: std::ffi::OsString| -> String {
             v.into_string()
-                .unwrap_or_else(|_| die(&format!("{k_str} 값은 UTF-8이어야 합니다")))
+                .unwrap_or_else(|_| die_cli(&format!("{k_str} 값은 UTF-8이어야 합니다")))
         };
         match k.as_slice() {
             b"--snap" => {
                 if snap.is_some() {
-                    die("--snap 중복");
+                    die_cli("--snap 중복");
                 }
                 snap = Some(PathBuf::from(val(&mut it)));
             }
             b"--out" => {
                 if out.is_some() {
-                    die("--out 중복");
+                    die_cli("--out 중복");
                 }
                 out = Some(PathBuf::from(val(&mut it)));
             }
             b"--jobs" => {
                 if jobs.is_some() {
-                    die("--jobs 중복");
+                    die_cli("--jobs 중복");
                 }
                 jobs = Some(
                     val_str(val(&mut it))
                         .trim()
                         .parse()
-                        .unwrap_or_else(|_| die("--jobs 는 정수")),
+                        .unwrap_or_else(|_| die_cli("--jobs 는 정수")),
                 );
             }
             b"--semantic-scope" => scope.push(val_str(val(&mut it))),
@@ -2020,7 +2861,7 @@ fn main() {
                 // 옛 호출자 호환용 사문 옵션: 조용히 버리지 않고 값 검증 + 경고를 남긴다.
                 let v = val(&mut it);
                 if k.as_slice() == b"--ksem" && !Path::new(&v).exists() {
-                    die("--ksem 경로가 없습니다");
+                    die_cli("--ksem 경로가 없습니다");
                 }
                 eprintln!(
                     "klaw-audit: 경고: {k_str}은(는) 더 이상 쓰이지 않는 옵션이라 무시합니다"
@@ -2028,26 +2869,27 @@ fn main() {
             }
             b"--prefetch" => {
                 if prefetch.is_some() {
-                    die("--prefetch 중복");
+                    die_cli("--prefetch 중복");
                 }
                 prefetch = Some(
                     val_str(val(&mut it))
                         .trim()
                         .parse()
-                        .unwrap_or_else(|_| die("--prefetch 는 정수")),
+                        .unwrap_or_else(|_| die_cli("--prefetch 는 정수")),
                 );
             }
-            _ => die(&format!("알 수 없는 인자: {}", a.to_string_lossy())),
+            _ => die_cli(&format!("알 수 없는 인자: {}", a.to_string_lossy())),
         }
     }
-    let snap = snap.unwrap_or_else(|| die("--snap 이 필요합니다"));
-    let out = out.unwrap_or_else(|| die("--out 이 필요합니다"));
+    let snap = snap.unwrap_or_else(|| die_cli("--snap 이 필요합니다"));
+    let out = out.unwrap_or_else(|| die_cli("--out 이 필요합니다"));
     let jobs = jobs.unwrap_or(cpu_count() as i64);
     let prefetch = prefetch.unwrap_or(512);
 
     let snapshot = match std::fs::canonicalize(&snap) {
         Ok(p) if p.is_dir() => p,
         _ => {
+            best_effort_purge_stale_output(&out, Some(&snap));
             eprintln!(
                 "FileNotFoundError: 스냅샷 디렉터리가 없습니다: {}",
                 snap.display()
@@ -2056,6 +2898,7 @@ fn main() {
         }
     };
     if jobs < 1 {
+        best_effort_purge_stale_output(&out, Some(&snapshot));
         eprintln!("ValueError: jobs는 1 이상이어야 합니다");
         std::process::exit(1);
     }
@@ -2679,4 +3522,236 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn issue_13_semantic_scope_stale_output_manifest_scan_and_deep_ns_controls() {
+        use std::ffi::OsStr;
+
+        let base = std::env::temp_dir().join(format!(
+            "klaw_audit_issue13_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let snap = base.join("snap");
+        let out = base.join("out");
+        for cat in ["law", "admrul", "licbyl"] {
+            std::fs::create_dir_all(snap.join(cat).join("list")).unwrap();
+            std::fs::write(
+                snap.join(cat).join("catalog.jsonl"),
+                "{\"serial\":\"1\"}\n{\"serial\":\"2\"}\n",
+            )
+            .unwrap();
+            std::fs::write(
+                snap.join(cat).join("list/page_00001.xml"),
+                "<LawSearch><totalCnt>2</totalCnt></LawSearch>",
+            )
+            .unwrap();
+            if cat != "licbyl" {
+                std::fs::create_dir_all(snap.join(cat).join("body")).unwrap();
+                std::fs::write(snap.join(cat).join("body/1.xml"), "<법령>갑</법령>").unwrap();
+                std::fs::write(snap.join(cat).join("body/2.xml"), "<법령>을</법령>").unwrap();
+            }
+        }
+
+        // 1) 2.1 양성 대조: 적법한 부분집합 semantic_scope("law+admrul")는 전체 카테고리를 물리 감사하되
+        //    semantic_scope에 검증된 값만 기록하고 카테고리별 in_semantic_scope 표지를 남긴다.
+        let valid_scopes = vec!["law+admrul".to_string()];
+        assert_eq!(run_snapshot_audit(&snap, &out, 1, &valid_scopes, 64), Ok(0));
+        let ok_json = std::fs::read_to_string(out.join("source_audit.json")).unwrap();
+        assert!(
+            ok_json.contains("\"semantic_scope\": [\n    \"law+admrul\"\n  ]"),
+            "{ok_json}"
+        );
+        assert!(
+            ok_json.contains("\"invalid_semantic_scope\": []"),
+            "{ok_json}"
+        );
+        let licbyl_pos = ok_json.find("\"licbyl\"").unwrap();
+        let law_pos = ok_json.find("\"law\"").unwrap();
+        assert!(
+            ok_json[law_pos..licbyl_pos].contains("\"in_semantic_scope\": true"),
+            "{ok_json}"
+        );
+        assert!(
+            ok_json[licbyl_pos..].contains("\"in_semantic_scope\": false"),
+            "{ok_json}"
+        );
+
+        // 2) 2.1 음성 대조: 잘못된 semantic_scope(없는 카테고리, 빈 값, 공백, 빈 `+` 조각, 내부 중복,
+        //    순서만 바꾼 중복 조합)는 structural_errors를 내고 `semantic_scope`에는 절대 남지 않으며
+        //    `invalid_semantic_scope`에만 분리 기록된다.
+        let mixed_scopes = vec![
+            "law+admrul".to_string(),
+            "missing_cat".to_string(),
+            "   ".to_string(),
+            " law".to_string(),
+            "law+".to_string(),
+            "law+law".to_string(),
+            "admrul+law".to_string(),
+        ];
+        assert_eq!(run_snapshot_audit(&snap, &out, 1, &mixed_scopes, 64), Ok(1));
+        let bad_scope_json = std::fs::read_to_string(out.join("source_audit.json")).unwrap();
+        let sem_start = bad_scope_json.find("\"semantic_scope\":").unwrap();
+        let inv_start = bad_scope_json.find("\"invalid_semantic_scope\":").unwrap();
+        let cat_cnt_start = bad_scope_json.find("\"category_count\":").unwrap();
+        let sem_slice = &bad_scope_json[sem_start..inv_start];
+        let inv_slice = &bad_scope_json[inv_start..cat_cnt_start];
+        assert!(sem_slice.contains("\"law+admrul\""), "{sem_slice}");
+        for rejected in ["missing_cat", "law+", "law+law", "admrul+law", " law", "   "] {
+            let quoted = format!("\"{rejected}\"");
+            assert!(
+                !sem_slice.contains(&quoted),
+                "오염된 semantic_scope: {sem_slice}"
+            );
+            assert!(
+                inv_slice.contains(&quoted),
+                "누락된 invalid_semantic_scope: {inv_slice}"
+            );
+        }
+
+        // 3) 2.2 양성·음성 대조: 정상 실행으로 source_audit.json이 있는 상태에서 종료 코드 2(비UTF-8 카테고리명)나
+        //    종료 코드 1(카테고리 디렉터리를 --snap으로 지정)로 실패하면 옛 source_audit.json이 즉시 제거된다.
+        //    반면 --out == --snap 충돌 거부 시에는 스냅샷 안 파일을 건드리지 않는다.
+        assert_eq!(run_snapshot_audit(&snap, &out, 1, &[], 64), Ok(0));
+        assert!(out.join("source_audit.json").exists());
+
+        let non_utf8_snap = base.join("non_utf8_snap");
+        std::fs::create_dir_all(&non_utf8_snap).unwrap();
+        let bad_dir = non_utf8_snap.join(OsStr::from_bytes(b"cat_\xff"));
+        if std::fs::create_dir_all(&bad_dir).is_ok() {
+            assert!(matches!(
+                run_snapshot_audit(&non_utf8_snap, &out, 1, &[], 64),
+                Err((2, _))
+            ));
+            assert!(
+                !out.join("source_audit.json").exists(),
+                "종료 코드 2 실패 후 옛 source_audit.json이 잔류함"
+            );
+        }
+
+        assert_eq!(run_snapshot_audit(&snap, &out, 1, &[], 64), Ok(0));
+        assert!(out.join("source_audit.json").exists());
+        assert!(matches!(
+            run_snapshot_audit(&snap.join("law"), &out, 1, &[], 64),
+            Err((1, _))
+        ));
+        assert!(
+            !out.join("source_audit.json").exists(),
+            "카테고리 디렉터리 오지정 실패 후 옛 source_audit.json이 잔류함"
+        );
+
+        assert_eq!(run_snapshot_audit(&snap, &out, 1, &[], 64), Ok(0));
+        assert!(out.join("source_audit.json").exists());
+        best_effort_purge_stale_output(&out, Some(&base.join("missing_snap")));
+        assert!(
+            !out.join("source_audit.json").exists(),
+            "CLI 조기 종료 정리 경로에서 옛 source_audit.json이 잔류함"
+        );
+
+        let sentinel_in_snap = snap.join("source_audit.json");
+        std::fs::write(&sentinel_in_snap, "do-not-touch").unwrap();
+        assert!(matches!(
+            run_snapshot_audit(&snap, &snap, 1, &[], 64),
+            Err((2, _))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&sentinel_in_snap).unwrap(),
+            "do-not-touch"
+        );
+        std::fs::remove_file(&sentinel_in_snap).unwrap();
+
+        // 4) 2.3 (1) manifest == body 양방향 대조: manifest.jsonl이 존재할 때 본문 serial 일부가 빠지면(음성) 구조 오류,
+        //    전건 일치하면(양성) 통과.
+        std::fs::write(snap.join("law/manifest.jsonl"), "{\"serial\":\"1\"}\n").unwrap();
+        assert_eq!(run_snapshot_audit(&snap, &out, 1, &[], 64), Ok(1));
+        let partial_man = std::fs::read_to_string(out.join("source_audit.json")).unwrap();
+        assert!(
+            partial_man.contains("law: manifest에 없는 본문 serial 1건 (예: 2)"),
+            "{partial_man}"
+        );
+        std::fs::write(
+            snap.join("law/manifest.jsonl"),
+            "{\"serial\":\"1\"}\n{\"serial\":\"2\"}\n",
+        )
+        .unwrap();
+        assert_eq!(run_snapshot_audit(&snap, &out, 1, &[], 64), Ok(0));
+
+        // 5) 2.3 (3) cmd_scan: 부분집합 유효 XML과 폴백 유효 XML(이름공간·PI)은 종료 코드 0,
+        //    깨진 XML(Defer 후 폴백 실패)은 종료 코드 1.
+        let scan_dir = base.join("scan_cases");
+        std::fs::create_dir_all(&scan_dir).unwrap();
+        let f_fast_ok = scan_dir.join("fast_ok.xml");
+        let f_ns_ok = scan_dir.join("ns_ok.xml");
+        let f_broken = scan_dir.join("broken.xml");
+        std::fs::write(&f_fast_ok, "<법령><조문>본문</조문></법령>").unwrap();
+        std::fs::write(
+            &f_ns_ok,
+            "<?pi x?><ns:법령 xmlns:ns=\"urn:klaw\"><ns:조문>본문</ns:조문></ns:법령>",
+        )
+        .unwrap();
+        std::fs::write(&f_broken, "<ns:법령 xmlns:ns=\"urn:klaw\"><ns:조문></ns:법령>").unwrap();
+        assert_eq!(cmd_scan(&[f_fast_ok.clone(), f_ns_ok.clone()]), 0);
+        assert_eq!(cmd_scan(&[f_fast_ok, f_broken]), 1);
+
+        // 6) 2.3 (4) 깊게 중첩된 이름공간 문서(4,000단 고유 접두사 바인딩): 패닉·스택 오버플로·오류 접힘 없이
+        //    비재귀 반복 파서가 정확히 집계(양성)하고, 미선언 접두사·확장 속성 중복은 거부(음성)한다.
+        let depth = 4_000usize;
+        let mut deep_ns = String::with_capacity(depth * 40);
+        for d in 0..depth {
+            deep_ns.push_str(&format!("<p{d}:n xmlns:p{d}=\"urn:ns:{d}\">"));
+        }
+        deep_ns.push_str("끝<!--c--><?p x?>값");
+        for d in (0..depth).rev() {
+            deep_ns.push_str(&format!("</p{d}:n>"));
+        }
+        let deep_res = audit_xml_bytes(deep_ns.as_bytes());
+        assert!(deep_res.error.is_empty(), "{deep_res:?}");
+        assert_eq!(deep_res.root, "{urn:ns:0}n");
+        assert_eq!(deep_res.elements, depth as u64);
+        assert_eq!(deep_res.chars, 2);
+
+        let mut bad_deep_ns = "<p:root xmlns:p=\"urn:1\">".repeat(600);
+        bad_deep_ns.push_str("<unbound:leaf/>");
+        bad_deep_ns.push_str(&"</p:root>".repeat(600));
+        assert!(
+            audit_xml_bytes(bad_deep_ns.as_bytes())
+                .error
+                .starts_with("xml-invalid:"),
+            "미선언 이름공간 접두사가 통과함"
+        );
+        let dup_expanded =
+            "<root xmlns:a=\"urn:same\" xmlns:b=\"urn:same\" a:k=\"1\" b:k=\"2\"/>";
+        assert!(
+            audit_xml_bytes(dup_expanded.as_bytes())
+                .error
+                .starts_with("xml-invalid:"),
+            "확장 이름공간 중복 속성이 통과함"
+        );
+
+        // 7) 2.3 (5) 대량 속성(10,000개) 선형 중복 검사: 빠른 스캐너와 폴백 경로 모두 즉시 통과·중복 거부
+        let mut many_attrs_fast = String::from("<root");
+        for k in 0..10_000 {
+            many_attrs_fast.push_str(&format!(" a{k}=\"{k}\""));
+        }
+        many_attrs_fast.push_str("/>");
+        let fast_many = audit_xml_bytes(many_attrs_fast.as_bytes());
+        assert!(fast_many.error.is_empty() && fast_many.elements == 1);
+
+        let mut many_attrs_dup_ns = String::from("<p:root xmlns:p=\"urn:k\"");
+        for k in 0..5_000 {
+            many_attrs_dup_ns.push_str(&format!(" a{k}=\"1\""));
+        }
+        many_attrs_dup_ns.push_str(" a42=\"dup\"/>");
+        assert!(
+            audit_xml_bytes(many_attrs_dup_ns.as_bytes())
+                .error
+                .starts_with("xml-invalid:")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
