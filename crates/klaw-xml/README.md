@@ -21,9 +21,20 @@ cargo test --release -j 2
 
 ```bash
 target/release/klaw-xml parse [--ctx] [--strict] [--doc KIND] [--part K/N] [--jobs N] [--allow-errors] [--list FILE|-] FILE...
+target/release/klaw-xml emit-ast [--corpus KIND] [--ctx] [--strict] [--doc KIND] [--part K/N] [--as-of YYYY-MM-DD] [--jobs N] [--allow-errors] [--list FILE|-] --out FILE|- FILE...
+target/release/klaw-xml verify-ast FILE|-
 ```
 
-- 파일마다 한 줄(JSONL): `{"file": <받은 경로>, "law": <dict 또는 null>, "err": <문자열 또는 null>}`.
+- `parse`: 파일마다 한 줄(JSONL): `{"file": <받은 경로>, "law": <dict 또는 null>, "err": <문자열 또는 null>}`.
+- `emit-ast`: `klaw-spec@v0.1.0` 정규 `klaw.spec.v1.ast` 스트림(`StreamHeader` + `AstUnit` + `ScopeEnvelope`)을 보존 등식(`input == ok + failed + skipped`) 검증 후 배타적 임시 파일 원자 교체(`--out -`는 표준 출력)로 방출합니다.
+- `verify-ast`: `klaw.spec.v1.ast` 스트림(`-`는 표준 입력)의 헤더·행 수·좌표·봉투·빈 줄 부재를 엄격 검증합니다.
+- `emit-ast` 좌표·날짜 경계: 중복 `UnitCoord`는 방출·검증 양쪽에서 거부합니다. `ArtCode`는 자유 문자열이라
+  섹션(`구조문:1`)·조약 부속서(`부속서1:제1조`)·중복 조문 접미어(`제1조#2`)·별표(`별표:1000`) 표기를 그대로 수용합니다.
+  부칙 본문은 조문이 있어도 `부칙` 좌표 단위로 함께 방출하고(`--ctx`에서는 빈 본문 골격), `--ctx` 직속 호 조문은 루트 골격 단위를 냅니다.
+- `--as-of`가 있으면 기준일이 생애주기를 정합니다(구판도 유효 구간 안에서는 `live`, 시행예정도 시작일 이후 `live`, 삭제는 항상 `deleted`).
+  날짜 입력은 `YYYYMMDD`(전각 포함)·`YYYYMMDDHHMMSS`·`YYYY-MM-DD`·`YYYY-MM-DD[ T]HH:MM:SS[.소수초][Z|±HH:MM|±HHMM]`(전각 ISO 포함, 오프셋 상한 `±14:00`)를 받으며,
+  시간대 오프셋은 범위만 검증하고 날짜는 표기 그대로 씁니다. 시행일 후보 중 첫 비어 있지 않은 값이 손상됐으면 다음 후보로
+  침묵 폴백하지 않고 오류로 실패합니다.
 - `--ctx` = `is_ctx=True`, `--part K/N` = `part=(K, N)`.
 - 출력 순서는 입력 순서와 같습니다. rayon 으로 파일 단위 병렬, 256개씩 창으로 나눠 읽고 바로 내보내므로
   말뭉치 전체를 들고 있지 않습니다.
