@@ -695,9 +695,12 @@ fn one_file(
 }
 
 #[cfg(test)]
+#[path = "../../buildsig.rs"]
+mod buildsig_for_test;
+
+#[cfg(test)]
 mod cache_sig_tests {
-    #[path = "../../../buildsig.rs"]
-    mod buildsig;
+    use super::buildsig_for_test as buildsig;
 
     #[test]
     fn inv10_code_sem_hash_env_format() {
