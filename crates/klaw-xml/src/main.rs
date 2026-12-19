@@ -24,7 +24,7 @@ const MAX_JOBS: usize = 1024;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  klaw-xml parse [--ctx] [--strict] [--doc KIND] [--part K/N] [--jobs N] [--allow-errors] [--list FILE] FILE...\n  klaw-xml emit-ast [--corpus KIND] [--ctx] [--strict] [--doc KIND] [--part K/N] [--as-of YYYY-MM-DD] [--jobs N] [--allow-errors] [--list FILE] --out FILE|- FILE...\n  klaw-xml verify-ast FILE|-"
+        "usage:\n  klaw-xml --cache-sig\n  klaw-xml parse [--ctx] [--strict] [--doc KIND] [--part K/N] [--jobs N] [--allow-errors] [--list FILE] FILE...\n  klaw-xml emit-ast [--corpus KIND] [--ctx] [--strict] [--doc KIND] [--part K/N] [--as-of YYYY-MM-DD] [--jobs N] [--allow-errors] [--list FILE] --out FILE|- FILE...\n  klaw-xml verify-ast FILE|-"
     );
     std::process::exit(2);
 }
@@ -88,6 +88,15 @@ fn main() {
     let mut args = std::env::args_os().skip(1);
     let cmd = args.next().and_then(|a| a.into_string().ok());
     match cmd.as_deref() {
+        Some("--cache-sig") => {
+            if args.next().is_some() {
+                usage_msg("--cache-sig takes no extra arguments");
+            }
+            println!(
+                "{{\"schema\":1,\"bin\":\"klaw-xml\",\"code_sem_hash\":\"{}\"}}",
+                env!("KLAW_XML_CODE_SEM_HASH")
+            );
+        }
         Some("parse") => cmd_parse(args),
         Some("emit-ast") => cmd_emit_ast(args),
         Some("verify-ast") => cmd_verify_ast(args),
@@ -686,4 +695,125 @@ fn one_file(
         repairs: (!repairs.is_empty()).then_some(repairs),
     };
     (encode_parse_row(&row), failed)
+}
+
+#[cfg(test)]
+#[path = "../../buildsig.rs"]
+mod buildsig_for_test;
+
+#[cfg(test)]
+mod cache_sig_tests {
+    use super::buildsig_for_test as buildsig;
+
+    #[test]
+    fn inv10_code_sem_hash_env_format() {
+        let h = env!("KLAW_XML_CODE_SEM_HASH");
+        assert!(h.starts_with("KLW_CODE_"), "unexpected prefix: {h}");
+        assert_eq!(h.len(), "KLW_CODE_".len() + 32, "unexpected length: {h}");
+    }
+
+    #[test]
+    fn inv10_normalized_token_hash_positive_and_negative() {
+        let base = r###"
+pub fn parse_tag(s: &str) -> &str {
+    // original comment
+    let raw = r#"<law attr="1">ok</law>"#;
+    let _ = raw;
+    s
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t1() { assert_eq!(1, 1); }
+}
+"###;
+
+        // 음성 대조: 주석 추가, 공백/개행 변경, #[cfg(test)] 블록 수정은 해시 불변
+        let cosmetic = r###"
+/* block /* nested */ comment */
+pub   fn   parse_tag ( s : &str ) -> &str {
+    // different comment
+    let raw = r#"<law attr="1">ok</law>"#;
+    let _ = raw;
+
+    s
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t1() { assert_eq!(2, 2); }
+    #[test]
+    fn t2() { assert_eq!(3, 3); }
+}
+"###;
+        let h_base = buildsig::hash_normalized_str(base);
+        let h_cosmetic = buildsig::hash_normalized_str(cosmetic);
+        assert_eq!(h_base, h_cosmetic, "comment/ws/cfg(test) must not alter code_sem_hash");
+
+        // 양성 대조 1: 실행 코드 토큰 변경
+        let token_changed = base.replace("let _ = raw;", "let _ = s;");
+        assert_ne!(
+            h_base,
+            buildsig::hash_normalized_str(&token_changed),
+            "code token change must alter code_sem_hash"
+        );
+
+        // 양성 대조 2: 원시 문자열(r#"..."#) 리터럴 1글자 변경
+        let raw_changed = base.replace("ok</law>", "oK</law>");
+        assert_ne!(
+            h_base,
+            buildsig::hash_normalized_str(&raw_changed),
+            "raw string literal change must alter code_sem_hash"
+        );
+    }
+
+    #[test]
+    fn stage0_repro_cfg_test_const_brace_and_token_boundary() {
+        // 반례 1: #[cfg(test)] 아이템 헤더 문자열 리터럴 안의 '{' 가 후속 프로덕션 코드를 삼키면 안 됨
+        let prod_v1 = r#"
+#[cfg(test)]
+const TEST_BRACE: &str = "{";
+pub fn prod_logic() -> u8 { 1 }
+"#;
+        let prod_v2 = r#"
+#[cfg(test)]
+const TEST_BRACE: &str = "{";
+pub fn prod_logic() -> u8 { 2 }
+"#;
+        assert_ne!(
+            buildsig::hash_normalized_str(prod_v1),
+            buildsig::hash_normalized_str(prod_v2),
+            "production code after #[cfg(test)] const with brace literal must alter code_sem_hash"
+        );
+
+        // 반례 2: 구두점 토큰 경계 접힘 금지 (`a && b` vs `a & &b`)
+        let tok_a = "pub fn f(a: bool, b: bool) -> bool { a && b }";
+        let tok_b = "pub fn f(a: bool, b: bool) -> bool { a & &b }";
+        assert_ne!(
+            buildsig::hash_normalized_str(tok_a),
+            buildsig::hash_normalized_str(tok_b),
+            "distinct operator token sequences (`&&` vs `& &`) must not collide"
+        );
+
+        // 추가 변이: #[cfg(test)] const 내 세미콜론·배열 타입 [u8; N]·#[cfg(all(test, unix))] 는 테스트 전용이라 불변이어야 함
+        let t_semi_1 = "#[cfg(test)] const S: &str = \";alpha\"; pub fn g() -> u8 { 7 }";
+        let t_semi_2 = "#[cfg(test)] const S: &str = \";beta\"; pub fn g() -> u8 { 7 }";
+        assert_eq!(buildsig::hash_normalized_str(t_semi_1), buildsig::hash_normalized_str(t_semi_2));
+
+        let t_arr_1 = "#[cfg(test)] type A = [u8; 3]; pub fn g() -> u8 { 7 }";
+        let t_arr_2 = "#[cfg(test)] type A = [u8; 4]; pub fn g() -> u8 { 7 }";
+        assert_eq!(buildsig::hash_normalized_str(t_arr_1), buildsig::hash_normalized_str(t_arr_2));
+
+        let t_all_1 = "#[cfg(all(test, unix))] mod ut { fn x() { let _ = 1; } } pub fn g() -> u8 { 7 }";
+        let t_all_2 = "#[cfg(all(test, unix))] mod ut { fn x() { let _ = 2; } } pub fn g() -> u8 { 7 }";
+        assert_eq!(buildsig::hash_normalized_str(t_all_1), buildsig::hash_normalized_str(t_all_2));
+
+        // 추가 변이: 비어 있거나 없는 src 디렉터리는 침묵 통과 대신 패닉해야 함
+        let empty_crate = std::env::temp_dir().join(format!("klaw_xml_empty_crate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty_crate);
+        std::fs::create_dir_all(empty_crate.join("src")).unwrap();
+        let panic_res = std::panic::catch_unwind(|| buildsig::compute_crate_code_sem_hash(&empty_crate));
+        let _ = std::fs::remove_dir_all(&empty_crate);
+        assert!(panic_res.is_err(), "empty src/ directory must panic in buildsig");
+    }
 }

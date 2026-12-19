@@ -8,6 +8,7 @@
 
 mod json;
 mod scan;
+mod snap_manifest;
 
 use json::J;
 use rayon::prelude::*;
@@ -2785,6 +2786,70 @@ fn peek_cli_out_and_snap(args: &[std::ffi::OsString]) -> (Option<PathBuf>, Optio
 fn main() {
     // 비UTF-8 경로 인자에서 패닉하지 않도록 OsString으로 받는다.
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.first().map(|s| s.as_bytes()) == Some(b"--cache-sig".as_slice()) {
+        if args.len() != 1 {
+            die("--cache-sig 는 추가 인자를 받지 않습니다");
+        }
+        println!(
+            "{{\"schema\":1,\"bin\":\"klaw-audit\",\"code_sem_hash\":\"{}\"}}",
+            env!("KLAW_AUDIT_CODE_SEM_HASH")
+        );
+        return;
+    }
+    if matches!(
+        args.first().map(|s| s.as_bytes()),
+        Some(b"seal-manifest") | Some(b"verify-manifest")
+    ) {
+        let mode = args[0].as_bytes();
+        let mut snap: Option<PathBuf> = None;
+        let mut file_arg: Option<PathBuf> = None;
+        let mut i = 1usize;
+        while i < args.len() {
+            let k = args[i].as_bytes();
+            if k == b"--snap" && i + 1 < args.len() {
+                if snap.is_some() {
+                    die("--snap 중복");
+                }
+                snap = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            } else if (k == b"--out" || k == b"--manifest") && i + 1 < args.len() {
+                if file_arg.is_some() {
+                    die("--out/--manifest 중복");
+                }
+                file_arg = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            } else {
+                die(&format!("알 수 없는 인자: {}", args[i].to_string_lossy()));
+            }
+        }
+        let snap = snap.unwrap_or_else(|| die("--snap 이 필요합니다"));
+        let manifest_path =
+            file_arg.unwrap_or_else(|| snap.join(snap_manifest::DEFAULT_MANIFEST_NAME));
+        if mode == b"seal-manifest" {
+            match snap_manifest::write_snap_manifest(&snap, &manifest_path) {
+                Ok(root) => {
+                    let m_json = J::Str(manifest_path.display().to_string()).compact();
+                    println!("{{\"schema\":1,\"root\":\"{root}\",\"manifest\":{m_json}}}");
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("klaw-audit seal-manifest: {e}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            match snap_manifest::verify_snap_manifest(&snap, &manifest_path) {
+                Ok((root, count)) => {
+                    println!("MANIFEST_OK root={root} count={count}");
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("klaw-audit verify-manifest: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
     if args.first().map(|s| s.as_bytes()) == Some(b"scan".as_slice()) {
         let files: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
         std::process::exit(cmd_scan(&files));
