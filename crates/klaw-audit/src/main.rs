@@ -1609,7 +1609,6 @@ fn run_snapshot_audit(
         let manifest = load("manifest.jsonl", false);
         let catalog_n = catalog.as_ref().map(|v| v.count).unwrap_or(0);
         let unavailable_n = unavailable.as_ref().map(|v| v.count).unwrap_or(0);
-        let manifest_n = manifest.as_ref().map(|v| v.count).unwrap_or(0);
 
         // 본문 파일 줄기(serial) 집합
         let mut body_ids: BTreeMap<String, u64> = BTreeMap::new();
