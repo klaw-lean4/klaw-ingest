@@ -1109,3 +1109,146 @@ fn bill_fixture_conservation_accounts_skipped_failed_ok_and_rejects_vacuous_cli_
     let _ = std::fs::remove_file(&empty_file);
     let _ = std::fs::remove_file(&broken_file);
 }
+
+#[test]
+fn insert_non_colliding_own_heading_with_addendum_keyword_title_is_preserved() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+
+    // Positive: under 부칙 제2조 (`next` = 제3조 / 제2조의2), inserting 제5조(적용례) and
+    // inline 제6조(유효기간) keeps their own headings and bodies; Negative: real 부칙 제3조(경과조치)
+    // still terminates the block without being swallowed.
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제2조(다른 법률의 개정)
+① 「전자정부법」 일부를 다음과 같이 개정한다.
+제5조를 다음과 같이 신설한다.
+제5조(적용례) 이 조는 2026년 1월 1일 이후 신고분부터 적용한다.
+제6조를 다음과 같이 신설한다. 제6조(유효기간) 이 조는 2029년 12월 31일까지 효력을 가진다.
+제3조(경과조치) 이 법 시행 당시 종전의 예에 따른다.
+";
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    assert_eq!(cross.len(), 1, "{cross:?}");
+    assert_eq!(cross[0].operations.len(), 2, "{:?}", cross[0].operations);
+    assert!(matches!(
+        &cross[0].operations[0],
+        PartialAmendOp::InsertUnit { target, text }
+            if target.1 == "제5조"
+                && text.contains("제5조(적용례) 이 조는 2026년 1월 1일 이후 신고분부터 적용한다.")
+    ));
+    assert!(matches!(
+        &cross[0].operations[1],
+        PartialAmendOp::InsertUnit { target, text }
+            if target.1 == "제6조"
+                && text.contains("제6조(유효기간) 이 조는 2029년 12월 31일까지 효력을 가진다.")
+                && !text.contains("경과조치")
+    ));
+}
+
+#[test]
+fn same_line_abolition_before_target_amendment_and_directive_splits_in_order() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+
+    // Positive: `폐지한다.` precedes `개정한다.` + directive on a single line; both blocks and
+    // their clean statute names must be preserved in order.
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제2조(다른 법률의 개정 및 폐지) ① 「구 주민등록법」은 폐지한다. ② 「전자정부법」 일부를 다음과 같이 개정한다. 제10조제1항을 삭제한다.
+";
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    assert_eq!(cross.len(), 2, "{cross:?}");
+    assert_eq!(cross[0].target_statute, "구 주민등록법");
+    assert!(matches!(
+        &cross[0].operations[0],
+        PartialAmendOp::TransitionalCondition { condition_text, .. }
+            if condition_text.contains("폐지한다")
+    ));
+    assert_eq!(cross[1].target_statute, "전자정부법");
+    assert_eq!(cross[1].operations.len(), 1);
+    assert!(matches!(
+        &cross[1].operations[0],
+        PartialAmendOp::DeleteUnit { target } if target.1 == "제10조" && target.2 == Some(1)
+    ));
+}
+
+#[test]
+fn abolish_accepts_jongjeon_and_outer_gu_strips_promulgation_parens_and_splits_attached_gwa_wa() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제2조(다른 법률의 폐지)
+① 종전의 「전자정부법」은 폐지한다.
+② 종전의 주민등록법은 폐지한다.
+③ 이 법 시행 전의 「행정절차법」은 폐지한다.
+④ 구 「정보통신망법」은 폐지한다.
+⑤ 구 전자정부법(법률 제123호)과 구 주민등록법(법률 제456호)은 폐지한다.
+⑥ 구 서울특별시 조례와 구 부산광역시 조례는 폐지한다.
+⑦ 자본시장과 금융투자업에 관한 법률은 폐지한다.
+종전의 규정은 폐지한다.
+「전자정부법」에 따른 「정보화위원회」는 폐지한다.
+";
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    let targets: Vec<&str> = cross.iter().map(|c| c.target_statute.as_str()).collect();
+    assert_eq!(
+        targets,
+        vec![
+            "전자정부법",
+            "종전의 주민등록법",
+            "행정절차법",
+            "구 정보통신망법",
+            "구 전자정부법",
+            "구 주민등록법",
+            "구 서울특별시 조례",
+            "구 부산광역시 조례",
+            "자본시장과 금융투자업에 관한 법률",
+        ],
+        "unexpected abolition statute list: {cross:?}"
+    );
+}
+
+#[test]
+fn effective_date_resumes_main_clause_after_comma_joined_leading_proviso() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+
+    // Positive: single sentence where `다만, …부터 시행하고, 이 법은 …부터 시행한다.` joins
+    // proviso and main clause with a comma rather than a period.
+    let comma_joined = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 다만, 제5조는 2027년 1월 1일부터 시행하고, 이 법은 2026년 9월 1일부터 시행한다.
+제2조(다른 법률의 개정) ① 전자정부법 일부를 다음과 같이 개정한다.
+제10조제2항 중 \"종전\"을 \"통합\"으로 한다.
+";
+    let cross = parse_addendum_cross_statute_amendments(&doc, comma_joined, default_eff);
+    assert_eq!(cross.len(), 1);
+    assert_eq!(
+        cross[0].effective_date,
+        CalendarDate::new(2026, 9, 1).unwrap(),
+        "comma-joined main effective date after leading 다만 was lost"
+    );
+
+    // Negative control: two comma-joined proviso clauses without `이 법은 …` must still be skipped.
+    let multi_proviso_only = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 다만, 제5조는 2027년 1월 1일부터 시행하고, 제6조는 2027년 3월 1일부터 시행한다. 이 법은 2026년 11월 1일부터 시행한다.
+제2조(다른 법률의 개정) ① 전자정부법 일부를 다음과 같이 개정한다.
+제10조제2항 중 \"종전\"을 \"통합\"으로 한다.
+";
+    let cross_neg =
+        parse_addendum_cross_statute_amendments(&doc, multi_proviso_only, default_eff);
+    assert_eq!(
+        cross_neg[0].effective_date,
+        CalendarDate::new(2026, 11, 1).unwrap()
+    );
+}

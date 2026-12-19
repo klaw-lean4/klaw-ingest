@@ -185,12 +185,12 @@ fn cross_statute_header_re() -> &'static Regex {
 /// Target clause of a `다른 법률의 개정` block. Real bills and statutes write the amended
 /// statute either quoted (`「전자정부법」 일부를 다음과 같이 개정한다.`) or, more commonly, unquoted
 /// (`① 전자정부법 일부를 다음과 같이 개정한다.`), sometimes with a `법률 제N호` prefix.
-/// Capture group 1 is the quoted name, group 2 the unquoted name.
+/// Capture group 1 is the quoted name, group 2 the unquoted name (excluding quotes and sentence dots).
 fn cross_statute_target_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"^(?:[①-⑳]\s*|(?:\d+|[가-하])\.\s+|\(\d+\)\s*)?(?:(?:법률|대통령령|총리령|[가-힣]+부령)\s*제\d+호\s*)?(?:「\s*([^」]+?)\s*」|(.+?))\s*일부를\s*다음과\s*같이\s*개정한다\.?$",
+            r#"^(?:[①-⑳]\s*|(?:\d+|[가-하])\.\s+|\(\d+\)\s*)?(?:(?:법률|대통령령|총리령|[가-힣]+부령)\s*제\d+호\s*)?(?:「\s*([^」]+?)\s*」|([^「」"“”.]+?))\s*일부를\s*다음과\s*같이\s*개정한다\.?$"#,
         )
         .unwrap()
     })
@@ -198,10 +198,16 @@ fn cross_statute_target_re() -> &'static Regex {
 
 /// Extracts the statute name captured by `cross_statute_target_re`.
 fn cross_statute_target_name(caps: &regex::Captures<'_>) -> Option<String> {
-    caps.get(1)
-        .or_else(|| caps.get(2))
-        .map(|m| m.as_str().trim().to_string())
-        .filter(|s| !s.is_empty())
+    if let Some(m) = caps.get(1) {
+        let s = strip_trailing_promulgation_paren(m.as_str().trim()).trim();
+        return (!s.is_empty()).then(|| s.to_string());
+    }
+    let raw = caps.get(2)?.as_str().trim();
+    if raw.is_empty() || raw.contains("폐지한다") || raw.contains("개정한다") {
+        return None;
+    }
+    let s = strip_trailing_promulgation_paren(raw).trim();
+    (!s.is_empty()).then(|| s.to_string())
 }
 
 fn is_addendum_start(line: &str) -> bool {
@@ -248,28 +254,45 @@ fn has_statute_suffix(name: &str, allow_gyujeong: bool) -> bool {
     suffixes.iter().any(|suf| base.ends_with(suf))
 }
 
+fn is_non_statute_compound_before_attached_conj(base: &str) -> bool {
+    [
+        "방법", "기법", "요법", "화법", "문법", "항법", "요령", "발령", "수령", "연령",
+    ]
+    .iter()
+    .any(|w| base.ends_with(w))
+}
+
 fn clean_unquoted_statute_name(raw: &str) -> Option<String> {
+    static ERA_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
     static PROM_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
     static ALLOWED_CHARS_RE: OnceLock<Regex> = OnceLock::new();
+
+    let era_re = ERA_PREFIX_RE.get_or_init(|| {
+        Regex::new(r"^이\s*법\s*시행\s*(?:당시\s*)?(?:종전의|전의)\s+").unwrap()
+    });
     let prom_re = PROM_PREFIX_RE.get_or_init(|| {
         Regex::new(r"^(?:법률|대통령령|총리령|[가-힣]+부령)\s*제\d+호\s+").unwrap()
     });
     let chars_re =
         ALLOWED_CHARS_RE.get_or_init(|| Regex::new(r"^[가-힣A-Za-z0-9ㆍ·\s()]+$").unwrap());
 
-    let trimmed = raw.trim();
-    let without_prom = if let Some(m) = prom_re.find(trimmed) {
-        trimmed[m.end()..].trim()
-    } else {
-        trimmed
-    };
-    if without_prom.is_empty() || !chars_re.is_match(without_prom) {
+    let mut cur = raw.trim();
+    if let Some(m) = era_re.find(cur) {
+        cur = cur[m.end()..].trim();
+    }
+    if let Some(m) = prom_re.find(cur) {
+        cur = cur[m.end()..].trim();
+    }
+    if let Some(m) = era_re.find(cur) {
+        cur = cur[m.end()..].trim();
+    }
+    if cur.is_empty() || !chars_re.is_match(cur) {
         return None;
     }
-    if !has_statute_suffix(without_prom, false) {
+    if !has_statute_suffix(cur, false) {
         return None;
     }
-    let base = strip_trailing_promulgation_paren(without_prom);
+    let base = strip_trailing_promulgation_paren(cur).trim();
     if base.chars().count() < 2 {
         return None;
     }
@@ -281,11 +304,27 @@ fn clean_unquoted_statute_name(raw: &str) -> Option<String> {
             | "명령"
             | "규칙"
             | "조례"
+            | "영"
             | "시행령"
             | "시행규칙"
             | "구 법"
             | "구 법률"
             | "구 법령"
+            | "구 명령"
+            | "구 규칙"
+            | "구 조례"
+            | "구 영"
+            | "구 시행령"
+            | "구 시행규칙"
+            | "종전의 법"
+            | "종전의 법률"
+            | "종전의 법령"
+            | "종전의 명령"
+            | "종전의 규칙"
+            | "종전의 조례"
+            | "종전의 영"
+            | "종전의 시행령"
+            | "종전의 시행규칙"
     ) {
         return None;
     }
@@ -294,7 +333,6 @@ fn clean_unquoted_statute_name(raw: &str) -> Option<String> {
         "그 ",
         "같은 ",
         "해당 ",
-        "종전의 ",
         "관련 ",
         "다른 ",
         "모든 ",
@@ -304,16 +342,17 @@ fn clean_unquoted_statute_name(raw: &str) -> Option<String> {
             return None;
         }
     }
-    Some(without_prom.to_string())
+    Some(base.to_string())
 }
 
 /// Statute names of a whole-statute abolition line (`…은/는/을/를 폐지한다.`).
 ///
 /// Validates full subject structure so body sentences such as
 /// `「전자정부법」에 따른 「정보화위원회」는 폐지한다.` or `이 사업을 폐지한다.` are rejected,
-/// while splitting both quoted (`「A법」 및 「B법」은 폐지한다.`) and unquoted
-/// (`구 전자정부법 및 구 주민등록법은 폐지한다.`) multi-statute abolition clauses without
-/// breaking single titles containing `및` (`정보통신망 이용촉진 및 정보보호 등에 관한 법률`).
+/// while supporting `종전의`/`이 법 시행 전의`/`구` qualifiers, stripping trailing
+/// `(법률 제N호)` promulgation annotations, and splitting both quoted and unquoted
+/// (`및`, `,`, `ㆍ`, and attached `과`/`와`) multi-statute abolition lists without breaking
+/// single titles containing `및`, `과`, or `ㆍ`.
 fn cross_statute_abolish_names(line: &str) -> Vec<String> {
     static QUOTED_ITEM_RE: OnceLock<Regex> = OnceLock::new();
     static CONJ_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
@@ -321,14 +360,14 @@ fn cross_statute_abolish_names(line: &str) -> Vec<String> {
 
     let quoted_item = QUOTED_ITEM_RE.get_or_init(|| {
         Regex::new(
-            r"^(?:(?:법률|대통령령|총리령|[가-힣]+부령)\s*제\d+호\s*)?(?:구\s+)?「\s*([^」]+?)\s*」(?:\s*\(\s*(?:법률|대통령령|총리령|[가-힣]+부령)\s*제\d+호\s*\))?",
+            r"^(?:(?:법률|대통령령|총리령|[가-힣]+부령)\s*제\d+호\s*)?(?:(구)\s+|(?:이\s*법\s*시행\s*(?:당시\s*)?)?(?:종전의|전의)\s+)?(?:(?:법률|대통령령|총리령|[가-힣]+부령)\s*제\d+호\s*)?「\s*([^」]+?)\s*」(?:\s*\(\s*(?:법률|대통령령|총리령|[가-힣]+부령)\s*제\d+호\s*\))?",
         )
         .unwrap()
     });
     let conj_prefix = CONJ_PREFIX_RE
         .get_or_init(|| Regex::new(r"^(?:,\s*(?:및\s*)?|(?:및|과|와)\s+|[ㆍ·]\s*)").unwrap());
     let unquoted_sep = UNQUOTED_SEP_RE.get_or_init(|| {
-        Regex::new(r"(?:\s*,\s*(?:및\s+)?|\s+(?:및|과|와)\s+|\s*[ㆍ·]\s*)").unwrap()
+        Regex::new(r"(?:\s*,\s*(?:및\s+)?|\s+및\s+|\s*(?:과|와)\s+|\s*[ㆍ·]\s*)").unwrap()
     });
 
     let trimmed = line.trim();
@@ -358,11 +397,16 @@ fn cross_statute_abolish_names(line: &str) -> Vec<String> {
                 return Vec::new();
             };
             let m = caps.get(0).unwrap();
-            let inner = caps[1].trim();
-            if inner.is_empty() || !has_statute_suffix(inner, true) {
+            let clean_inner = strip_trailing_promulgation_paren(caps[2].trim()).trim();
+            if clean_inner.is_empty() || !has_statute_suffix(clean_inner, true) {
                 return Vec::new();
             }
-            names.push(inner.to_string());
+            let normalized = if caps.get(1).is_some() && !clean_inner.starts_with("구 ") {
+                format!("구 {clean_inner}")
+            } else {
+                clean_inner.to_string()
+            };
+            names.push(normalized);
             rem = rem[m.end()..].trim_start();
             if rem.is_empty() {
                 return names;
@@ -398,7 +442,13 @@ fn cross_statute_abolish_names(line: &str) -> Vec<String> {
     let mut seg_start = 0usize;
     for sep in unquoted_sep.find_iter(subject) {
         let candidate = subject[seg_start..sep.start()].trim();
+        let sep_str = sep.as_str().trim();
+        let is_attached_gwa_wa =
+            (sep_str == "과" || sep_str == "와") && !sep.as_str().starts_with(char::is_whitespace);
         if let Some(valid) = clean_unquoted_statute_name(candidate) {
+            if is_attached_gwa_wa && is_non_statute_compound_before_attached_conj(&valid) {
+                continue;
+            }
             names.push(valid);
             seg_start = sep.end();
         }
@@ -449,6 +499,27 @@ fn target_statute_doc(base_doc: &DocUid, statute_name: &str, eff_date: CalendarD
     }
 }
 
+/// Finds the earliest end offset of a valid `…개정한다.` or `…폐지한다.` clause at the start of
+/// `trimmed` when followed by non-empty trailing content on the same line.
+fn find_earliest_target_or_abolish_split(trimmed: &str) -> Option<usize> {
+    let mut earliest: Option<usize> = None;
+    for marker in ["개정한다.", "폐지한다."] {
+        let mut search_from = 0usize;
+        while let Some(rel_pos) = trimmed[search_from..].find(marker) {
+            let end = search_from + rel_pos + marker.len();
+            if !trimmed[end..].trim().is_empty()
+                && (cross_statute_target_re().is_match(&trimmed[..end])
+                    || !cross_statute_abolish_names(&trimmed[..end]).is_empty())
+            {
+                earliest = Some(earliest.map_or(end, |prev| prev.min(end)));
+                break;
+            }
+            search_from = end;
+        }
+    }
+    earliest
+}
+
 fn starts_with_compound_boundary(s: &str) -> bool {
     let trimmed = s.trim_start();
     if trimmed.is_empty() {
@@ -457,26 +528,16 @@ fn starts_with_compound_boundary(s: &str) -> bool {
     if starts_with_directive(trimmed)
         || is_addendum_start(trimmed)
         || cross_statute_header_re().is_match(trimmed)
+        || find_earliest_target_or_abolish_split(trimmed).is_some()
     {
         return true;
-    }
-    for marker in ["개정한다.", "폐지한다."] {
-        if let Some(pos) = trimmed.find(marker) {
-            let end = pos + marker.len();
-            if cross_statute_target_re().is_match(&trimmed[..end])
-                || !cross_statute_abolish_names(&trimmed[..end]).is_empty()
-            {
-                return true;
-            }
-        }
     }
     cross_statute_target_re().is_match(trimmed)
         || !cross_statute_abolish_names(trimmed).is_empty()
 }
 
 /// Split same-line compounds so no segment is silently dropped:
-/// header + target + multiple directives (numbered or unnumbered, including `신설한다.`)
-/// become individual lines.
+/// header + target/abolition (earliest marker first) + multiple directives become individual lines.
 fn expand_compound_lines(body: &str) -> Vec<String> {
     fn split_once(line: &str) -> Option<(String, String)> {
         let trimmed = line.trim();
@@ -487,17 +548,8 @@ fn expand_compound_lines(body: &str) -> Vec<String> {
                 return Some((trimmed[..m.end()].to_string(), rest.to_string()));
             }
         }
-        for marker in ["개정한다.", "폐지한다."] {
-            if let Some(pos) = trimmed.find(marker) {
-                let end = pos + marker.len();
-                let rest = trimmed[end..].trim();
-                if !rest.is_empty()
-                    && (cross_statute_target_re().is_match(&trimmed[..end])
-                        || !cross_statute_abolish_names(&trimmed[..end]).is_empty())
-                {
-                    return Some((trimmed[..end].to_string(), rest.to_string()));
-                }
-            }
+        if let Some(end) = find_earliest_target_or_abolish_split(trimmed) {
+            return Some((trimmed[..end].to_string(), trimmed[end..].trim().to_string()));
         }
         // Multiple directives on one line (including `1. … 2. …`, `① … ② …`, and
         // `…신설한다. …삭제한다.`): split after a directive terminator at the start
@@ -569,19 +621,35 @@ fn expand_compound_lines(body: &str) -> Vec<String> {
     out
 }
 
-/// Extracts the primary effective date from a `시행일` clause while skipping `다만` proviso
-/// sentences regardless of whether the proviso appears before or after the main sentence.
+/// Extracts the primary effective date from a `시행일` clause while skipping `다만` provisos
+/// whether they appear as a separate sentence or as a leading comma-joined clause
+/// (`다만, 제5조는 …부터 시행하고, 이 법은 …부터 시행한다.`).
 fn extract_main_effective_date(text: &str, require_sihaeng_verb: bool) -> Option<CalendarDate> {
+    static PROVISO_MAIN_RESUME_RE: OnceLock<Regex> = OnceLock::new();
+    let resume_re = PROVISO_MAIN_RESUME_RE.get_or_init(|| {
+        Regex::new(
+            r"(?:하고|하며|하되|하나),?\s*(이\s*(?:법률|법령|법|영|대통령령|총리령|부령|조례|규칙)(?:은|는)\s*.*)$",
+        )
+        .unwrap()
+    });
+
     for raw_sent in text.split('.') {
         let trimmed = raw_sent.trim();
         if trimmed.is_empty() {
             continue;
         }
         let sent = trimmed[directive_prefix_len(trimmed)..].trim();
-        if sent.is_empty() || sent.starts_with("다만") {
+        if sent.is_empty() {
             continue;
         }
-        let main_clause = sent.split("다만").next().unwrap_or(sent).trim();
+        let main_clause = if sent.starts_with("다만") {
+            let Some(caps) = resume_re.captures(sent) else {
+                continue;
+            };
+            caps.get(1).unwrap().as_str().trim()
+        } else {
+            sent.split("다만").next().unwrap_or(sent).trim()
+        };
         if main_clause.is_empty() {
             continue;
         }
@@ -734,21 +802,21 @@ fn parse_directive_at(
                 && addendum_article_re().captures(next_trimmed).is_some_and(|caps| {
                     let article = caps[1].trim();
                     let title = caps[2].trim();
+                    let collides_with_next_addendum =
+                        next_addendum_articles.iter().any(|a| a == article);
                     if target_is_whole_article
                         && !seen_own_heading
                         && inserted.is_empty()
                         && article == target.1
-                        && !is_addendum_provision_title(title)
+                        && (!collides_with_next_addendum || !is_addendum_provision_title(title))
                     {
-                        // Only the first heading of an inserted whole article (`제3조(신고) …`,
-                        // `제5조(다른 법률과의 관계) …`) belongs to its body; a subsequent
-                        // heading with the same number (e.g. `제3조(경과조치)` or
-                        // `제3조(준비행위)`) is checked as an addendum boundary.
+                        // Non-colliding own headings (`제5조(적용례)` inside 부칙 제2조) are kept
+                        // regardless of title keywords; colliding numbers (`제3조` inside 부칙
+                        // 제2조) keep `제3조(신고)` once while terminating on `제3조(경과조치)`.
                         is_own_heading = true;
                         return false;
                     }
-                    next_addendum_articles.iter().any(|a| a == article)
-                        || is_addendum_provision_title(title)
+                    collides_with_next_addendum || is_addendum_provision_title(title)
                 });
             if next_trimmed.is_empty()
                 || is_addendum_start(next_trimmed)
