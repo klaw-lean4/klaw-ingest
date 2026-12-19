@@ -1,21 +1,22 @@
 //! klaw-xml CLI:
 //!   - `klaw-xml parse [--ctx] [--strict] [--doc KIND] [--part K/N] [--jobs N] [--allow-errors] [--list FILE] FILE...`
-//!   - `klaw-xml emit-ast [--corpus KIND] [--ctx] [--strict] [--doc KIND] [--jobs N] [--allow-errors] [--list FILE] --out FILE FILE...`
-//!   - `klaw-xml verify-ast FILE`
+//!   - `klaw-xml emit-ast [--corpus KIND] [--ctx] [--strict] [--doc KIND] [--part K/N] [--as-of YYYY-MM-DD] [--jobs N] [--allow-errors] [--list FILE] --out FILE|- FILE...`
+//!   - `klaw-xml verify-ast FILE|-`
 //!
 //! `parse` 모드는 기존 파이프라인 호환성을 위해 파일마다 한 줄 JSON(`ParseRow`)을 `serde::Serialize`로 방출한다.
 //! `emit-ast` / `verify-ast` 모드는 `klaw-spec@v0.1.0` 정규 `klaw.spec.v1.ast` 스트림을 원자적으로 방출·검증한다.
 
-use klaw_spec::{AstUnit, Conservation, CorpusKind};
+use klaw_spec::{AstUnit, CalendarDate, Conservation, CorpusKind};
 use klaw_xml::ast_v1::{
-    emit_ast_v1_stream, law_to_ast_v1, parse_corpus_kind, verify_ast_v1_stream,
+    emit_ast_v1_stream, law_to_ast_v1_with_as_of, parse_corpus_kind, verify_ast_v1_reader,
+    verify_ast_v1_stream, write_ast_v1_writer,
 };
 use klaw_xml::kdocs::parse_doc_xml_report;
 use klaw_xml::{kdocs, parse_law_xml_report, write_py_json, Law, Repairs};
 use rayon::prelude::*;
 use serde::Serialize;
-use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
 
 const WINDOW: usize = 256;
 /// 스레드 수 상한. 이보다 크면 실수(또는 장난)로 보고 거부한다.
@@ -23,7 +24,7 @@ const MAX_JOBS: usize = 1024;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  klaw-xml parse [--ctx] [--strict] [--doc KIND] [--part K/N] [--jobs N] [--allow-errors] [--list FILE] FILE...\n  klaw-xml emit-ast [--corpus KIND] [--ctx] [--strict] [--doc KIND] [--jobs N] [--allow-errors] [--list FILE] --out FILE FILE...\n  klaw-xml verify-ast FILE"
+        "usage:\n  klaw-xml parse [--ctx] [--strict] [--doc KIND] [--part K/N] [--jobs N] [--allow-errors] [--list FILE] FILE...\n  klaw-xml emit-ast [--corpus KIND] [--ctx] [--strict] [--doc KIND] [--part K/N] [--as-of YYYY-MM-DD] [--jobs N] [--allow-errors] [--list FILE] --out FILE|- FILE...\n  klaw-xml verify-ast FILE|-"
     );
     std::process::exit(2);
 }
@@ -53,6 +54,34 @@ fn encode_parse_row(row: &ParseRow<'_>) -> String {
     write_py_json(&mut s, row);
     s.push('\n');
     s
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if x.dev() == y.dev() && x.ino() == y.ino() {
+                return true;
+            }
+        }
+    }
+    if let (Ok(x), Ok(y)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return x == y;
+    }
+    normalize_path(a) == normalize_path(b)
+}
+
+fn normalize_path(p: &Path) -> PathBuf {
+    let parent = match p.parent() {
+        Some(x) if !x.as_os_str().is_empty() => x,
+        _ => Path::new("."),
+    };
+    let base = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    match p.file_name() {
+        Some(f) => base.join(f),
+        None => base,
+    }
 }
 
 fn main() {
@@ -163,12 +192,12 @@ fn cmd_parse(mut args: impl Iterator<Item = std::ffi::OsString>) {
                     .and_then(|v| v.into_string().ok())
                     .unwrap_or_else(|| usage());
                 let rd: Box<dyn BufRead> = if p == "-" {
-                    Box::new(std::io::BufReader::new(std::io::stdin()))
+                    Box::new(BufReader::new(std::io::stdin()))
                 } else {
-                    Box::new(std::io::BufReader::new(
+                    Box::new(BufReader::new(
                         std::fs::File::open(&p).unwrap_or_else(|e| {
                             eprintln!("{}: {}", p, e);
-                            std::process::exit(2)
+                            std::process::exit(2);
                         }),
                     ))
                 };
@@ -202,10 +231,10 @@ fn cmd_parse(mut args: impl Iterator<Item = std::ffi::OsString>) {
         .build()
         .unwrap_or_else(|e| {
             eprintln!("klaw-xml: cannot build a thread pool: {e}");
-            std::process::exit(2)
+            std::process::exit(2);
         });
     let stdout = std::io::stdout();
-    let mut out = std::io::BufWriter::new(stdout.lock());
+    let mut out = BufWriter::new(stdout.lock());
     let mut failed = 0usize;
     for win in files.chunks(WINDOW) {
         let lines: Vec<(String, bool)> = pool.install(|| {
@@ -254,10 +283,12 @@ fn cmd_emit_ast(mut args: impl Iterator<Item = std::ffi::OsString>) {
     let mut strict = false;
     let mut ctx = false;
     let mut doc: Option<String> = None;
+    let mut part: Option<(i64, i64)> = None;
+    let mut as_of: Option<CalendarDate> = None;
     let mut corpus_hint: Option<CorpusKind> = None;
     let mut jobs: Option<usize> = None;
     let mut allow_errors = false;
-    let mut out_path: Option<PathBuf> = None;
+    let mut out_raw: Option<String> = None;
     let mut files: Vec<Input> = Vec::new();
 
     while let Some(a) = args.next() {
@@ -318,6 +349,37 @@ fn cmd_emit_ast(mut args: impl Iterator<Item = std::ffi::OsString>) {
                 }
                 doc = Some(v);
             }
+            "--part" => {
+                if part.is_some() {
+                    usage_msg("--part given twice");
+                }
+                let v = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .unwrap_or_else(|| usage());
+                let (k, n) = v.split_once('/').unwrap_or_else(|| usage());
+                let k = k.parse::<i64>().unwrap_or_else(|_| usage());
+                let n = n.parse::<i64>().unwrap_or_else(|_| usage());
+                if n <= 0 || k < 0 || k >= n {
+                    eprintln!("invalid --part {k}/{n}: expected 0 <= K < N and N > 0");
+                    std::process::exit(2);
+                }
+                part = Some((k, n));
+            }
+            "--as-of" => {
+                if as_of.is_some() {
+                    usage_msg("--as-of given twice");
+                }
+                let v = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .unwrap_or_else(|| usage());
+                let dt = CalendarDate::parse(v.trim()).unwrap_or_else(|e| {
+                    eprintln!("invalid --as-of {v}: {e}");
+                    std::process::exit(2);
+                });
+                as_of = Some(dt);
+            }
             "--jobs" => {
                 if jobs.is_some() {
                     usage_msg("--jobs given twice");
@@ -337,14 +399,17 @@ fn cmd_emit_ast(mut args: impl Iterator<Item = std::ffi::OsString>) {
                 jobs = Some(n);
             }
             "--out" => {
-                if out_path.is_some() {
+                if out_raw.is_some() {
                     usage_msg("--out given twice");
                 }
                 let v = args
                     .next()
                     .and_then(|v| v.into_string().ok())
                     .unwrap_or_else(|| usage());
-                out_path = Some(PathBuf::from(v));
+                if v.trim().is_empty() {
+                    usage_msg("--out cannot be empty");
+                }
+                out_raw = Some(v);
             }
             "--list" => {
                 let p = args
@@ -352,12 +417,12 @@ fn cmd_emit_ast(mut args: impl Iterator<Item = std::ffi::OsString>) {
                     .and_then(|v| v.into_string().ok())
                     .unwrap_or_else(|| usage());
                 let rd: Box<dyn BufRead> = if p == "-" {
-                    Box::new(std::io::BufReader::new(std::io::stdin()))
+                    Box::new(BufReader::new(std::io::stdin()))
                 } else {
-                    Box::new(std::io::BufReader::new(
+                    Box::new(BufReader::new(
                         std::fs::File::open(&p).unwrap_or_else(|e| {
                             eprintln!("{}: {}", p, e);
-                            std::process::exit(2)
+                            std::process::exit(2);
                         }),
                     ))
                 };
@@ -379,16 +444,26 @@ fn cmd_emit_ast(mut args: impl Iterator<Item = std::ffi::OsString>) {
         }
     }
 
-    let Some(out_path) = out_path else {
-        usage_msg("--out FILE is required for emit-ast");
+    let Some(out_raw) = out_raw else {
+        usage_msg("--out FILE|- is required for emit-ast");
     };
-    if doc.is_some() && (ctx || strict) {
-        eprintln!("--doc cannot be combined with --ctx or --strict");
+    if doc.is_some() && (ctx || part.is_some() || strict) {
+        eprintln!("--doc cannot be combined with --ctx, --part, or --strict");
         std::process::exit(2);
     }
     if files.is_empty() {
         eprintln!("klaw-xml: no input files (give FILE... or --list FILE)");
         std::process::exit(2);
+    }
+    if out_raw != "-" {
+        let out_path = Path::new(&out_raw);
+        for inp in &files {
+            if let Input::Path(p) = inp {
+                if same_path(Path::new(p), out_path) {
+                    usage_msg("--out cannot point to an input XML file");
+                }
+            }
+        }
     }
 
     let pool = rayon::ThreadPoolBuilder::new()
@@ -396,7 +471,7 @@ fn cmd_emit_ast(mut args: impl Iterator<Item = std::ffi::OsString>) {
         .build()
         .unwrap_or_else(|e| {
             eprintln!("klaw-xml: cannot build a thread pool: {e}");
-            std::process::exit(2)
+            std::process::exit(2);
         });
 
     enum FileOutcome {
@@ -416,24 +491,26 @@ fn cmd_emit_ast(mut args: impl Iterator<Item = std::ffi::OsString>) {
                 .map(|inp| match inp {
                     Input::Bad(name, why) => FileOutcome::Failed(format!("{name}: {why}")),
                     Input::Path(f) => {
-                        let parsed_law: Result<Option<Law>, String> = if let Some(d) = doc.as_deref()
-                        {
-                            parse_doc_xml_report(f, d)
-                                .map(|(l, _)| l)
-                                .map_err(|e| e.message)
-                        } else {
-                            parse_law_xml_report(f, ctx, None, strict)
-                                .map(|p| Some(p.law))
-                                .map_err(|e| e.message)
-                        };
+                        let parsed_law: Result<Option<Law>, String> =
+                            if let Some(d) = doc.as_deref() {
+                                parse_doc_xml_report(f, d)
+                                    .map(|(l, _)| l)
+                                    .map_err(|e| e.message)
+                            } else {
+                                parse_law_xml_report(f, ctx, part, strict)
+                                    .map(|p| Some(p.law))
+                                    .map_err(|e| e.message)
+                            };
                         match parsed_law {
                             Err(e) => FileOutcome::Failed(format!("{f}: {e}")),
                             Ok(None) => FileOutcome::Skipped,
-                            Ok(Some(law)) => match law_to_ast_v1(&law, corpus_hint) {
-                                Ok(doc_ast) if doc_ast.units.is_empty() => FileOutcome::Skipped,
-                                Ok(doc_ast) => FileOutcome::Units(doc_ast.units),
-                                Err(e) => FileOutcome::Failed(format!("{f}: {e}")),
-                            },
+                            Ok(Some(law)) => {
+                                match law_to_ast_v1_with_as_of(&law, corpus_hint, as_of) {
+                                    Ok(doc_ast) if doc_ast.units.is_empty() => FileOutcome::Skipped,
+                                    Ok(doc_ast) => FileOutcome::Units(doc_ast.units),
+                                    Err(e) => FileOutcome::Failed(format!("{f}: {e}")),
+                                }
+                            }
                         }
                     }
                 })
@@ -471,33 +548,58 @@ fn cmd_emit_ast(mut args: impl Iterator<Item = std::ffi::OsString>) {
         std::process::exit(1);
     }
 
-    match emit_ast_v1_stream(&out_path, &all_units, &conservation) {
-        Ok(hdr) => {
-            println!(
-                "EMIT_AST_OK rows={} input={} ok={} failed={} skipped={}",
-                hdr.expected_rows,
-                conservation.input,
-                conservation.ok,
-                conservation.failed,
-                conservation.skipped
-            );
+    if out_raw == "-" {
+        let stdout = std::io::stdout();
+        let mut out = BufWriter::new(stdout.lock());
+        match write_ast_v1_writer(&mut out, &all_units, &conservation) {
+            Ok(hdr) => {
+                eprintln!(
+                    "EMIT_AST_OK rows={} input={} ok={} failed={} skipped={}",
+                    hdr.expected_rows,
+                    conservation.input,
+                    conservation.ok,
+                    conservation.failed,
+                    conservation.skipped
+                );
+            }
+            Err(e) => {
+                eprintln!("klaw-xml emit-ast: {e}");
+                std::process::exit(1);
+            }
         }
-        Err(e) => {
-            eprintln!("klaw-xml emit-ast: {e}");
-            std::process::exit(1);
+    } else {
+        match emit_ast_v1_stream(Path::new(&out_raw), &all_units, &conservation) {
+            Ok(hdr) => {
+                println!(
+                    "EMIT_AST_OK rows={} input={} ok={} failed={} skipped={}",
+                    hdr.expected_rows,
+                    conservation.input,
+                    conservation.ok,
+                    conservation.failed,
+                    conservation.skipped
+                );
+            }
+            Err(e) => {
+                eprintln!("klaw-xml emit-ast: {e}");
+                std::process::exit(1);
+            }
         }
     }
 }
 
 fn cmd_verify_ast(mut args: impl Iterator<Item = std::ffi::OsString>) {
     let Some(path_os) = args.next() else {
-        usage_msg("verify-ast requires a single FILE argument");
+        usage_msg("verify-ast requires a single FILE|- argument");
     };
     if args.next().is_some() {
-        usage_msg("verify-ast takes exactly one FILE argument");
+        usage_msg("verify-ast takes exactly one FILE|- argument");
     }
-    let path = PathBuf::from(path_os);
-    match verify_ast_v1_stream(&path) {
+    let res = if path_os == std::ffi::OsStr::new("-") {
+        verify_ast_v1_reader(BufReader::new(std::io::stdin()))
+    } else {
+        verify_ast_v1_stream(&PathBuf::from(path_os))
+    };
+    match res {
         Ok((hdr, units)) => {
             println!(
                 "VERIFY_AST_OK schema={} producer={} rows={}",

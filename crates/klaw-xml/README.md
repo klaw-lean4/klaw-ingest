@@ -21,9 +21,13 @@ cargo test --release -j 2
 
 ```bash
 target/release/klaw-xml parse [--ctx] [--strict] [--doc KIND] [--part K/N] [--jobs N] [--allow-errors] [--list FILE|-] FILE...
+target/release/klaw-xml emit-ast [--corpus KIND] [--ctx] [--strict] [--doc KIND] [--part K/N] [--as-of YYYY-MM-DD] [--jobs N] [--allow-errors] [--list FILE|-] --out FILE|- FILE...
+target/release/klaw-xml verify-ast FILE|-
 ```
 
-- 파일마다 한 줄(JSONL): `{"file": <받은 경로>, "law": <dict 또는 null>, "err": <문자열 또는 null>}`.
+- `parse`: 파일마다 한 줄(JSONL): `{"file": <받은 경로>, "law": <dict 또는 null>, "err": <문자열 또는 null>}`.
+- `emit-ast`: `klaw-spec@v0.1.0` 정규 `klaw.spec.v1.ast` 스트림(`StreamHeader` + `AstUnit` + `ScopeEnvelope`)을 보존 등식(`input == ok + failed + skipped`) 검증 후 배타적 임시 파일 원자 교체(`--out -`는 표준 출력)로 방출합니다.
+- `verify-ast`: `klaw.spec.v1.ast` 스트림(`-`는 표준 입력)의 헤더·행 수·좌표·봉투·빈 줄 부재를 엄격 검증합니다.
 - `--ctx` = `is_ctx=True`, `--part K/N` = `part=(K, N)`.
 - 출력 순서는 입력 순서와 같습니다. rayon 으로 파일 단위 병렬, 256개씩 창으로 나눠 읽고 바로 내보내므로
   말뭉치 전체를 들고 있지 않습니다.
