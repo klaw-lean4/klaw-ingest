@@ -120,6 +120,12 @@ fn addendum_article_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^(제\d+조(?:의\d+)?)\s*\(([^)]+)\)").unwrap())
 }
 
+fn is_effective_date_article(line: &str) -> bool {
+    addendum_article_re()
+        .captures(line)
+        .is_some_and(|c| c[2].contains("시행일"))
+}
+
 fn cross_statute_header_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -176,6 +182,7 @@ fn parse_directive_at(
     doc: &DocUid,
     lines: &[&str],
     idx: usize,
+    in_addendum: bool,
 ) -> Option<(PartialAmendOp, usize)> {
     let line = lines[idx].trim();
 
@@ -205,8 +212,9 @@ fn parse_directive_at(
             let next_trimmed = lines[next_idx].trim();
             if next_trimmed.is_empty()
                 || is_addendum_start(next_trimmed)
-                || addendum_article_re().is_match(next_trimmed)
-                || cross_statute_target_re().is_match(next_trimmed)
+                || (in_addendum
+                    && (addendum_article_re().is_match(next_trimmed)
+                        || cross_statute_target_re().is_match(next_trimmed)))
                 || replace_re().is_match(next_trimmed)
                 || insert_re().is_match(next_trimmed)
                 || delete_re().is_match(next_trimmed)
@@ -253,6 +261,7 @@ pub fn parse_addendum_cross_statute_amendments(
     let lines: Vec<&str> = body.lines().collect();
     let mut idx = 0;
     let mut in_addendum = false;
+    let mut in_eff_date_article = false;
     let mut addendum_eff_date = default_effective_date;
     let mut current_addendum_article: Option<String> = None;
     let mut current_block: Option<CrossStatuteAmendment> = None;
@@ -276,6 +285,7 @@ pub fn parse_addendum_cross_statute_amendments(
         if is_addendum_start(line) {
             flush(&mut current_block, &mut results);
             in_addendum = true;
+            in_eff_date_article = false;
             current_addendum_article = None;
             idx += 1;
             continue;
@@ -288,6 +298,7 @@ pub fn parse_addendum_cross_statute_amendments(
 
         if let Some(caps) = cross_statute_header_re().captures(line) {
             flush(&mut current_block, &mut results);
+            in_eff_date_article = false;
             current_addendum_article = Some(caps[1].to_string());
             idx += 1;
             continue;
@@ -296,16 +307,21 @@ pub fn parse_addendum_cross_statute_amendments(
         if addendum_article_re().is_match(line) {
             flush(&mut current_block, &mut results);
             current_addendum_article = None;
-            if let Some(d) = parse_korean_date(line) {
-                addendum_eff_date = d;
+            in_eff_date_article = is_effective_date_article(line);
+            if in_eff_date_article {
+                if let Some(d) = parse_korean_date(line) {
+                    addendum_eff_date = d;
+                }
             }
             idx += 1;
             continue;
         }
 
         if current_addendum_article.is_none() {
-            if let Some(d) = parse_korean_date(line) {
-                addendum_eff_date = d;
+            if in_eff_date_article {
+                if let Some(d) = parse_korean_date(line) {
+                    addendum_eff_date = d;
+                }
             }
             idx += 1;
             continue;
@@ -327,7 +343,7 @@ pub fn parse_addendum_cross_statute_amendments(
         }
 
         if let Some(block) = current_block.as_mut() {
-            if let Some((op, next_idx)) = parse_directive_at(&block.target_doc, &lines, idx) {
+            if let Some((op, next_idx)) = parse_directive_at(&block.target_doc, &lines, idx, true) {
                 block.operations.push(op);
                 idx = next_idx;
                 continue;
@@ -368,6 +384,7 @@ pub fn parse_partial_amend_ops(
     let mut idx = 0;
     let mut in_addendum = false;
     let mut in_cross_statute = false;
+    let mut in_eff_date_article = false;
     let mut addendum_eff_date: Option<CalendarDate> = Some(default_effective_date);
 
     while idx < lines.len() {
@@ -380,6 +397,7 @@ pub fn parse_partial_amend_ops(
         if is_addendum_start(line) {
             in_addendum = true;
             in_cross_statute = false;
+            in_eff_date_article = false;
             idx += 1;
             continue;
         }
@@ -387,32 +405,37 @@ pub fn parse_partial_amend_ops(
         if in_addendum {
             if cross_statute_header_re().is_match(line) {
                 in_cross_statute = true;
+                in_eff_date_article = false;
                 idx += 1;
                 continue;
             }
             if addendum_article_re().is_match(line) {
                 in_cross_statute = false;
+                in_eff_date_article = is_effective_date_article(line);
             }
             if in_cross_statute || cross_statute_target_re().is_match(line) {
                 idx += 1;
                 continue;
             }
-            if let Some(d) = parse_korean_date(line) {
-                addendum_eff_date = Some(d);
+            let line_date = parse_korean_date(line);
+            if in_eff_date_article {
+                if let Some(d) = line_date {
+                    addendum_eff_date = Some(d);
+                }
             }
             if is_transitional_line(line) {
                 let target = UnitCoord(doc.clone(), "부칙".to_string(), None, None, None);
                 ops.push(PartialAmendOp::TransitionalCondition {
                     target,
                     condition_text: line.to_string(),
-                    effective_from: addendum_eff_date,
+                    effective_from: line_date.or(addendum_eff_date),
                 });
             }
             idx += 1;
             continue;
         }
 
-        if let Some((op, next_idx)) = parse_directive_at(doc, &lines, idx) {
+        if let Some((op, next_idx)) = parse_directive_at(doc, &lines, idx, false) {
             ops.push(op);
             idx = next_idx;
             continue;

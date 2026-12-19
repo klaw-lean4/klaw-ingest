@@ -395,3 +395,62 @@ fn addendum_cross_statute_negative_control_ignores_body_mentions() {
     let ops = parse_partial_amend_ops(&doc, body, default_eff);
     assert_eq!(ops.len(), 1);
 }
+
+#[test]
+fn addendum_expiry_date_does_not_leak_to_subsequent_articles() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제2조(유효기간) 제3조제1항은 2028년 12월 31일까지 효력을 잃는다.
+제3조(경과조치) 이 법 시행 당시 종전의 예에 따라 처리한 사항은 유효한 것으로 본다.
+제4조(다른 법률의 개정)
+① 「전자정부법」 일부를 다음과 같이 개정한다.
+제10조제2항 중 \"종전\"을 \"통합\"으로 한다.
+";
+
+    let ops = parse_partial_amend_ops(&doc, body, default_eff);
+    assert_eq!(ops.len(), 2, "expected expiry + transitional ops: {ops:?}");
+    assert!(matches!(
+        &ops[0],
+        PartialAmendOp::TransitionalCondition { condition_text, effective_from, .. }
+            if condition_text.contains("효력을 잃는다")
+                && *effective_from == Some(CalendarDate::new(2028, 12, 31).unwrap())
+    ));
+    assert!(matches!(
+        &ops[1],
+        PartialAmendOp::TransitionalCondition { condition_text, effective_from, .. }
+            if condition_text.contains("종전의 예")
+                && *effective_from == Some(CalendarDate::new(2026, 9, 1).unwrap())
+    ));
+
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    assert_eq!(cross.len(), 1);
+    assert_eq!(
+        cross[0].effective_date,
+        CalendarDate::new(2026, 9, 1).unwrap(),
+        "유효기간 만료일이 이후 타법 개정 시행일로 누수되면 안 됨"
+    );
+}
+
+#[test]
+fn body_insert_unit_keeps_article_header_lines() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+제2조제1항을 다음과 같이 신설한다.
+제3조(정의) 이 법에서 사용하는 용어의 뜻은 다음과 같다.
+1. \"정보\"란 전자적 형태로 처리되는 자료를 말한다.
+";
+
+    let ops = parse_partial_amend_ops(&doc, body, default_eff);
+    assert_eq!(ops.len(), 1, "unexpected ops: {ops:?}");
+    assert!(matches!(
+        &ops[0],
+        PartialAmendOp::InsertUnit { text, .. }
+            if text.contains("제3조(정의)") && text.contains("정보")
+    ));
+}
