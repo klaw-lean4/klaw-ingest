@@ -1,54 +1,37 @@
 # klaw-audit
 
-`ksem/source_audit.py`(전체 빌드 `kbuild.py full` 의 `all-source-xml-audit` 단계)를 Rust 로 옮긴 것입니다 (#180).
-같은 인자를 받아 **같은 바이트의 `source_audit.json`**, 같은 표준 출력, 같은 종료 코드를 냅니다.
+`ksem/source_audit.py`(전체 빌드 `klaw-build full` 의 원문 XML 감사 단계)를 순수 Rust 로 구현한 도구입니다 (#180, #366, #10).
+Python 보조 프로세스 없이 빠른 부분집합 스캐너(`src/scan.rs`)와 표준 XML 폴백(`roxmltree`)만으로 `source_audit.json` 을 생성합니다.
 결정적 코드만 씁니다. 파이프라인에 LLM 은 없습니다.
 
-## 옮긴 것
+## 구성
 
-| 파이썬 (`ksem/source_audit.py`) | Rust |
+| 단계 | Rust 구현 |
 |---|---|
-| `_scan_xml` | `src/scan.rs` `scan_bytes` (엄격한 부분집합 스캐너, 아래) + 미룬 파일은 파이썬 `_scan_xml` 그대로 |
-| `_scan_files` | `src/main.rs` `summarize` |
-| `_xml_files` | `xml_files` (3.12 `rglob("*.xml")` + `is_file`, 경로 조각 사전순 정렬) |
-| `_line_count` | `line_count` (보편 줄바꿈 `\r`, `\r\n`, `\n`) |
-| `scan_sources`, `main` | `main` |
-| `json.dumps(..., ensure_ascii=False, indent=2)` | `src/json.rs` |
+| 빠른 부분집합 판정 | `src/scan.rs` `scan_bytes_with_partial` (UTF-8·UTF-16 직접 판정 + 오류 위치 이전 부분 집계) |
+| 표준 XML 폴백 | `src/main.rs` `decode_xml_text` + `parse_fallback` (`roxmltree`, PI·DOCTYPE·이름공간·US-ASCII·ISO-8859-1 포함) |
+| 디렉터리·심볼릭 링크 수집 | `xml_files` 및 `run_snapshot_audit` (비일반 파일 거부, 심볼릭 링크 이중 계수 방지) |
+| JSONL 대조·결과 출력 | `audit_jsonl_records`, `src/json.rs` (`structural_error_count`·`structural_errors` 기록, 손상 JSONL `null` 구분) |
 
 ## 빌드와 쓰기
 
 ```bash
-source ~/.cargo/env
 cargo build --locked --release -p klaw-audit
-target/release/klaw-audit --snap SNAP --out OUT [--jobs N] [--semantic-scope S]... \
-    [--python python3] [--ksem <저장소>/ksem]
+target/release/klaw-audit --snap SNAP --out OUT [--jobs N] [--semantic-scope S]... [--prefetch N]
 ```
 
-- 인자 뜻은 `source_audit.py` 와 같습니다. `--jobs` 기본값은 `os.cpu_count()`(= `sysconf(_SC_NPROCESSORS_ONLN)`),
-  출력의 `"jobs"` 는 파이썬처럼 `min(jobs, cpu_count)` 입니다.
-- `--ksem` 이 없으면 `KLAW_KSEM_DIR`, 그다음 실행 파일 위쪽 디렉터리에서 `ksem/source_audit.py` 를 찾습니다.
-- 파이썬 쪽에서 쓰려면 `kbuild.py` 의 `audit_command` 를 `[<klaw-audit>, "--snap", snap, "--out", out, "--jobs", N,
-  "--semantic-scope", ..., "--ksem", HERE]` 로 바꾸면 됩니다. 나머지 인자와 결과 파일 이름은 같습니다.
-- `--prefetch N`(기본 512): 미리 읽기 창 크기(아래 "측정"). 0 이면 끕니다.
-- 표준 오류에 `[klaw-audit] files=N deferred-to-python=M` 한 줄을 더 씁니다(표준 출력은 파이썬과 같음).
-- `klaw-audit scan FILE...` 은 대조·퍼징용입니다. 파일마다 스캐너 판정만 JSONL 로 냅니다(미루지 않음).
+- `--jobs` 기본값은 `sysconf(_SC_NPROCESSORS_ONLN)` 이며, 출력의 `"jobs"` 는 `min(jobs, cpu_count)` 입니다.
+- `--out` 은 스냅샷 루트(`--snap`)와 다른 출력 디렉터리여야 합니다.
+- `--prefetch N`(기본 512): `posix_fadvise(WILLNEED)` 미리 읽기 창 크기(0 이면 끔).
+- 옛 호환 옵션(`--python`, `--ksem`)은 더 이상 쓰이지 않으며 전달 시 경고를 남기고 무시합니다.
+- 표준 오류에 `[klaw-audit] files=N invalid=M` 요약을 남기고, `source_audit.json` 최상위에 `invalid_xml_files`, `structural_error_count`, `structural_errors`, `categories` 를 기록합니다.
+- `klaw-audit scan FILE...` 은 대조·퍼징용으로 파일별 판정을 JSONL 로 출력합니다.
 
-## 판정을 미루는 방식
+## 판정과 폴백 방식
 
-파이썬은 `ET.iterparse`(expat 2.6.1)로 읽고, 잘못된 파일에는 `str(ET.ParseError)` 문구와
-**오류 직전까지 센 부분 집계**(요소 수·글자 수, 합계에 더해짐)를 남깁니다. Rust 는 expat 문구를 재현하지 않습니다.
-대신 스캐너는 확실히 판단할 수 있는 부분집합에서만 `Valid` 를 내고, 그 밖은 모두 `Defer` 로 돌립니다.
-미룬 파일은 모아 파이썬 프로세스 하나(`python3 -I -c …`, `source_audit._scan_xml` 을 import)에 넘겨 다시 읽습니다.
-그래서 오류 파일의 문구·부분 집계·`error_examples` 순서가 파이썬과 같습니다.
-
-직접 판정하는 부분집합(`src/scan.rs` 머리 주석):
-- UTF-8(BOM 없음 또는 UTF-8 BOM), XML 선언은 없거나 `version="1.0"` + `encoding="UTF-8"`(대소문자 무시) + `standalone="yes|no"`.
-- DOCTYPE·처리 지시(PI)·이름공간(`:`·`xmlns`) 없음.
-- 이름 글자는 ASCII `[A-Za-z_][A-Za-z0-9._-]*`, 한글 음절 U+AC00–D7A3, 한자 U+4E00–9FA5
-  (expat 에서 두 범위 전체가 이름 시작·이름 글자로 받아들여짐을 전수 확인).
-- 참조는 미리 정의된 다섯 엔티티와 XML Char 인 문자 참조.
-- 이 부분집합 안의 문법 오류(태그 짝, `]]>`, 주석 안 `--`, 중복 속성, 속성 값의 `<`, 정의 안 된 엔티티,
-  잘못된 UTF-8, XML Char 가 아닌 글자(C0 제어 문자, U+FFFE/FFFF), 뿌리 뒤 글자 등)도 모두 `Defer` 입니다.
+1. `src/scan.rs` 빠른 스캐너는 DOCTYPE·처리 지시(PI)·이름공간이 없는 표준 UTF-8/UTF-16 법령 XML 부분집합에서 할당 없이 즉시 `Valid` 판정을 내립니다.
+2. 부분집합 밖의 문서(PI, DOCTYPE, 이름공간, XML 1.1, `US-ASCII`·`ISO-8859-1` 인코딩 선언 등)나 문법 오류가 의심되는 문서는 `Defer` 로 넘겨 `decode_xml_text` + `roxmltree::Document::parse_with_options` 로 엄격히 검증합니다.
+3. 최종 실패 시 오류 지점 이전까지의 부분 집계(루트·요소 수·글자 수)와 오류 예시를 보존해 집계합니다.
 
 ## 맞춘 함정
 
@@ -63,19 +46,19 @@ target/release/klaw-audit --snap SNAP --out OUT [--jobs N] [--semantic-scope S].
 - `licbyl` 의 `body_missing_records` 는 `null`.
 - 주의(파이썬의 동작, 그대로 둠): XML 선언이 `euc-kr` 같은 다중 바이트 인코딩이면 파이썬 `iterparse` 가
   `ValueError: multi-byte encodings are not supported` 를 내는데 `_scan_xml` 이 잡지 않아 단계 전체가 죽습니다.
-  Rust 는 이런 파일을 미뤄 파이썬 도우미가 같은 예외로 죽으므로, Rust 도 실패로 끝납니다(종료 코드 2, 파이썬은 1).
+  Rust 도 이런 선언을 인코딩 불일치로 거부해 해당 파일을 무효로 집계합니다.
   2026-12-09 스냅샷 표본에는 이런 파일이 없습니다.
 
 ## 대조
 
+현행 대조는 Rust 단위·통합 시험으로 합니다(구 파이썬 대조 스크립트 경로는 퇴역).
+
 ```bash
-python3 rust/klaw-audit/compare.py [--tmp DIR] fuzz [--seed N] [--count N] [--base FILE...]
-python3 rust/klaw-audit/compare.py [--tmp DIR] snap SNAPDIR [--jobs 2] [--semantic-scope S]...
+cargo test --locked -p klaw-audit
 ```
 
-- `fuzz`: 손으로 쓴 깨진 XML 약 130개 + 무작위 변형(기호·제어 문자·잘못된 UTF-8·주석·CDATA·참조 끼워 넣기, 지우기,
-  복제) + 무작위 생성 문서. 불일치 = Rust 가 유효라 했는데 파이썬이 오류, 또는 둘 다 유효인데 (뿌리, 요소, 글자) 다름.
-- `snap`: 같은 스냅샷에 두 구현을 돌려 `source_audit.json` 바이트, 표준 출력, 종료 코드를 견주고 시간·최대 RSS 를 적습니다.
+- 인코딩 별칭, 심볼릭 링크 이중 계수(처리 순서 무관), 손상 JSONL `null`, `serial` 경계는
+  `issue_10_*` 시험이 양성·음성 대조로 고정합니다.
 
 ## 측정
 
@@ -106,7 +89,8 @@ python3 rust/klaw-audit/compare.py [--tmp DIR] snap SNAPDIR [--jobs 2] [--semant
 전체 스냅샷 추정: 파이썬 실측 1252 s → Rust(미리 읽기) 약 1252 × 5.5/20 ≈ **340 s** (차가운 캐시, 디스크 상태에 따라 다름),
 따뜻한 캐시에서는 바이트 비례로 파이썬 약 75 s → Rust 약 25 s. 최대 RSS 는 가장 큰 파일 하나 × 작업자 수 정도(표본에서 5–13 MB).
 
-## 아직 안 한 것
+## 현행 정책 및 주의 (v2 순수 Rust)
 
-- `kbuild.py` 연결(다른 에이전트가 통합).
-- 다중 바이트 인코딩 선언 파일에서 파이썬과 같은 종료 코드(위 주의).
+- **파이프라인 통합**: 구 `kbuild.py`·파이썬 도우미 경로는 퇴역했으며 현행 v2는 순수 Rust 스캐너(`scan.rs`) + `roxmltree` 폴백으로 단독 동작합니다.
+- **심볼릭 링크·하드링크 정책 (`INV-02`)**: 스냅샷 전역 `seen_xml_inodes`로 카테고리·`body`/`list` 교차 심볼릭 링크 XML의 이중 계수를 차단하고 `structural_errors`에 기록합니다. 일반 파일 하드링크(`!is_symlink`)는 의도적으로 각 경로별 실파일로 계수합니다.
+- **손상 JSONL 구분 (`INV-03`)**: 읽기·파싱에 실패한 `catalog.jsonl`·`manifest.jsonl`·`unavailable.jsonl`은 `0`과 혼동되지 않도록 JSON에서 `null`, 표준 출력 요약에서 `catalog=null`로 표기합니다.
