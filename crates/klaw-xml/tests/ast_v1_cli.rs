@@ -184,7 +184,7 @@ fn issue8_cli_direct_items_kdocs_multi_sections_ctx_and_path_guards() {
     assert_eq!(b1, b2, "parallel emit-ast output must be byte-identical");
 
     let lines: Vec<&str> = std::str::from_utf8(&b1).unwrap().lines().collect();
-    assert_eq!(lines.len(), 3, "header + lead-in article + direct item");
+    assert_eq!(lines.len(), 4, "header + lead-in article + direct item + addendum");
     let u0: AstUnit = serde_json::from_str(lines[1]).unwrap();
     let u1: AstUnit = serde_json::from_str(lines[2]).unwrap();
     assert_eq!(u0.coord.1, "제1조");
@@ -290,6 +290,21 @@ fn issue8_cli_direct_items_kdocs_multi_sections_ctx_and_path_guards() {
     std::fs::write(&blank_p, with_blank).unwrap();
     let (brc, _, _) = run(&["verify-ast", blank_p.to_str().unwrap()]);
     assert_eq!(brc, 1);
+
+    // 5) 음성 대조: --out 이 --list 파일 자체면 exit 2 로 거부한다.
+    let list_p = d.join("inputs.txt");
+    std::fs::write(&list_p, format!("{}\n", law_xml.display())).unwrap();
+    let (lrc, _, _) = run(&[
+        "emit-ast",
+        "--list",
+        list_p.to_str().unwrap(),
+        "--out",
+        list_p.to_str().unwrap(),
+    ]);
+    assert_eq!(lrc, 2);
+    assert!(std::fs::read_to_string(&list_p)
+        .unwrap()
+        .contains("253528.xml"));
 
     let _ = std::fs::remove_dir_all(&d);
 }

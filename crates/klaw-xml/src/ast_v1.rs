@@ -56,9 +56,21 @@ pub fn parse_corpus_kind(raw: &str) -> Result<CorpusKind, String> {
 }
 
 /// `YYYYMMDD` (전각 유니코드 10진 숫자 포함), `YYYYMMDDHHMMSS`, `YYYY-MM-DD`,
-/// `YYYY-MM-DD HH:MM:SS` 문자열을 엄격한 그레고리력 `CalendarDate` 로 변환한다.
+/// `YYYY-MM-DD[ T]HH:MM:SS[.fraction][Z|±HH:MM]` 문자열을 엄격한 그레고리력
+/// `CalendarDate` 로 변환한다. 전각 숫자·전각 하이픈/콜론 ISO 표기도 받는다.
+/// 시간대 오프셋은 범위만 검증하고 날짜 부분은 표기 그대로 쓴다(변환 없음).
 pub fn parse_calendar_date_flexible(raw: &str) -> Result<CalendarDate, String> {
-    let s = raw.trim();
+    let normalized: String = raw
+        .trim()
+        .chars()
+        .map(|c| match decimal_value(c) {
+            Some(d) => char::from_digit(d, 10).unwrap(),
+            None if c == '－' || c == '−' => '-',
+            None if c == '：' => ':',
+            None => c,
+        })
+        .collect();
+    let s = normalized.as_str();
     if s.is_empty() {
         return Err("empty calendar date".to_string());
     }
@@ -71,8 +83,32 @@ pub fn parse_calendar_date_flexible(raw: &str) -> Result<CalendarDate, String> {
             && date_part.as_bytes()[7] == b'-'
         {
             let t = time_part.trim();
+            // Optional fractional seconds and timezone (Z or ±HH:MM / ±HHMM).
+            let (t, tz_ok) = if let Some(x) = t.strip_suffix(['Z', 'z']) {
+                (x, true)
+            } else if let Some(pos) = t.rfind(['+', '-']) {
+                let (head, tz) = t.split_at(pos);
+                let digits: String = tz[1..].chars().filter(|c| *c != ':').collect();
+                let ok = digits.len() == 4
+                    && digits.is_ascii()
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                    && digits[0..2].parse::<u8>().is_ok_and(|h| h <= 14)
+                    && digits[2..4].parse::<u8>().is_ok_and(|m| m < 60);
+                (head, ok)
+            } else {
+                (t, true)
+            };
+            let (t, frac_ok) = match t.split_once('.') {
+                Some((head, frac)) => (
+                    head,
+                    !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()),
+                ),
+                None => (t, true),
+            };
             let parts: Vec<&str> = t.split(':').collect();
-            if parts.len() == 3
+            if tz_ok
+                && frac_ok
+                && parts.len() == 3
                 && parts.iter().all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit()))
             {
                 let hh: u8 = parts[0].parse().map_err(|_| format!("invalid hour in `{s}`"))?;
@@ -513,6 +549,13 @@ fn build_envelope(
         Some(raw) => parse_calendar_date_flexible(raw)?,
         None => base_from,
     };
+    // A reversed window on a deleted/historical unit is data noise already
+    // conveyed by lifecycle; drop the expiry instead of failing the whole
+    // document. On a live unit it remains a hard error.
+    let expiry_to = match expiry_to {
+        Some(to) if to < from && (deleted || law.old_version == Some(true)) => None,
+        other => other,
+    };
     if let Some(to) = expiry_to {
         if to < from {
             return Err(format!(
@@ -522,20 +565,25 @@ fn build_envelope(
         }
     }
 
-    let lifecycle = if deleted {
-        Lifecycle::Deleted
-    } else if law.old_version == Some(true) {
-        Lifecycle::Expired
-    } else if law.doc.as_deref() == Some("eflaw_upcoming") || from.year() == 9999 {
-        Lifecycle::Future
-    } else if let Some(ref_dt) = as_of {
-        if from > ref_dt {
+    // With as_of, the reference date decides: a historical edition inside its
+    // window was Live then, and an upcoming law past its start is Live.
+    // Deleted stays Deleted (no deletion date is known).
+    let lifecycle = if let Some(ref_dt) = as_of {
+        if deleted {
+            Lifecycle::Deleted
+        } else if from > ref_dt {
             Lifecycle::Future
         } else if expiry_to.is_some_and(|to| to < ref_dt) {
             Lifecycle::Expired
         } else {
             Lifecycle::Live
         }
+    } else if deleted {
+        Lifecycle::Deleted
+    } else if law.old_version == Some(true) {
+        Lifecycle::Expired
+    } else if law.doc.as_deref() == Some("eflaw_upcoming") || from.year() == 9999 {
+        Lifecycle::Future
     } else {
         Lifecycle::Live
     };
@@ -548,6 +596,10 @@ fn build_envelope(
         && !art_no_sem
         && !deleted
         && law.old_version != Some(true)
+        && !matches!(
+            doc_role,
+            DocRole::AuxComparison | DocRole::EnglishTranslation
+        )
         && doc_sem_allowed;
 
     let env = ScopeEnvelope {
@@ -586,7 +638,31 @@ pub fn law_to_ast_v1_with_as_of(
             law.file
         ));
     }
+    if let Some(doc) = law.doc.as_deref() {
+        if !kdocs::is_valid_doc(doc) {
+            return Err(format!("unknown document kind `{doc}` for document `{}`", law.id));
+        }
+    }
     let corpus = infer_corpus_kind(law, corpus_hint);
+    if corpus_hint.is_some() {
+        if let Some(lv) = law.level {
+            let ok = match corpus {
+                CorpusKind::Law | CorpusKind::Bill => (0..=3).contains(&lv),
+                CorpusKind::Treaty => lv == 1,
+                CorpusKind::AdminRule => lv == 4,
+                CorpusKind::LocalOrdinance => (5..=6).contains(&lv),
+                CorpusKind::Precedent
+                | CorpusKind::ConstitutionalDecision
+                | CorpusKind::Interpretation => lv == 9,
+            };
+            if !ok {
+                return Err(format!(
+                    "corpus hint {corpus:?} conflicts with law.level {lv} for document `{}`",
+                    law.id
+                ));
+            }
+        }
+    }
     let doc_role = infer_doc_role(law);
     let hierarchy_level = infer_hierarchy_level(law, corpus)?;
     let eff_date = resolve_eff_date(law)?;
@@ -647,7 +723,17 @@ pub fn law_to_ast_v1_with_as_of(
         let mut heading_attached = false;
 
         // 조문 본문에 `제N조(제목)` 머리말 외의 도입부 문장(예: 직속 호 앞 본문)이 있으면 루트 조문 단위로 보존한다.
-        if has_prose_beyond_art_head(&art.text) {
+        // 단, 비법령 섹션처럼 art.text가 제목 그 자체인 경우(no_sem 섹션의 제목 복사)는
+        // heading과 중복 방출하지 않는다 (INV-02). --ctx 직속 호 조문은 루트 골격을 낸다.
+        let title_only = !art.title.trim().is_empty()
+            && strip(&art.text) == strip(&art.title);
+        let ctx_direct_root = law.context
+            && art.paras.iter().any(|para| format_para_no(&para.no).is_none())
+            && !art
+                .paras
+                .iter()
+                .any(|para| format_para_no(&para.no).is_none() && !strip(&para.text).is_empty());
+        if (has_prose_beyond_art_head(&art.text) && !title_only) || ctx_direct_root {
             let expiry_to = find_expiry_date(law, &art.code, None, None)?;
             let env = build_envelope(
                 law,
@@ -816,7 +902,7 @@ pub fn law_to_ast_v1_with_as_of(
         }
     }
 
-    if units.is_empty() && !law.addendum.trim().is_empty() {
+    if !law.addendum.trim().is_empty() {
         let env = build_envelope(
             law,
             doc_role,
@@ -833,7 +919,11 @@ pub fn law_to_ast_v1_with_as_of(
         units.push(AstUnit {
             coord,
             heading: Some("부칙".to_string()),
-            text: law.addendum.clone(),
+            text: if law.context {
+                String::new()
+            } else {
+                law.addendum.clone()
+            },
             envelope: env,
         });
     }
@@ -845,6 +935,14 @@ pub fn law_to_ast_v1_with_as_of(
     })
 }
 
+fn coord_key(coord: &UnitCoord) -> String {
+    let UnitCoord(doc, art, para, item, sub) = coord;
+    format!(
+        "{:?}|{}|{}|{}|{}|{:?}|{:?}|{:?}",
+        doc.corpus, doc.raw_id, doc.mst, doc.eff_date, art, para, item, sub
+    )
+}
+
 fn validate_units_for_emit(
     units: &[AstUnit],
     conservation: &Conservation,
@@ -853,8 +951,15 @@ fn validate_units_for_emit(
     if units.is_empty() {
         return Err("refusing to emit vacuous 0-unit klaw.spec.v1.ast stream (INV-03)".into());
     }
+    let mut seen_coords: HashSet<String> = HashSet::with_capacity(units.len());
     for (idx, u) in units.iter().enumerate() {
         validate_unit_coord(idx + 2, &u.coord)?;
+        if !seen_coords.insert(coord_key(&u.coord)) {
+            return Err(format!(
+                "duplicate UnitCoord at unit #{idx}: {} {:?} {:?} {:?}",
+                u.coord.1, u.coord.2, u.coord.3, u.coord.4
+            ));
+        }
         u.envelope
             .validate()
             .map_err(|e| format!("unit #{idx} envelope invalid: {e}"))?;
@@ -946,7 +1051,11 @@ pub fn emit_ast_v1_stream(
         }
     }
 
+    let existing_perms = std::fs::metadata(out_path).ok().map(|m| m.permissions());
     let (file, tmp_path) = create_exclusive_temp_file(out_path)?;
+    if let Some(perms) = existing_perms {
+        let _ = file.set_permissions(perms);
+    }
 
     let write_res = (|| -> Result<(), String> {
         let mut w = BufWriter::new(file);
@@ -986,6 +1095,17 @@ pub fn emit_ast_v1_stream(
             out_path.display()
         )
     })?;
+    // fsync the parent directory so the rename itself is durable.
+    #[cfg(unix)]
+    {
+        let parent = match out_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
 
     Ok(header)
 }
@@ -1044,10 +1164,17 @@ pub fn verify_ast_v1_reader<B: BufRead>(
     }
 
     let mut units = Vec::new();
+    let mut seen_coords: HashSet<String> = HashSet::new();
     while let Some(line) = read_strict_line(&mut reader, &mut raw, &mut line_no)? {
         let unit: AstUnit = serde_json::from_str(&line)
             .map_err(|e| format!("line {line_no}: invalid AstUnit JSON: {e}"))?;
         validate_unit_coord(line_no, &unit.coord)?;
+        if !seen_coords.insert(coord_key(&unit.coord)) {
+            return Err(format!(
+                "line {line_no}: duplicate UnitCoord {} {:?} {:?} {:?}",
+                unit.coord.1, unit.coord.2, unit.coord.3, unit.coord.4
+            ));
+        }
         unit.envelope
             .validate()
             .map_err(|e| format!("line {line_no}: invalid ScopeEnvelope: {e}"))?;
@@ -1269,7 +1396,7 @@ mod tests {
         let doc_ast = law_to_ast_v1(&law, None).expect("convert sample law");
         assert_eq!(doc_ast.doc_uid.corpus, CorpusKind::Law);
         assert_eq!(doc_ast.doc_uid.mst, "253527");
-        assert_eq!(doc_ast.units.len(), 4);
+        assert_eq!(doc_ast.units.len(), 5); // + 부칙 단위
         assert_eq!(doc_ast.units[0].coord.1, "제1조");
         assert_eq!(doc_ast.units[0].coord.2, Some(1));
         assert_eq!(doc_ast.units[0].envelope.hierarchy_level, 1);
@@ -1292,7 +1419,7 @@ mod tests {
         };
         emit_ast_v1_stream(&stream_path, &doc_ast.units, &cons_ok).expect("emit ok");
         let (hdr, loaded) = verify_ast_v1_stream(&stream_path).expect("verify ok");
-        assert_eq!(hdr.expected_rows, 4);
+        assert_eq!(hdr.expected_rows, 5);
         assert_eq!(loaded, doc_ast.units);
 
         // Negative control 1: 불가능한 달력 날짜(2026-02-30) 거부 (INV-06)
@@ -1418,8 +1545,12 @@ mod tests {
         // 2) --ctx 문맥 골격 모드: 본문이 비워져도 하위 호·목을 가진 항(제2조제1항)과 호(제1조제1호)가 탈락하지 않는다.
         let ctx = parse_law_bytes("900101.xml", xml.as_bytes(), true, None, false).unwrap();
         let ctx_ast = law_to_ast_v1(&ctx, None).unwrap();
-        // 제1조(본문 비워져 직속 호1 + 목가 = 2단위) + 제2조(항1 + 호1 = 2단위) = 4단위
-        assert_eq!(ctx_ast.units.len(), 4);
+        // 제1조(루트 골격 + 직속 호1 + 목가 = 3단위) + 제2조(항1 + 호1 = 2단위) = 5단위
+        assert_eq!(ctx_ast.units.len(), 5);
+        assert!(ctx_ast
+            .units
+            .iter()
+            .any(|u| u.coord.1 == "제1조" && u.coord.2.is_none() && u.coord.3.is_none()));
         assert!(ctx_ast.units.iter().all(|u| u.envelope.is_context_skeleton));
         assert!(ctx_ast
             .units
@@ -1460,4 +1591,90 @@ mod tests {
         );
         assert!(verify_ast_v1_reader(BufReader::new(orphan_sub_stream.as_bytes())).is_err());
     }
+    #[test]
+    fn review_controls_section_title_dup_coord_date_asof_and_roles() {
+        // B1: no_sem section whose text is its own title must not duplicate.
+        let mut law = sample_law();
+        law.addendum = String::new();
+        law.articles.truncate(1);
+        law.articles[0].title = "용어정의".to_string();
+        law.articles[0].text = "용어정의".to_string();
+        law.articles[0].no_sem = true;
+        let ast = law_to_ast_v1(&law, None).unwrap();
+        assert!(
+            ast.units.iter().all(|u| u.coord.2.is_some() || u.coord.3.is_some()),
+            "title-only root duplicated: {:?}",
+            ast.units.iter().map(|u| &u.coord).collect::<Vec<_>>()
+        );
+
+        // B2: duplicate UnitCoord rejected at emit and verify boundaries.
+        let dup = vec![ast.units[0].clone(), ast.units[0].clone()];
+        let cons = Conservation { input: 1, ok: 1, failed: 0, skipped: 0 };
+        let mut buf: Vec<u8> = Vec::new();
+        assert!(write_ast_v1_writer(&mut buf, &dup, &cons).is_err());
+        let mut stream = String::new();
+        stream.push_str("{\"schema_id\":\"klaw.spec.v1.ast\",\"producer\":\"klaw-xml\",\"expected_rows\":2}\n");
+        let row = serde_json::to_string(&ast.units[0]).unwrap();
+        stream.push_str(&row);
+        stream.push('\n');
+        stream.push_str(&row);
+        stream.push('\n');
+        assert!(verify_ast_v1_reader(BufReader::new(stream.as_bytes())).is_err());
+        // Positive: section/annex/#2 ArtCodes verify cleanly.
+        for art in ["구조문:1", "부속서1:제1조", "제1조#2", "별표:1000"] {
+            let mut u = ast.units[0].clone();
+            u.coord.1 = art.to_string();
+            let mut s = String::from(
+                "{\"schema_id\":\"klaw.spec.v1.ast\",\"producer\":\"klaw-xml\",\"expected_rows\":1}\n",
+            );
+            s.push_str(&serde_json::to_string(&u).unwrap());
+            s.push('\n');
+            assert!(
+                verify_ast_v1_reader(BufReader::new(s.as_bytes())).is_ok(),
+                "ArtCode {art} must verify"
+            );
+        }
+
+        // Date boundaries: fractional/timezone/fullwidth accepted, bad tz rejected.
+        assert_eq!(
+            parse_calendar_date_flexible("2026-01-01T09:00:00.123+09:00").unwrap(),
+            CalendarDate::new(2026, 1, 1).unwrap()
+        );
+        assert_eq!(
+            parse_calendar_date_flexible("２０２６－０１－０１").unwrap(),
+            CalendarDate::new(2026, 1, 1).unwrap()
+        );
+        assert!(parse_calendar_date_flexible("2026-01-01T09:00:00+99:00").is_err());
+        assert!(parse_calendar_date_flexible("2026-01-01T25:00:00Z").is_err());
+
+        // as_of decides lifecycle for historical/upcoming editions.
+        let mut old = sample_law();
+        old.old_version = Some(true);
+        old.expiry.targets.clear();
+        let ast = law_to_ast_v1_with_as_of(
+            &old,
+            None,
+            Some(CalendarDate::new(2026, 6, 1).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(ast.units[0].envelope.lifecycle, Lifecycle::Live);
+        let ast = law_to_ast_v1(&old, None).unwrap();
+        assert_eq!(ast.units[0].envelope.lifecycle, Lifecycle::Expired);
+
+        // AuxComparison never enables norm semantics; unknown doc rejected;
+        // corpus hint conflicting with explicit level rejected.
+        let mut aux = sample_law();
+        aux.doc = Some("licbyl".to_string());
+        let ast = law_to_ast_v1(&aux, None).unwrap();
+        assert_eq!(ast.units[0].envelope.doc_role, DocRole::AuxComparison);
+        assert!(!ast.units[0].envelope.norm_semantic_enabled);
+        let mut unknown = sample_law();
+        unknown.doc = Some("no_such_kind".to_string());
+        assert!(law_to_ast_v1(&unknown, None).is_err());
+        let mut mismatch = sample_law();
+        mismatch.level = Some(5);
+        assert!(law_to_ast_v1(&mismatch, Some(CorpusKind::Law)).is_err());
+        assert!(law_to_ast_v1(&mismatch, Some(CorpusKind::LocalOrdinance)).is_ok());
+    }
+
 }

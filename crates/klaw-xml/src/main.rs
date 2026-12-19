@@ -290,6 +290,7 @@ fn cmd_emit_ast(mut args: impl Iterator<Item = std::ffi::OsString>) {
     let mut allow_errors = false;
     let mut out_raw: Option<String> = None;
     let mut files: Vec<Input> = Vec::new();
+    let mut list_paths: Vec<String> = Vec::new();
 
     while let Some(a) = args.next() {
         let a = match a.into_string() {
@@ -426,6 +427,7 @@ fn cmd_emit_ast(mut args: impl Iterator<Item = std::ffi::OsString>) {
                         }),
                     ))
                 };
+                if p != "-" { list_paths.push(p.clone()); }
                 read_list(rd, &mut files);
             }
             "--" => {
@@ -462,6 +464,11 @@ fn cmd_emit_ast(mut args: impl Iterator<Item = std::ffi::OsString>) {
                 if same_path(Path::new(p), out_path) {
                     usage_msg("--out cannot point to an input XML file");
                 }
+            }
+        }
+        for p in &list_paths {
+            if same_path(Path::new(p), out_path) {
+                usage_msg("--out cannot point to the --list file");
             }
         }
     }
