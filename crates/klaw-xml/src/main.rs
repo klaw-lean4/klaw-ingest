@@ -88,6 +88,12 @@ fn main() {
     let mut args = std::env::args_os().skip(1);
     let cmd = args.next().and_then(|a| a.into_string().ok());
     match cmd.as_deref() {
+        Some("--cache-sig") => {
+            println!(
+                "{{\"schema\":1,\"bin\":\"klaw-xml\",\"code_sem_hash\":\"{}\"}}",
+                env!("KLAW_XML_CODE_SEM_HASH")
+            );
+        }
         Some("parse") => cmd_parse(args),
         Some("emit-ast") => cmd_emit_ast(args),
         Some("verify-ast") => cmd_verify_ast(args),
@@ -686,4 +692,72 @@ fn one_file(
         repairs: (!repairs.is_empty()).then_some(repairs),
     };
     (encode_parse_row(&row), failed)
+}
+
+#[cfg(test)]
+mod cache_sig_tests {
+    #[path = "../../../buildsig.rs"]
+    mod buildsig;
+
+    #[test]
+    fn inv10_code_sem_hash_env_format() {
+        let h = env!("KLAW_XML_CODE_SEM_HASH");
+        assert!(h.starts_with("KLW_CODE_"), "unexpected prefix: {h}");
+        assert_eq!(h.len(), "KLW_CODE_".len() + 32, "unexpected length: {h}");
+    }
+
+    #[test]
+    fn inv10_normalized_token_hash_positive_and_negative() {
+        let base = r###"
+pub fn parse_tag(s: &str) -> &str {
+    // original comment
+    let raw = r#"<law attr="1">ok</law>"#;
+    let _ = raw;
+    s
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t1() { assert_eq!(1, 1); }
+}
+"###;
+
+        // 음성 대조: 주석 추가, 공백/개행 변경, #[cfg(test)] 블록 수정은 해시 불변
+        let cosmetic = r###"
+/* block /* nested */ comment */
+pub   fn   parse_tag ( s : &str ) -> &str {
+    // different comment
+    let raw = r#"<law attr="1">ok</law>"#;
+    let _ = raw;
+
+    s
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t1() { assert_eq!(2, 2); }
+    #[test]
+    fn t2() { assert_eq!(3, 3); }
+}
+"###;
+        let h_base = buildsig::hash_normalized_str(base);
+        let h_cosmetic = buildsig::hash_normalized_str(cosmetic);
+        assert_eq!(h_base, h_cosmetic, "comment/ws/cfg(test) must not alter code_sem_hash");
+
+        // 양성 대조 1: 실행 코드 토큰 변경
+        let token_changed = base.replace("let _ = raw;", "let _ = s;");
+        assert_ne!(
+            h_base,
+            buildsig::hash_normalized_str(&token_changed),
+            "code token change must alter code_sem_hash"
+        );
+
+        // 양성 대조 2: 원시 문자열(r#"..."#) 리터럴 1글자 변경
+        let raw_changed = base.replace("ok</law>", "oK</law>");
+        assert_ne!(
+            h_base,
+            buildsig::hash_normalized_str(&raw_changed),
+            "raw string literal change must alter code_sem_hash"
+        );
+    }
 }

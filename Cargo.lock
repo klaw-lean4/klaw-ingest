@@ -785,6 +785,7 @@ dependencies = [
  "memchr",
  "rayon",
  "roxmltree",
+ "sha2",
 ]
 
 [[package]]
