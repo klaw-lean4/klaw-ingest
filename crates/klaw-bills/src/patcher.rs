@@ -365,12 +365,24 @@ fn is_addendum_provision_title(title: &str) -> bool {
             .any(|k| title.contains(k))
 }
 
+/// Expected number of the bill's next `부칙` article (`제3조` → `제4조`). Used only as an extra
+/// boundary hint inside an inserted-unit body; `제N조의M` returns `None`.
+fn next_addendum_article(article: &str) -> Option<String> {
+    let num = article.strip_prefix('제')?.strip_suffix('조')?;
+    if !num.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n: u32 = num.parse().ok()?;
+    Some(format!("제{}조", n + 1))
+}
+
 /// Parses a single partial-amendment directive at `lines[idx]`, returning the op and next index.
 fn parse_directive_at(
     doc: &DocUid,
     lines: &[&str],
     idx: usize,
     in_addendum: bool,
+    next_addendum_article: Option<&str>,
 ) -> Option<(PartialAmendOp, usize)> {
     let line = lines[idx].trim();
 
@@ -409,6 +421,11 @@ fn parse_directive_at(
                         // The inserted article's own heading (`제5조(다른 법률과의 관계) …`) is
                         // body text regardless of its title.
                         return false;
+                    }
+                    if next_addendum_article == Some(article) {
+                        // The bill's next 부칙 article by number (e.g. 제3조 → 제4조) ends the
+                        // inserted body even if its title is not one of the known provisions.
+                        return true;
                     }
                     let title = caps[2].trim();
                     is_addendum_provision_title(title)
@@ -557,8 +574,17 @@ pub fn parse_addendum_cross_statute_amendments(
             continue;
         }
 
+        let next_article = current_addendum_article
+            .as_deref()
+            .and_then(next_addendum_article);
         if let Some(block) = current_block.as_mut() {
-            if let Some((op, next_idx)) = parse_directive_at(&block.target_doc, &lines, idx, true) {
+            if let Some((op, next_idx)) = parse_directive_at(
+                &block.target_doc,
+                &lines,
+                idx,
+                true,
+                next_article.as_deref(),
+            ) {
                 block.operations.push(op);
                 idx = next_idx;
                 continue;
@@ -645,7 +671,7 @@ pub fn parse_partial_amend_ops(
             continue;
         }
 
-        if let Some((op, next_idx)) = parse_directive_at(doc, &lines, idx, false) {
+        if let Some((op, next_idx)) = parse_directive_at(doc, &lines, idx, false, None) {
             ops.push(op);
             idx = next_idx;
             continue;

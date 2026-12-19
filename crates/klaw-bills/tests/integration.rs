@@ -559,6 +559,7 @@ fn addendum_cross_statute_insert_keeps_keyword_titles_and_second_heading() {
 제5조(다른 법률과의 관계) 이 법은 다른 법률에 우선한다.
 제11조(신고) 사업자는 변경을 신고하여야 한다.
 제25조제1항을 삭제한다.
+제3조(다른 법령과의 관계) 이 법 시행 당시 종전의 규정에 따른다.
 ";
 
     let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
@@ -571,6 +572,10 @@ fn addendum_cross_statute_insert_keeps_keyword_titles_and_second_heading() {
                 "keyword title dropped: {text:?}"
             );
             assert!(text.contains("제11조(신고)"), "second heading dropped: {text:?}");
+            assert!(
+                !text.contains("다른 법령과의 관계"),
+                "next 부칙 article must end the inserted body: {text:?}"
+            );
         }
         other => panic!("expected InsertUnit, got {other:?}"),
     }
