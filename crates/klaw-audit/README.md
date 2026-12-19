@@ -89,7 +89,8 @@ python3 rust/klaw-audit/compare.py [--tmp DIR] snap SNAPDIR [--jobs 2] [--semant
 전체 스냅샷 추정: 파이썬 실측 1252 s → Rust(미리 읽기) 약 1252 × 5.5/20 ≈ **340 s** (차가운 캐시, 디스크 상태에 따라 다름),
 따뜻한 캐시에서는 바이트 비례로 파이썬 약 75 s → Rust 약 25 s. 최대 RSS 는 가장 큰 파일 하나 × 작업자 수 정도(표본에서 5–13 MB).
 
-## 아직 안 한 것
+## 현행 정책 및 주의 (v2 순수 Rust)
 
-- `kbuild.py` 연결(다른 에이전트가 통합).
-- 다중 바이트 인코딩 선언 파일에서 파이썬과 같은 종료 코드(위 주의).
+- **파이프라인 통합**: 구 `kbuild.py`·파이썬 도우미 경로는 퇴역했으며 현행 v2는 순수 Rust 스캐너(`scan.rs`) + `roxmltree` 폴백으로 단독 동작합니다.
+- **심볼릭 링크·하드링크 정책 (`INV-02`)**: 스냅샷 전역 `seen_xml_inodes`로 카테고리·`body`/`list` 교차 심볼릭 링크 XML의 이중 계수를 차단하고 `structural_errors`에 기록합니다. 일반 파일 하드링크(`!is_symlink`)는 의도적으로 각 경로별 실파일로 계수합니다.
+- **손상 JSONL 구분 (`INV-03`)**: 읽기·파싱에 실패한 `catalog.jsonl`·`manifest.jsonl`·`unavailable.jsonl`은 `0`과 혼동되지 않도록 JSON에서 `null`, 표준 출력 요약에서 `catalog=null`로 표기합니다.

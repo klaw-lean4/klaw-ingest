@@ -231,7 +231,9 @@ fn validate_xml_decl_and_encoding(text: &str, bom: BomKind) -> Result<(usize, De
             if !is_valid_enc_name(enc) {
                 return Err(format!("invalid encoding name `{enc}`"));
             }
-            // 임의 하이픈·밑줄 제거(`u-t-f-8`, `utf_16` 오허용) 대신 표준 별칭만 정확히 대조한다 (#10).
+            // 임의 하이픈·밑줄 제거(`u-t-f-8`, `utf_16` 등) 대신 아래 명시 허용 집합만 정확히 대조한다 (#10).
+            // 정책: utf-8/utf8/utf_8, us-ascii/ascii, iso-8859-1/latin1/latin-1/iso_8859_1,
+            // utf-16/utf16(BOM 필수), BOM 일치 utf-16be/utf-16le 만 허용한다.
             let enc_lc = enc.to_ascii_lowercase();
             let parsed_enc = match enc_lc.as_str() {
                 "utf-8" | "utf8" | "utf_8" => DeclEnc::Utf8,
@@ -745,7 +747,7 @@ fn write_line(w: &mut impl Write, line: &str) -> bool {
 
 /// XML 경로 수집. 비일반 파일(FIFO 등)인 `.xml`은 열지 않고 구조 오류로 남긴다.
 /// UTF-8이 아닌 이름의 하위 디렉터리도 순회한다(그 아래 XML을 버리지 않음).
-fn xml_files(dir: &Path) -> (Vec<PathBuf>, Vec<String>) {
+fn xml_files(dir: &Path, seen_inodes: &mut BTreeSet<(u64, u64)>) -> (Vec<PathBuf>, Vec<String>) {
     use std::os::unix::fs::MetadataExt;
     let mut out = Vec::new();
     let mut errs = Vec::new();
@@ -824,7 +826,8 @@ fn xml_files(dir: &Path) -> (Vec<PathBuf>, Vec<String>) {
             ka.cmp(&kb)
         })
     });
-    let mut seen_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
+    // 전역 seen_inodes 로 카테고리·body/list 교차 심볼릭 링크 이중 계수를 차단한다 (#10).
+    // 하드링크(!is_sym)는 의도적으로 경로별 실파일로 계수한다.
     for (is_sym, p, ino_key) in candidates {
         if is_sym && !seen_inodes.insert(ino_key) {
             errs.push(format!("중복 대상을 가리키는 심볼릭 링크 XML 제외: {}", p.display()));
@@ -1413,8 +1416,9 @@ fn run_snapshot_audit(
         }
         if is_dir(&p) {
             // 같은 실제 디렉터리를 가리키는 카테고리(심볼릭 링크 등)는 이중 계수하지 않는다.
+            let snapshot_canon = std::fs::canonicalize(snapshot).unwrap_or_else(|_| snapshot.to_path_buf());
             if let Ok(canon) = std::fs::canonicalize(&p) {
-                if canon == snapshot || snapshot.starts_with(&canon) {
+                if canon == snapshot_canon || snapshot_canon.starts_with(&canon) {
                     structural_errors
                         .push(format!("카테고리가 스냅샷 자신·조상을 가리킴: {name_str}"));
                     continue;
@@ -1458,6 +1462,8 @@ fn run_snapshot_audit(
     let mut lists: Vec<(Vec<PathBuf>, Vec<PathBuf>)> = Vec::with_capacity(categories.len());
     // 실제 body/list 디렉터리를 먼저 등록해 심볼릭 링크 body/list 이중 계수를 막는다 (#10).
     let mut seen_xml_dirs: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut seen_xml_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let snapshot_canon = std::fs::canonicalize(snapshot).unwrap_or_else(|_| snapshot.to_path_buf());
     for (cname, cpath) in &categories {
         for sub in ["body", "list"] {
             let sp = cpath.join(sub);
@@ -1486,7 +1492,7 @@ fn run_snapshot_audit(
             if let Ok(sm) = std::fs::symlink_metadata(&sp) {
                 if sm.file_type().is_symlink() && is_dir(&sp) {
                     if let Ok(canon) = std::fs::canonicalize(&sp) {
-                        if canon == snapshot || snapshot.starts_with(&canon) {
+                        if canon == snapshot_canon || snapshot_canon.starts_with(&canon) {
                             structural_errors.push(format!(
                                 "{label} 심볼릭 링크가 스냅샷 자신·조상을 가리킴"
                             ));
@@ -1505,7 +1511,7 @@ fn run_snapshot_audit(
                     }
                 }
             }
-            let (files, errs) = xml_files(&sp);
+            let (files, errs) = xml_files(&sp, &mut seen_xml_inodes);
             for er in errs {
                 structural_errors.push(format!("{cname}: {er}"));
             }
@@ -1776,7 +1782,10 @@ fn run_snapshot_audit(
                 &format!(
                     "[source-audit] {}: catalog={}, body XML={}/{}, list XML={}/{}, invalid={}",
                     name,
-                    m.get_int("catalog_records"),
+                    match m.get("catalog_records") {
+                        J::Null => "null".to_string(),
+                        _ => m.get_int("catalog_records").to_string(),
+                    },
                     body.get_int("xml_valid"),
                     body.get_int("files"),
                     listing.get_int("xml_valid"),
@@ -2432,6 +2441,41 @@ mod tests {
                 && corrupt_txt.contains("\"structural_error_count\": 1"),
             "{corrupt_txt}"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn issue_10_global_symlink_dedup_and_manifest_serial_controls() {
+        let base = std::env::temp_dir().join(format!(
+            "klaw_audit_issue10_extra_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let snap = base.join("snap");
+        let snap_link = base.join("snap_link");
+        let out = base.join("out");
+        std::fs::create_dir_all(snap.join("law/body")).unwrap();
+        std::fs::create_dir_all(snap.join("law/list")).unwrap();
+        std::fs::write(snap.join("law/body/1.xml"), b"<a>ok</a>").unwrap();
+        std::os::unix::fs::symlink(snap.join("law/body/1.xml"), snap.join("law/list/1.xml")).unwrap();
+        std::os::unix::fs::symlink(&snap, &snap_link).unwrap();
+        std::os::unix::fs::symlink(&snap, snap.join("loop_cat")).unwrap();
+        std::fs::write(snap.join("law/manifest.jsonl"), b"{broken json").unwrap();
+
+        let code = run(&snap_link, &out, 1, 0, &[]);
+        assert_eq!(code, 1);
+        let report = std::fs::read_to_string(out.join("source_audit.json")).unwrap();
+        assert!(report.contains("중복 대상을 가리키는 심볼릭 링크 XML 제외"), "{report}");
+        assert!(report.contains("스냅샷 자신·조상을 가리킴"), "{report}");
+        assert!(report.contains("\"manifest\": null") || report.contains("\"manifest\":null"), "{report}");
+
+        assert_eq!(record_id(r#"{"serial": null, "id": "fallback"}"#), None);
+        assert_eq!(record_id(r#"{"serial": {}, "id": "fallback"}"#), None);
+        assert_eq!(record_id(r#"{"serial": [], "id": "fallback"}"#), None);
 
         let _ = std::fs::remove_dir_all(&base);
     }
