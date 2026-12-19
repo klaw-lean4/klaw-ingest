@@ -46,19 +46,19 @@ target/release/klaw-audit --snap SNAP --out OUT [--jobs N] [--semantic-scope S].
 - `licbyl` 의 `body_missing_records` 는 `null`.
 - 주의(파이썬의 동작, 그대로 둠): XML 선언이 `euc-kr` 같은 다중 바이트 인코딩이면 파이썬 `iterparse` 가
   `ValueError: multi-byte encodings are not supported` 를 내는데 `_scan_xml` 이 잡지 않아 단계 전체가 죽습니다.
-  Rust 는 이런 파일을 미뤄 파이썬 도우미가 같은 예외로 죽으므로, Rust 도 실패로 끝납니다(종료 코드 2, 파이썬은 1).
+  Rust 도 이런 선언을 인코딩 불일치로 거부해 해당 파일을 무효로 집계합니다.
   2026-12-09 스냅샷 표본에는 이런 파일이 없습니다.
 
 ## 대조
 
+현행 대조는 Rust 단위·통합 시험으로 합니다(구 파이썬 대조 스크립트 경로는 퇴역).
+
 ```bash
-python3 rust/klaw-audit/compare.py [--tmp DIR] fuzz [--seed N] [--count N] [--base FILE...]
-python3 rust/klaw-audit/compare.py [--tmp DIR] snap SNAPDIR [--jobs 2] [--semantic-scope S]...
+cargo test --locked -p klaw-audit
 ```
 
-- `fuzz`: 손으로 쓴 깨진 XML 약 130개 + 무작위 변형(기호·제어 문자·잘못된 UTF-8·주석·CDATA·참조 끼워 넣기, 지우기,
-  복제) + 무작위 생성 문서. 불일치 = Rust 가 유효라 했는데 파이썬이 오류, 또는 둘 다 유효인데 (뿌리, 요소, 글자) 다름.
-- `snap`: 같은 스냅샷에 두 구현을 돌려 `source_audit.json` 바이트, 표준 출력, 종료 코드를 견주고 시간·최대 RSS 를 적습니다.
+- 인코딩 별칭, 심볼릭 링크 이중 계수(처리 순서 무관), 손상 JSONL `null`, `serial` 경계는
+  `issue_10_*` 시험이 양성·음성 대조로 고정합니다.
 
 ## 측정
 

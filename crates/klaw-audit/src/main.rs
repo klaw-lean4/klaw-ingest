@@ -813,8 +813,15 @@ fn xml_files(dir: &Path, seen_inodes: &mut BTreeSet<(u64, u64)>) -> (Vec<PathBuf
                     Ok(_) => errs.push(format!("일반 파일이 아닌 XML: {}", p.display())),
                     Err(er) => errs.push(format!("깨진 심볼릭 링크 {}: {er}", p.display())),
                 }
-            } else if ft.is_symlink() && std::fs::metadata(&p).is_err() {
-                errs.push(format!("깨진 심볼릭 링크: {}", p.display()));
+            } else if ft.is_symlink() {
+                match std::fs::metadata(&p) {
+                    Err(_) => errs.push(format!("깨진 심볼릭 링크: {}", p.display())),
+                    Ok(md) if md.is_dir() => errs.push(format!(
+                        "하위 디렉터리 심볼릭 링크는 순회하지 않음: {}",
+                        p.display()
+                    )),
+                    Ok(_) => {}
+                }
             }
         }
     }
@@ -1320,9 +1327,10 @@ fn run_snapshot_audit(
     let out_abs = absolute_normalized(out);
     let snap_abs = absolute_normalized(snapshot);
     let same_as_snap = out_abs == snap_abs
-        || std::fs::canonicalize(out)
-            .ok()
-            .is_some_and(|c| c == snapshot || c == snap_abs);
+        || match (std::fs::canonicalize(out), std::fs::canonicalize(snapshot)) {
+            (Ok(c), Ok(s)) => c == s,
+            _ => false,
+        };
     if same_as_snap {
         return Err((
             2,
@@ -1520,6 +1528,54 @@ fn run_snapshot_audit(
         let bf = collect_sub("body");
         let lf = collect_sub("list");
         lists.push((bf, lf));
+    }
+
+    // Order-independent global dedup: a symlink collected before its real
+    // file (earlier category/body/list) must not double-count. Real files
+    // (including hardlinks, counted per path by policy) always stay; a
+    // symlink whose inode also appears as a real file, or as an earlier
+    // symlink, is excluded with a structural error.
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut real_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
+        for (bf, lf) in &lists {
+            for p in bf.iter().chain(lf.iter()) {
+                let is_sym = std::fs::symlink_metadata(p)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if !is_sym {
+                    if let Ok(md) = std::fs::metadata(p) {
+                        real_inodes.insert((md.dev(), md.ino()));
+                    }
+                }
+            }
+        }
+        let mut seen_sym_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
+        for (bf, lf) in &mut lists {
+            for files in [bf, lf] {
+                files.retain(|p| {
+                    let is_sym = std::fs::symlink_metadata(p)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if !is_sym {
+                        return true;
+                    }
+                    let Ok(md) = std::fs::metadata(p) else {
+                        return true;
+                    };
+                    let key = (md.dev(), md.ino());
+                    if real_inodes.contains(&key) || !seen_sym_inodes.insert(key) {
+                        structural_errors.push(format!(
+                            "중복 대상을 가리키는 심볼릭 링크 XML 제외: {}",
+                            p.display()
+                        ));
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
     }
 
     let all: Vec<&Path> = lists
@@ -2479,4 +2535,57 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+    #[test]
+    fn issue_10_cross_category_symlink_order_and_out_alias_controls() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "klaw_audit_issue10_order_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let snap = base.join("snap");
+        let out = base.join("out");
+        // aaa (symlink, collected first) -> zzz (real file, collected later):
+        // the real file must be counted once, the symlink excluded.
+        std::fs::create_dir_all(snap.join("aaa/body")).unwrap();
+        std::fs::create_dir_all(snap.join("aaa/list")).unwrap();
+        std::fs::create_dir_all(snap.join("zzz/body")).unwrap();
+        std::fs::create_dir_all(snap.join("zzz/list")).unwrap();
+        std::fs::write(snap.join("zzz/body/1.xml"), b"<a>ok</a>").unwrap();
+        symlink(snap.join("zzz/body/1.xml"), snap.join("aaa/body/1.xml")).unwrap();
+        std::fs::write(snap.join("aaa/catalog.jsonl"), b"{\"serial\":\"1\"}\n").unwrap();
+        std::fs::write(snap.join("zzz/catalog.jsonl"), b"{\"serial\":\"1\"}\n").unwrap();
+        // Subdirectory symlink must be an explicit structural error, not silent.
+        symlink(snap.join("zzz/body"), snap.join("aaa/list/sub_link")).unwrap();
+
+        assert_eq!(run_snapshot_audit(&snap, &out, 1, &[], 64), Ok(1));
+        let report = std::fs::read_to_string(out.join("source_audit.json")).unwrap();
+        assert!(
+            report.contains("중복 대상을 가리키는 심볼릭 링크 XML 제외"),
+            "{report}"
+        );
+        assert!(report.contains("하위 디렉터리 심볼릭 링크"), "{report}");
+        // File counts: aaa body 0 (symlink excluded), zzz body 1 (real file).
+        assert!(report.contains("\"aaa\":"), "{report}");
+        let aaa_pos = report.find("\"aaa\"").unwrap();
+        let zzz_pos = report.find("\"zzz\"").unwrap();
+        assert!(
+            report[aaa_pos..zzz_pos].contains("\"files\": 0"),
+            "{report}"
+        );
+        assert!(report[zzz_pos..].contains("\"files\": 1"), "{report}");
+
+        // --snap via symlink alias with --out at the real snapshot root is refused.
+        let snap_link = base.join("snap_link");
+        symlink(&snap, &snap_link).unwrap();
+        assert!(matches!(
+            run_snapshot_audit(&snap_link, &snap, 1, &[], 64),
+            Err((2, _))
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }
