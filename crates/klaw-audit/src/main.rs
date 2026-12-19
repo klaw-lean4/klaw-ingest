@@ -32,6 +32,15 @@ enum BomKind {
     Utf16Le,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclEnc {
+    Default,
+    Utf8,
+    UsAscii,
+    Latin1,
+    Utf16,
+}
+
 fn is_xml_ws(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\r' | '\n')
 }
@@ -141,9 +150,9 @@ fn unescape_ns_uri(raw: &str) -> String {
     out
 }
 
-fn validate_xml_decl_and_encoding(text: &str, bom: BomKind) -> Result<usize, String> {
+fn validate_xml_decl_and_encoding(text: &str, bom: BomKind) -> Result<(usize, DeclEnc), String> {
     if !text.starts_with("<?") {
-        return Ok(0);
+        return Ok((0, DeclEnc::Default));
     }
     let after_q = &text[2..];
     let name_len = after_q
@@ -154,7 +163,7 @@ fn validate_xml_decl_and_encoding(text: &str, bom: BomKind) -> Result<usize, Str
     }
     let target = &after_q[..name_len];
     if !target.eq_ignore_ascii_case("xml") {
-        return Ok(0);
+        return Ok((0, DeclEnc::Default));
     }
     if target != "xml" {
         return Err(format!("invalid XML declaration target `{target}`"));
@@ -206,6 +215,7 @@ fn validate_xml_decl_and_encoding(text: &str, bom: BomKind) -> Result<usize, Str
     }
     let mut seen_enc = false;
     let mut seen_sa = false;
+    let mut decl_enc = DeclEnc::Default;
     loop {
         let had_ws = skip_ws(&mut i) > 0;
         if bytes[i..].starts_with(b"?>") {
@@ -221,20 +231,29 @@ fn validate_xml_decl_and_encoding(text: &str, bom: BomKind) -> Result<usize, Str
             if !is_valid_enc_name(enc) {
                 return Err(format!("invalid encoding name `{enc}`"));
             }
-            // expat이 받는 별칭(utf8 등)까지 정규화해 견준다. utf_8도 expat이 받는다.
-            let norm: String = enc
-                .chars()
-                .filter(|c| *c != '-' && *c != '_')
-                .collect::<String>()
-                .to_ascii_lowercase();
+            // 임의 하이픈·밑줄 제거(`u-t-f-8`, `utf_16` 오허용) 대신 표준 별칭만 정확히 대조한다 (#10).
+            let enc_lc = enc.to_ascii_lowercase();
+            let parsed_enc = match enc_lc.as_str() {
+                "utf-8" | "utf8" | "utf_8" => DeclEnc::Utf8,
+                "us-ascii" | "ascii" => DeclEnc::UsAscii,
+                "iso-8859-1" | "latin1" | "latin-1" | "iso_8859_1" => DeclEnc::Latin1,
+                "utf-16" | "utf16" => DeclEnc::Utf16,
+                "utf-16be" if bom == BomKind::Utf16Be => DeclEnc::Utf16,
+                "utf-16le" if bom == BomKind::Utf16Le => DeclEnc::Utf16,
+                _ => return Err(format!("encoding mismatch for `{enc}`")),
+            };
             let ok_enc = match bom {
-                BomKind::Utf16Be => norm == "utf16" || norm == "utf16be",
-                BomKind::Utf16Le => norm == "utf16" || norm == "utf16le",
-                BomKind::Utf8 | BomKind::None => norm == "utf8",
+                BomKind::Utf16Be | BomKind::Utf16Le => parsed_enc == DeclEnc::Utf16,
+                BomKind::Utf8 => parsed_enc == DeclEnc::Utf8,
+                BomKind::None => matches!(
+                    parsed_enc,
+                    DeclEnc::Utf8 | DeclEnc::UsAscii | DeclEnc::Latin1
+                ),
             };
             if !ok_enc {
                 return Err(format!("encoding mismatch for `{enc}`"));
             }
+            decl_enc = parsed_enc;
             seen_enc = true;
         } else if !seen_sa && bytes[i..].starts_with(b"standalone") {
             i += 10;
@@ -247,7 +266,7 @@ fn validate_xml_decl_and_encoding(text: &str, bom: BomKind) -> Result<usize, Str
             return Err("unexpected attribute in XML declaration".into());
         }
     }
-    Ok(i)
+    Ok((i, decl_enc))
 }
 
 fn validate_strict_xml_tokens(text: &str, start_offset: usize) -> Result<(), String> {
@@ -541,7 +560,7 @@ fn decode_xml_text(data: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
     if data.is_empty() {
         return Err("empty input".into());
     }
-    let (bom, text) = if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
+    if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
         let body = &data[3..];
         let s = std::str::from_utf8(body).map_err(|e| format!("utf8: {e}"))?;
         if s.starts_with('\u{FEFF}')
@@ -550,27 +569,57 @@ fn decode_xml_text(data: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
         {
             return Err("double BOM".into());
         }
-        (BomKind::Utf8, std::borrow::Cow::Borrowed(s))
-    } else if let Some((be, out)) = scan::decode_utf16(data) {
+        let (decl_end, _) = validate_xml_decl_and_encoding(s, BomKind::Utf8)?;
+        validate_strict_xml_tokens(s, decl_end)?;
+        return Ok(std::borrow::Cow::Borrowed(s));
+    }
+    if let Some((be, out)) = scan::decode_utf16(data) {
         // BOM 있는 UTF-16과, 선언·첫 코드 단위 패턴으로 식별되는 BOM 없는 UTF-16.
-        (
-            if be {
-                BomKind::Utf16Be
-            } else {
-                BomKind::Utf16Le
-            },
-            std::borrow::Cow::Owned(out),
-        )
-    } else {
-        if data.len() >= 2 && (data[0] == 0 || data[1] == 0) {
-            return Err("utf16: odd byte length, unpaired surrogate, or double BOM".into());
+        let bom = if be {
+            BomKind::Utf16Be
+        } else {
+            BomKind::Utf16Le
+        };
+        let (decl_end, _) = validate_xml_decl_and_encoding(&out, bom)?;
+        validate_strict_xml_tokens(&out, decl_end)?;
+        return Ok(std::borrow::Cow::Owned(out));
+    }
+    if data.len() >= 2 && (data[0] == 0 || data[1] == 0) {
+        return Err("utf16: odd byte length, unpaired surrogate, or double BOM".into());
+    }
+    if data.starts_with(b"<?") {
+        if let Some(q_end) = memchr::memmem::find(data, b"?>") {
+            let head = std::str::from_utf8(&data[..q_end + 2])
+                .map_err(|e| format!("xml declaration utf8: {e}"))?;
+            let (decl_end, decl_enc) = validate_xml_decl_and_encoding(head, BomKind::None)?;
+            if decl_end > 0 {
+                return match decl_enc {
+                    DeclEnc::UsAscii => {
+                        if !data.is_ascii() {
+                            return Err("non-ASCII byte in US-ASCII document".into());
+                        }
+                        let s = std::str::from_utf8(data).map_err(|e| format!("utf8: {e}"))?;
+                        validate_strict_xml_tokens(s, decl_end)?;
+                        Ok(std::borrow::Cow::Borrowed(s))
+                    }
+                    DeclEnc::Latin1 => {
+                        let owned: String = data.iter().map(|&b| b as char).collect();
+                        validate_strict_xml_tokens(&owned, decl_end)?;
+                        Ok(std::borrow::Cow::Owned(owned))
+                    }
+                    _ => {
+                        let s = std::str::from_utf8(data).map_err(|e| format!("utf8: {e}"))?;
+                        validate_strict_xml_tokens(s, decl_end)?;
+                        Ok(std::borrow::Cow::Borrowed(s))
+                    }
+                };
+            }
         }
-        let s = std::str::from_utf8(data).map_err(|e| format!("utf8: {e}"))?;
-        (BomKind::None, std::borrow::Cow::Borrowed(s))
-    };
-    let decl_end = validate_xml_decl_and_encoding(&text, bom)?;
-    validate_strict_xml_tokens(&text, decl_end)?;
-    Ok(text)
+    }
+    let s = std::str::from_utf8(data).map_err(|e| format!("utf8: {e}"))?;
+    let (decl_end, _) = validate_xml_decl_and_encoding(s, BomKind::None)?;
+    validate_strict_xml_tokens(s, decl_end)?;
+    Ok(std::borrow::Cow::Borrowed(s))
 }
 
 fn parse_fallback(text: &str) -> Result<(String, u64, u64), String> {
@@ -697,6 +746,7 @@ fn write_line(w: &mut impl Write, line: &str) -> bool {
 /// XML 경로 수집. 비일반 파일(FIFO 등)인 `.xml`은 열지 않고 구조 오류로 남긴다.
 /// UTF-8이 아닌 이름의 하위 디렉터리도 순회한다(그 아래 XML을 버리지 않음).
 fn xml_files(dir: &Path) -> (Vec<PathBuf>, Vec<String>) {
+    use std::os::unix::fs::MetadataExt;
     let mut out = Vec::new();
     let mut errs = Vec::new();
     let Ok(root_meta) = std::fs::symlink_metadata(dir) else {
@@ -719,6 +769,7 @@ fn xml_files(dir: &Path) -> (Vec<PathBuf>, Vec<String>) {
         return (out, errs);
     }
 
+    let mut candidates: Vec<(bool, PathBuf, (u64, u64))> = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let rd = match std::fs::read_dir(&d) {
@@ -754,7 +805,9 @@ fn xml_files(dir: &Path) -> (Vec<PathBuf>, Vec<String>) {
                 }
                 // 심볼릭 링크는 대상이 일반 파일일 때만, 그 외 비일반 파일은 거부.
                 match std::fs::metadata(&p) {
-                    Ok(md) if md.is_file() => out.push(p),
+                    Ok(md) if md.is_file() => {
+                        candidates.push((ft.is_symlink(), p, (md.dev(), md.ino())));
+                    }
                     Ok(_) => errs.push(format!("일반 파일이 아닌 XML: {}", p.display())),
                     Err(er) => errs.push(format!("깨진 심볼릭 링크 {}: {er}", p.display())),
                 }
@@ -762,6 +815,23 @@ fn xml_files(dir: &Path) -> (Vec<PathBuf>, Vec<String>) {
                 errs.push(format!("깨진 심볼릭 링크: {}", p.display()));
             }
         }
+    }
+    // 실제 일반 파일을 먼저 등록하고, 같은 실제 파일을 가리키는 심볼릭 링크 XML 은 이중 계수하지 않는다 (#10).
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| {
+            let ka: Vec<&[u8]> = a.1.as_os_str().as_bytes().split(|&c| c == b'/').collect();
+            let kb: Vec<&[u8]> = b.1.as_os_str().as_bytes().split(|&c| c == b'/').collect();
+            ka.cmp(&kb)
+        })
+    });
+    let mut seen_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
+    for (is_sym, p, ino_key) in candidates {
+        if is_sym && !seen_inodes.insert(ino_key) {
+            errs.push(format!("중복 대상을 가리키는 심볼릭 링크 XML 제외: {}", p.display()));
+            continue;
+        }
+        seen_inodes.insert(ino_key);
+        out.push(p);
     }
     out.sort_by(|a, b| {
         let ka: Vec<&[u8]> = a.as_os_str().as_bytes().split(|&c| c == b'/').collect();
@@ -851,7 +921,8 @@ fn read_json_string(s: &str, i: &mut usize) -> Option<String> {
     None
 }
 
-/// 최상위 객체에서 serial(없으면 id) 문자열 칸을 뽑는다.
+/// 최상위 객체에서 serial(serial 키가 아예 없을 때만 id) 비어 있지 않은 문자열 칸을 뽑는다.
+/// serial 키가 존재하면서 비문자열·빈 문자열이면 id로 침묵 대체하지 않고 None을 돌려준다 (#10).
 fn record_id(line: &str) -> Option<String> {
     let b = line.as_bytes();
     let mut i = 0usize;
@@ -866,6 +937,7 @@ fn record_id(line: &str) -> Option<String> {
     }
     i += 1;
     let (mut serial, mut id) = (None, None);
+    let mut saw_serial_key = false;
     loop {
         skip_ws(&mut i);
         if b.get(i) == Some(&b'}') {
@@ -878,13 +950,42 @@ fn record_id(line: &str) -> Option<String> {
         }
         i += 1;
         skip_ws(&mut i);
-        if (key == "serial" || key == "id") && b.get(i) == Some(&b'"') {
-            let v = read_json_string(line, &mut i)?;
-            if key == "serial" {
+        if key == "serial" {
+            saw_serial_key = true;
+            if b.get(i) == Some(&b'"') {
+                let v = read_json_string(line, &mut i)?;
                 serial = Some(v);
             } else {
-                id = Some(v);
+                serial = None;
+                let mut depth = 0i32;
+                loop {
+                    match b.get(i) {
+                        None => return None,
+                        Some(b'"') => {
+                            read_json_string(line, &mut i)?;
+                        }
+                        Some(b'{') | Some(b'[') => {
+                            depth += 1;
+                            i += 1;
+                        }
+                        Some(b'}') | Some(b']') => {
+                            if depth == 0 {
+                                break;
+                            }
+                            depth -= 1;
+                            i += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        Some(b',') if depth == 0 => break,
+                        Some(_) => i += 1,
+                    }
+                }
             }
+        } else if key == "id" && b.get(i) == Some(&b'"') {
+            let v = read_json_string(line, &mut i)?;
+            id = Some(v);
         } else {
             // 값 하나를 건너뛴다(문자열·숫자·리터럴·중첩 구조).
             let mut depth = 0i32;
@@ -920,10 +1021,14 @@ fn record_id(line: &str) -> Option<String> {
             _ => return None,
         }
     }
-    serial.or(id).filter(|v| !v.is_empty())
+    if saw_serial_key {
+        serial.filter(|v| !v.is_empty())
+    } else {
+        id.filter(|v| !v.is_empty())
+    }
 }
 
-/// JSONL 레코드 집계와 serial 집합(빈 줄·비UTF-8·비JSON 객체·비일반 파일 거부).
+/// JSONL 레코드 집계와 serial 집합(빈 줄·비UTF-8·비JSON 객체·비일반 파일 거부, 첫 줄 UTF-8 BOM 허용).
 fn audit_jsonl_records(p: &Path, required: bool) -> Result<JsonlIds, String> {
     match std::fs::symlink_metadata(p) {
         Err(_) => {
@@ -950,6 +1055,8 @@ fn audit_jsonl_records(p: &Path, required: bool) -> Result<JsonlIds, String> {
         missing_id: 0,
     };
     let mut line_no = 0u64;
+    let mut first_chunk = true;
+    let mut empty_line_err: Option<String> = None;
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -959,18 +1066,30 @@ fn audit_jsonl_records(p: &Path, required: bool) -> Result<JsonlIds, String> {
         if read_n == 0 {
             break;
         }
-        let stripped = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        let slice = if first_chunk {
+            first_chunk = false;
+            buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buf)
+        } else {
+            &buf
+        };
+        let stripped = slice.strip_suffix(b"\n").unwrap_or(slice);
         let stripped = stripped.strip_suffix(b"\r").unwrap_or(stripped);
         if stripped.is_empty() {
             line_no += 1;
-            return Err(format!("{} {line_no}행 빈 줄", file_name(p)));
+            if empty_line_err.is_none() {
+                empty_line_err = Some(format!("{} {line_no}행 빈 줄", file_name(p)));
+            }
+            continue;
         }
         for seg in stripped.split(|&b| b == b'\r') {
             line_no += 1;
             let s = std::str::from_utf8(seg)
                 .map_err(|e| format!("{} {line_no}행 UTF-8 오류: {e}", file_name(p)))?;
             if s.trim().is_empty() {
-                return Err(format!("{} {line_no}행 빈 줄", file_name(p)));
+                if empty_line_err.is_none() {
+                    empty_line_err = Some(format!("{} {line_no}행 빈 줄", file_name(p)));
+                }
+                continue;
             }
             if !json::is_valid_json_object_line(s) {
                 return Err(format!(
@@ -984,6 +1103,12 @@ fn audit_jsonl_records(p: &Path, required: bool) -> Result<JsonlIds, String> {
             }
             out.count += 1;
         }
+    }
+    if out.count == 0 && !required {
+        return Ok(out);
+    }
+    if let Some(err) = empty_line_err {
+        return Err(err);
     }
     if required && out.count == 0 {
         return Err(format!("필수 파일 레코드 0건: {}", file_name(p)));
@@ -1190,6 +1315,26 @@ fn run_snapshot_audit(
     prefetch: usize,
 ) -> Result<i32, (i32, String)> {
     let out_abs = absolute_normalized(out);
+    let snap_abs = absolute_normalized(snapshot);
+    let same_as_snap = out_abs == snap_abs
+        || std::fs::canonicalize(out)
+            .ok()
+            .is_some_and(|c| c == snapshot || c == snap_abs);
+    if same_as_snap {
+        return Err((
+            2,
+            format!(
+                "--out 경로가 스냅샷 루트와 같아 스냅샷을 오염시킵니다: {}",
+                out.display()
+            ),
+        ));
+    }
+    if std::fs::symlink_metadata(out).is_ok() && !is_dir(out) {
+        return Err((
+            2,
+            format!("--out 경로가 디렉터리가 아닙니다: {}", out.display()),
+        ));
+    }
     // 하위 디렉터리 중 카테고리 모양(catalog.jsonl 또는 body/list 보유)이 있으면 스냅샷 루트로 본다.
     // 그래야 body·list·catalog.jsonl이라는 이름의 카테고리도 오거부하지 않는다.
     let mut has_category_shape = false;
@@ -1311,6 +1456,22 @@ fn run_snapshot_audit(
     }
 
     let mut lists: Vec<(Vec<PathBuf>, Vec<PathBuf>)> = Vec::with_capacity(categories.len());
+    // 실제 body/list 디렉터리를 먼저 등록해 심볼릭 링크 body/list 이중 계수를 막는다 (#10).
+    let mut seen_xml_dirs: BTreeMap<PathBuf, String> = BTreeMap::new();
+    for (cname, cpath) in &categories {
+        for sub in ["body", "list"] {
+            let sp = cpath.join(sub);
+            if let Ok(md) = std::fs::symlink_metadata(&sp) {
+                if !md.file_type().is_symlink() && md.is_dir() {
+                    if let Ok(canon) = std::fs::canonicalize(&sp) {
+                        seen_xml_dirs
+                            .entry(canon)
+                            .or_insert_with(|| format!("{cname}/{sub}"));
+                    }
+                }
+            }
+        }
+    }
     for (cname, cpath) in &categories {
         // list는 모든 카테고리, body는 list-only인 licbyl을 빼고 있어야 한다.
         if std::fs::symlink_metadata(cpath.join("list")).is_err() {
@@ -1319,11 +1480,39 @@ fn run_snapshot_audit(
         if cname != "licbyl" && std::fs::symlink_metadata(cpath.join("body")).is_err() {
             structural_errors.push(format!("{cname}: body 폴더 없음"));
         }
-        let (bf, b_errs) = xml_files(&cpath.join("body"));
-        let (lf, l_errs) = xml_files(&cpath.join("list"));
-        for er in b_errs.into_iter().chain(l_errs) {
-            structural_errors.push(format!("{cname}: {er}"));
-        }
+        let mut collect_sub = |sub: &str| -> Vec<PathBuf> {
+            let sp = cpath.join(sub);
+            let label = format!("{cname}/{sub}");
+            if let Ok(sm) = std::fs::symlink_metadata(&sp) {
+                if sm.file_type().is_symlink() && is_dir(&sp) {
+                    if let Ok(canon) = std::fs::canonicalize(&sp) {
+                        if canon == snapshot || snapshot.starts_with(&canon) {
+                            structural_errors.push(format!(
+                                "{label} 심볼릭 링크가 스냅샷 자신·조상을 가리킴"
+                            ));
+                            return Vec::new();
+                        }
+                        if let Some(prev) = seen_xml_dirs.get(&canon) {
+                            if prev != &label {
+                                structural_errors.push(format!(
+                                    "{label}가 {prev}와 같은 디렉터리를 가리켜 제외함"
+                                ));
+                                return Vec::new();
+                            }
+                        } else {
+                            seen_xml_dirs.insert(canon, label);
+                        }
+                    }
+                }
+            }
+            let (files, errs) = xml_files(&sp);
+            for er in errs {
+                structural_errors.push(format!("{cname}: {er}"));
+            }
+            files
+        };
+        let bf = collect_sub("body");
+        let lf = collect_sub("list");
         lists.push((bf, lf));
     }
 
@@ -1495,10 +1684,10 @@ fn run_snapshot_audit(
             }
         }
 
-        let body_diff = catalog_n as i64 - bf.len() as i64 - unavailable_n as i64;
-        let body_missing = if name == "licbyl" {
+        let body_missing = if name == "licbyl" || catalog.is_none() || unavailable.is_none() {
             J::Null
         } else {
+            let body_diff = catalog_n as i64 - bf.len() as i64 - unavailable_n as i64;
             if body_diff != 0 {
                 structural_errors.push(format!(
                     "{name}: catalog({catalog_n}) != body({}) + unavailable({unavailable_n})",
@@ -1516,12 +1705,24 @@ fn run_snapshot_audit(
             structural_errors.push(format!("{name}: XML 파일 없음(no-xml)"));
             "no-xml"
         };
+        let catalog_records_json = catalog
+            .as_ref()
+            .map(|v| J::Int(v.count as i64))
+            .unwrap_or(J::Null);
+        let manifest_records_json = manifest
+            .as_ref()
+            .map(|v| J::Int(v.count as i64))
+            .unwrap_or(J::Null);
+        let unavailable_records_json = unavailable
+            .as_ref()
+            .map(|v| J::Int(v.count as i64))
+            .unwrap_or(J::Null);
         cats.push((
             name.clone(),
             J::obj(vec![
-                ("catalog_records", J::Int(catalog_n as i64)),
-                ("manifest_records", J::Int(manifest_n as i64)),
-                ("unavailable_records", J::Int(unavailable_n as i64)),
+                ("catalog_records", catalog_records_json),
+                ("manifest_records", manifest_records_json),
+                ("unavailable_records", unavailable_records_json),
                 ("body", body),
                 ("list", listing),
                 ("body_missing_records", body_missing),
@@ -1546,6 +1747,14 @@ fn run_snapshot_audit(
         ),
         ("category_count", J::Int(ncat as i64)),
         ("invalid_xml_files", J::Int(invalid_total)),
+        (
+            "structural_error_count",
+            J::Int(structural_errors.len() as i64),
+        ),
+        (
+            "structural_errors",
+            J::Arr(structural_errors.iter().cloned().map(J::Str).collect()),
+        ),
         ("categories", J::Obj(cats)),
     ]);
 
@@ -2138,5 +2347,93 @@ mod tests {
         assert_eq!(record_id(bad_low), None);
         let lone_low = r#"{"serial":"\udc00"}"#;
         assert_eq!(record_id(lone_low), None);
+    }
+
+    #[test]
+    fn issue_10_audit_json_encoding_symlink_and_serial_boundaries() {
+        use std::os::unix::fs::symlink;
+
+        // 1) 인코딩 별칭 경계: u-t-f-8, utf_16 거부(음성); US-ASCII, ISO-8859-1 유효 문서 수용(양성)
+        assert!(
+            !audit_xml_bytes(b"<?xml version=\"1.0\" encoding=\"u-t-f-8\"?><a/>")
+                .error
+                .is_empty()
+        );
+        let mut u16_bad = vec![0xFF, 0xFE];
+        for u in "<?xml version=\"1.0\" encoding=\"utf_16\"?><a/>".encode_utf16() {
+            u16_bad.extend_from_slice(&u.to_le_bytes());
+        }
+        assert!(!audit_xml_bytes(&u16_bad).error.is_empty());
+        assert!(
+            audit_xml_bytes(b"<?xml version=\"1.0\" encoding=\"US-ASCII\"?><a>ok</a>")
+                .error
+                .is_empty()
+        );
+        assert!(
+            !audit_xml_bytes(b"<?xml version=\"1.0\" encoding=\"US-ASCII\"?><a>\x80</a>")
+                .error
+                .is_empty()
+        );
+        let latin1 = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>caf\xe9</a>";
+        let latin1_res = audit_xml_bytes(latin1);
+        assert!(
+            latin1_res.error.is_empty() && latin1_res.chars == 4,
+            "{latin1_res:?}"
+        );
+
+        // 2) record_id: 비문자열·빈 문자열 serial 은 id 로 침묵 대체하지 않음
+        assert_eq!(record_id(r#"{"serial":123,"id":"fallback"}"#), None);
+        assert_eq!(record_id(r#"{"serial":"","id":"fallback"}"#), None);
+        assert_eq!(record_id(r#"{"id":"only-id"}"#).as_deref(), Some("only-id"));
+
+        // 3) 스냅샷 감사: --out == --snap 거부, BOM·공백 선택 JSONL 수용, 심볼릭 링크 이중 계수 차단,
+        //    손상 catalog 시 catalog_records: null 및 structural_errors 기록 확인
+        let base = std::env::temp_dir().join(format!("klaw_audit_10_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let snap = base.join("snap");
+        std::fs::create_dir_all(snap.join("law/body")).unwrap();
+        std::fs::create_dir_all(snap.join("law/list")).unwrap();
+        std::fs::write(
+            snap.join("law/catalog.jsonl"),
+            "\u{feff}{\"serial\":\"1\"}\n",
+        )
+        .unwrap();
+        std::fs::write(snap.join("law/unavailable.jsonl"), "   \n\n").unwrap();
+        std::fs::write(snap.join("law/body/1.xml"), "<법령/>").unwrap();
+        assert!(matches!(
+            run_snapshot_audit(&snap, &snap, 1, &[], 64),
+            Err((2, _))
+        ));
+
+        let out_dir = base.join("out");
+        assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(0));
+
+        // 같은 실제 파일을 가리키는 심볼릭 링크 XML 및 디렉터리 심볼릭 링크 이중 계수 차단
+        symlink(snap.join("law/body/1.xml"), snap.join("law/body/alias.xml")).unwrap();
+        std::fs::remove_dir_all(snap.join("law/list")).unwrap();
+        symlink(snap.join("law/body"), snap.join("law/list")).unwrap();
+        assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(1));
+        let audit_txt = std::fs::read_to_string(out_dir.join("source_audit.json")).unwrap();
+        assert!(
+            audit_txt.contains("\"structural_errors\": [") && audit_txt.contains("\"files\": 1"),
+            "{audit_txt}"
+        );
+
+        // 손상 catalog.jsonl 은 0건이 아닌 null 로 기록되어야 함
+        std::fs::remove_file(snap.join("law/body/alias.xml")).unwrap();
+        std::fs::remove_file(snap.join("law/list")).unwrap();
+        std::fs::create_dir_all(snap.join("law/list")).unwrap();
+        std::fs::write(snap.join("law/catalog.jsonl"), "corrupt-line\n").unwrap();
+        assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(1));
+        let corrupt_txt = std::fs::read_to_string(out_dir.join("source_audit.json")).unwrap();
+        assert!(
+            corrupt_txt.contains("\"catalog_records\": null")
+                && corrupt_txt.contains("\"structural_error_count\": 1"),
+            "{corrupt_txt}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
