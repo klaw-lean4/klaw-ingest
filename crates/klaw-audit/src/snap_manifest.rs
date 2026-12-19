@@ -245,4 +245,28 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn stage0_repro_empty_snapshot_and_custom_manifest_self_inclusion() {
+        // 반례 1 (INV-03): 0건 빈 스냅샷 봉인은 공허 통과(Ok)하면 안 됨
+        let empty_dir = temp_dir("empty_snap");
+        let empty_manifest = empty_dir.join(DEFAULT_MANIFEST_NAME);
+        let empty_res = write_snap_manifest(&empty_dir, &empty_manifest);
+        let _ = fs::remove_dir_all(&empty_dir);
+        assert!(
+            empty_res.is_err(),
+            "sealing an empty snapshot (0 files) must fail instead of vacuous Ok"
+        );
+
+        // 반례 2: 스냅샷 내부 커스텀 매니페스트 경로(`--out <snap>/custom.sha256`) 자기 포함 금지
+        let dir = temp_dir("custom_out");
+        fs::write(dir.join("0001.xml"), b"<law>ok</law>").unwrap();
+        let custom_manifest = dir.join("custom.sha256");
+        let r1 = write_snap_manifest(&dir, &custom_manifest).unwrap();
+        let (vr, vc) = verify_snap_manifest(&dir, &custom_manifest)
+            .expect("custom manifest inside snapshot must verify without self-inclusion");
+        assert_eq!(vr, r1);
+        assert_eq!(vc, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

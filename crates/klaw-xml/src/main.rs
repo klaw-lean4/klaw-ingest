@@ -763,4 +763,33 @@ mod tests {
             "raw string literal change must alter code_sem_hash"
         );
     }
+
+    #[test]
+    fn stage0_repro_cfg_test_const_brace_and_token_boundary() {
+        // 반례 1: #[cfg(test)] 아이템 헤더 문자열 리터럴 안의 '{' 가 후속 프로덕션 코드를 삼키면 안 됨
+        let prod_v1 = r#"
+#[cfg(test)]
+const TEST_BRACE: &str = "{";
+pub fn prod_logic() -> u8 { 1 }
+"#;
+        let prod_v2 = r#"
+#[cfg(test)]
+const TEST_BRACE: &str = "{";
+pub fn prod_logic() -> u8 { 2 }
+"#;
+        assert_ne!(
+            buildsig::hash_normalized_str(prod_v1),
+            buildsig::hash_normalized_str(prod_v2),
+            "production code after #[cfg(test)] const with brace literal must alter code_sem_hash"
+        );
+
+        // 반례 2: 구두점 토큰 경계 접힘 금지 (`a && b` vs `a & &b`)
+        let tok_a = "pub fn f(a: bool, b: bool) -> bool { a && b }";
+        let tok_b = "pub fn f(a: bool, b: bool) -> bool { a & &b }";
+        assert_ne!(
+            buildsig::hash_normalized_str(tok_a),
+            buildsig::hash_normalized_str(tok_b),
+            "distinct operator token sequences (`&&` vs `& &`) must not collide"
+        );
+    }
 }
