@@ -11,7 +11,7 @@ path = "src/main.rs"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
-klaw-spec = { git = "https://github.com/klaw-lean4/klaw-spec.git", tag = "v0.1.0" }
+klaw-spec = { git = "https://github.com/klaw-lean4/klaw-spec.git", tag = "v0.1.1" }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip", "deflate"] }
 serde = { version = "1", features = ["derive"] }

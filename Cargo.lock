@@ -828,7 +828,7 @@ dependencies = [
 [[package]]
 name = "klaw-spec"
 version = "0.1.0"
-source = "git+https://github.com/klaw-lean4/klaw-spec.git?tag=v0.1.0#c3d4d3521aa9b26d8e597cef04b189bb89ed470d"
+source = "git+https://github.com/klaw-lean4/klaw-spec.git?tag=v0.1.1#c07e904f0aca61ba3abcc10c0460aa32d9babd3f"
 dependencies = [
  "schemars",
  "serde",

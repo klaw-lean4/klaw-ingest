@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 encoding_rs = "0.8"
-klaw-spec = { git = "https://github.com/klaw-lean4/klaw-spec.git", tag = "v0.1.0" }
+klaw-spec = { git = "https://github.com/klaw-lean4/klaw-spec.git", tag = "v0.1.1" }
 md-5 = "0.10"
 quick-xml = "0.37"
 rayon = "1"
