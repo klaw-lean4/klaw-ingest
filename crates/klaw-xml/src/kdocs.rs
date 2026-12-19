@@ -252,6 +252,29 @@ fn sec_code(name: &str) -> i64 {
     }
 }
 
+pub(crate) fn sec_name_of(code_idx: i64) -> &'static str {
+    match code_idx {
+        1 => "주문",
+        2 => "판결요지",
+        3 => "결정요지",
+        4 => "재결요지",
+        5 => "회답",
+        6 => "별표",
+        7 => "서식",
+        8 => "부록",
+        9 => "구조문",
+        10 => "신조문",
+        11 => "삼단비교",
+        12 => "위임정보",
+        13 => "관련법령",
+        14 => "체계도",
+        15 => "용어정의",
+        16 => "용어연계",
+        17 => "목록",
+        _ => "부록",
+    }
+}
+
 struct CaseSpec {
     id_tags: &'static [&'static str],
     no_tags: &'static [&'static str],
@@ -756,6 +779,10 @@ const LEVEL_TABLE: &[(&str, i64)] = &[
     ("조례", 5),
     ("규칙", 6),
 ];
+
+pub(crate) fn level_of_statute(kind: &str, name: &str) -> i64 {
+    level_of(kind, name)
+}
 
 /// 법령 위계 번호 (`klaw-rec::text::level_of`와 최장 일치 규칙을 맞추되, 학칙·공단 규정 폴백은 4로 둔다).
 fn level_of(kind: &str, name: &str) -> i64 {

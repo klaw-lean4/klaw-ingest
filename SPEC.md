@@ -9,7 +9,8 @@
    - Fetches law.go.kr OpenAPI XML targets (93 enumerable targets) and NTS tax law documents into deterministic snapshot directory layouts.
    - Supports incremental resume and `--reuse-from` hardlink deduplication for unchanged documents.
 2. **XML AST Parsing (`klaw-xml` / `klaw_xml`)**
-   - Parses Korean statutory XML into structured article/paragraph/item/subitem (조·항·호·목) ASTs, expiry metadata, and structural signals.
+   - Parses Korean statutory XML into structured article/paragraph/item/subitem (조·항·호·목) ASTs, expiry metadata, and structural signals via typed `serde::Serialize` records.
+   - Emits and verifies canonical `klaw-spec` (`v0.1.0`) `klaw.spec.v1.ast` streams (`StreamHeader` + `AstUnit` + `ScopeEnvelope`, `0..=6`/`9` hierarchy alignment, exclusive temp-file staging, strict coordinate/blank-line checks) via `klaw-xml emit-ast` and `klaw-xml verify-ast`.
 3. **Snapshot Input Auditing (`klaw-audit`)**
    - Audits raw XML snapshot directories for encoding, well-formedness, and coverage boundaries before downstream compilation.
 4. **M4 Assembly Bills Design (`docs/design/assembly-bills.md`)**
