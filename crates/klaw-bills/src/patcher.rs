@@ -128,12 +128,26 @@ fn cross_statute_header_re() -> &'static Regex {
     })
 }
 
+/// Target clause of a `다른 법률의 개정` block. Real bills and statutes write the amended
+/// statute either quoted (`「전자정부법」 일부를 다음과 같이 개정한다.`) or, more commonly, unquoted
+/// (`① 전자정부법 일부를 다음과 같이 개정한다.`), sometimes with a `법률 제N호` prefix.
+/// Capture group 1 is the quoted name, group 2 the unquoted name.
 fn cross_statute_target_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^(?:[①-⑳]|\d+\.)?\s*「([^」]+)」\s*일부를\s*다음과\s*같이\s*개정한다\.?$")
-            .unwrap()
+        Regex::new(
+            r"^(?:[①-⑳]|\d+\.)?\s*(?:법률\s*제\d+호\s*)?(?:「\s*([^」]+?)\s*」|(.+?))\s*일부를\s*다음과\s*같이\s*개정한다\.?$",
+        )
+        .unwrap()
     })
+}
+
+/// Extracts the statute name captured by `cross_statute_target_re` or `cross_statute_abolish_re`.
+fn cross_statute_target_name(caps: &regex::Captures<'_>) -> Option<String> {
+    caps.get(1)
+        .or_else(|| caps.get(2))
+        .map(|m| m.as_str().trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn is_addendum_start(line: &str) -> bool {
@@ -157,7 +171,10 @@ fn is_addendum_start(line: &str) -> bool {
 fn cross_statute_abolish_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^(?:[①-⑳]|\d+\.)?\s*「([^」]+)」(?:은|는|을|를)\s*폐지한다\.?$").unwrap()
+        Regex::new(
+            r"^(?:[①-⑳]|\d+\.)?\s*(?:법률\s*제\d+호\s*)?(?:「\s*([^」]+?)\s*」|(.+?))\s*(?:은|는|을|를)?\s*폐지한다\.?$",
+        )
+        .unwrap()
     })
 }
 
@@ -422,16 +439,17 @@ pub fn parse_addendum_cross_statute_amendments(
         }
 
         if let Some(caps) = cross_statute_target_re().captures(line) {
-            flush(&mut current_block, &mut results);
-            let statute_name = caps[1].trim().to_string();
-            let target_doc = target_statute_doc(doc, &statute_name, addendum_eff_date);
-            current_block = Some(CrossStatuteAmendment {
-                addendum_article: current_addendum_article.clone().unwrap_or_default(),
-                target_statute: statute_name,
-                target_doc,
-                effective_date: addendum_eff_date,
-                operations: Vec::new(),
-            });
+            if let Some(statute_name) = cross_statute_target_name(&caps) {
+                flush(&mut current_block, &mut results);
+                let target_doc = target_statute_doc(doc, &statute_name, addendum_eff_date);
+                current_block = Some(CrossStatuteAmendment {
+                    addendum_article: current_addendum_article.clone().unwrap_or_default(),
+                    target_statute: statute_name,
+                    target_doc,
+                    effective_date: addendum_eff_date,
+                    operations: Vec::new(),
+                });
+            }
             idx += 1;
             continue;
         }
@@ -439,21 +457,22 @@ pub fn parse_addendum_cross_statute_amendments(
         if let Some(caps) = cross_statute_abolish_re().captures(line) {
             // klaw.spec.v1.bill_patch has no abolition variant yet (spec RFC
             // territory); preserve it explicitly instead of dropping it.
-            flush(&mut current_block, &mut results);
-            let statute_name = caps[1].trim().to_string();
-            let target_doc = target_statute_doc(doc, &statute_name, addendum_eff_date);
-            let target = UnitCoord(target_doc.clone(), "부칙".to_string(), None, None, None);
-            current_block = Some(CrossStatuteAmendment {
-                addendum_article: current_addendum_article.clone().unwrap_or_default(),
-                target_statute: statute_name,
-                target_doc,
-                effective_date: addendum_eff_date,
-                operations: vec![PartialAmendOp::TransitionalCondition {
-                    target,
-                    condition_text: line.to_string(),
-                    effective_from: Some(addendum_eff_date),
-                }],
-            });
+            if let Some(statute_name) = cross_statute_target_name(&caps) {
+                flush(&mut current_block, &mut results);
+                let target_doc = target_statute_doc(doc, &statute_name, addendum_eff_date);
+                let target = UnitCoord(target_doc.clone(), "부칙".to_string(), None, None, None);
+                current_block = Some(CrossStatuteAmendment {
+                    addendum_article: current_addendum_article.clone().unwrap_or_default(),
+                    target_statute: statute_name,
+                    target_doc,
+                    effective_date: addendum_eff_date,
+                    operations: vec![PartialAmendOp::TransitionalCondition {
+                        target,
+                        condition_text: line.to_string(),
+                        effective_from: Some(addendum_eff_date),
+                    }],
+                });
+            }
             idx += 1;
             continue;
         }

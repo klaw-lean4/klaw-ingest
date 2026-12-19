@@ -497,3 +497,50 @@ fn addendum_same_line_abolition_proviso_and_false_start_controls() {
             if condition_text.contains("폐지한다")
     ));
 }
+
+#[test]
+fn addendum_cross_statute_unquoted_statute_names_are_parsed() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+    // Real statutes and bills usually write the amended statute without 「」, often on the
+    // same line as the article header.
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제2조(다른 법률의 개정) ① 전자정부법 일부를 다음과 같이 개정한다.
+제10조제2항 중 \"종전 시스템\"을 \"통합 시스템\"으로 한다.
+② 정보통신망 이용촉진 및 정보보호 등에 관한 법률 일부를 다음과 같이 개정한다.
+제22조제3항 중 \"기존\"을 \"변경\"으로 한다.
+③ 법률 제19910호 해양이용영향평가법 일부를 다음과 같이 개정한다.
+제9조제1항 중 \"기존 절차\"를 \"변경 절차\"로 한다.
+제3조(다른 법률의 폐지)
+① 구 전자정부법은 폐지한다.
+";
+
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    assert_eq!(cross.len(), 4, "unquoted target clauses must not be dropped: {cross:?}");
+    assert_eq!(cross[0].target_statute, "전자정부법");
+    assert_eq!(cross[0].effective_date, CalendarDate::new(2026, 9, 1).unwrap());
+    assert_eq!(cross[0].operations.len(), 1);
+    assert!(matches!(cross[0].operations[0], PartialAmendOp::ReplaceSpan { .. }));
+
+    assert_eq!(
+        cross[1].target_statute,
+        "정보통신망 이용촉진 및 정보보호 등에 관한 법률"
+    );
+    assert_eq!(cross[1].operations.len(), 1);
+
+    assert_eq!(cross[2].target_statute, "해양이용영향평가법");
+    assert_eq!(cross[2].operations.len(), 1);
+
+    assert_eq!(cross[3].target_statute, "구 전자정부법");
+    assert!(matches!(
+        &cross[3].operations[0],
+        PartialAmendOp::TransitionalCondition { condition_text, .. }
+            if condition_text.contains("폐지한다")
+    ));
+
+    let ops = parse_partial_amend_ops(&doc, body, default_eff);
+    assert!(ops.is_empty(), "cross-statute directives must not leak into primary ops: {ops:?}");
+}
