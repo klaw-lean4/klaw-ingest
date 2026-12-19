@@ -6,9 +6,10 @@ use klaw_bills::crosscheck::{
     cross_check_against_table, unit_coord_key, ComparisonRow, CrossCheckStatus,
 };
 use klaw_bills::patcher::{
-    build_legislative_patch, classify_bill, parse_partial_amend_ops, parse_unit_coord,
-    read_bill_patch_jsonl, write_bill_patch_jsonl, AmendmentKind, BILL_PATCH_PRODUCER,
-    BILL_PATCH_SCHEMA_ID,
+    build_all_legislative_patches, build_cross_statute_patches, build_legislative_patch,
+    classify_bill, parse_addendum_cross_statute_amendments, parse_partial_amend_ops,
+    parse_unit_coord, read_bill_patch_jsonl, write_bill_patch_jsonl, AmendmentKind,
+    BILL_PATCH_PRODUCER, BILL_PATCH_SCHEMA_ID,
 };
 use klaw_spec::bill_patch::{LegislativePatch, PartialAmendOp};
 use klaw_spec::{CalendarDate, Conservation, CorpusKind, DocUid, UnitCoord};
@@ -300,4 +301,404 @@ fn crosscheck_reports_verified_baseline_mismatch_and_needs_review() {
         outcomes[2].status,
         CrossCheckStatus::NeedsReview { .. }
     ));
+}
+
+#[test]
+fn addendum_parses_cross_statute_amendments_and_extended_conditions() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+제3조제1항 중 \"옛 기준\"을 \"새 기준\"으로 한다.
+제4조(다른 법률의 언급) 이 법에서 정하지 않은 사항은 「전자정부법」 제2조에 따른다.
+부칙
+제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제2조(적용례) 제3조제1항의 개정규정은 이 법 시행 후 최초로 신청하는 건부터 적용한다.
+제3조(다른 법률의 개정)
+① 「전자정부법」 일부를 다음과 같이 개정한다.
+제10조제2항 중 \"종전 시스템\"을 \"통합 시스템\"으로 한다.
+제12조제1항을 삭제한다.
+② 「정보통신망 이용촉진 및 정보보호 등에 관한 법률」 일부를 다음과 같이 개정한다.
+제22조제3항을 다음과 같이 신설한다.
+③ 사업자는 변경 내용을 지체 없이 통지하여야 한다.
+제25조제1항을 제25조제2항으로 한다.
+제4조(경과조치) 이 법 시행 당시 종전의 예에 따라 처리한 사항은 유효한 것으로 본다.
+제5조(유효기간) 제3조제1항은 2028년 12월 31일까지 효력을 잃는다.
+";
+
+    let primary_ops = parse_partial_amend_ops(&doc, body, default_eff);
+    // 1 body replace + 3 addendum transitional/application/expiry ops (cross-statute directives must NOT leak here)
+    assert_eq!(primary_ops.len(), 4, "unexpected primary ops: {primary_ops:?}");
+    assert!(matches!(primary_ops[0], PartialAmendOp::ReplaceSpan { .. }));
+    assert!(matches!(
+        &primary_ops[1],
+        PartialAmendOp::TransitionalCondition { condition_text, effective_from, .. }
+            if condition_text.contains("적용례")
+                && *effective_from == Some(CalendarDate::new(2026, 9, 1).unwrap())
+    ));
+    assert!(matches!(
+        &primary_ops[2],
+        PartialAmendOp::TransitionalCondition { condition_text, .. }
+            if condition_text.contains("종전의 예")
+    ));
+    assert!(matches!(
+        &primary_ops[3],
+        PartialAmendOp::TransitionalCondition { condition_text, effective_from, .. }
+            if condition_text.contains("효력을 잃는다")
+                && *effective_from == Some(CalendarDate::new(2026, 9, 1).unwrap())
+    ));
+
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    assert_eq!(cross.len(), 2, "expected 2 target statutes: {cross:?}");
+
+    assert_eq!(cross[0].addendum_article, "제3조");
+    assert_eq!(cross[0].target_statute, "전자정부법");
+    assert_eq!(cross[0].target_doc.raw_id, "statute:전자정부법");
+    assert_eq!(cross[0].effective_date, CalendarDate::new(2026, 9, 1).unwrap());
+    assert_eq!(cross[0].operations.len(), 2);
+    assert!(matches!(cross[0].operations[0], PartialAmendOp::ReplaceSpan { .. }));
+    assert!(matches!(cross[0].operations[1], PartialAmendOp::DeleteUnit { .. }));
+
+    assert_eq!(cross[1].target_statute, "정보통신망 이용촉진 및 정보보호 등에 관한 법률");
+    assert_eq!(cross[1].operations.len(), 2);
+    assert!(matches!(
+        &cross[1].operations[0],
+        PartialAmendOp::InsertUnit { text, .. } if text.contains("지체 없이 통지")
+    ));
+    assert!(matches!(cross[1].operations[1], PartialAmendOp::RenumberUnit { .. }));
+
+    let cross_patches = build_cross_statute_patches(&doc, body, default_eff);
+    assert_eq!(cross_patches.len(), 2);
+    let all_patches = build_all_legislative_patches(
+        doc,
+        "개인정보 보호법 일부개정법률안",
+        body,
+        default_eff,
+    );
+    assert_eq!(all_patches.len(), 3);
+}
+
+#[test]
+fn addendum_cross_statute_negative_control_ignores_body_mentions() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 5, 1).unwrap();
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+제5조(다른 법률과의 관계) 이 법은 「전자정부법」 제3조에 우선하여 적용한다.
+제6조제1항 중 \"기관\"을 \"행정기관\"으로 한다.
+부칙
+제1조(시행일) 이 법은 공포한 날부터 시행한다.
+";
+
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    assert!(cross.is_empty(), "body reference must not be parsed as cross-statute amendment: {cross:?}");
+    let ops = parse_partial_amend_ops(&doc, body, default_eff);
+    assert_eq!(ops.len(), 1);
+}
+
+#[test]
+fn addendum_expiry_date_does_not_leak_and_insert_heading_not_truncated() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+    // 유효기간 (expiry 2028-12-31) precedes both the cross-statute article and
+    // a later 경과조치; 시행일 (2026-09-01) must remain their effective date.
+    // Inserted units start with their own article heading in body and 부칙.
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+제3조를 다음과 같이 신설한다.
+제3조(정의) 이 법에서 사용하는 용어의 뜻은 다음과 같다.
+1. \"개인정보\"란 살아 있는 개인에 관한 정보를 말한다.
+제4조제1항을 삭제한다.
+부칙
+제1조(유효기간) 제3조는 2028년 12월 31일까지 효력을 잃는다.
+제2조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제3조(다른 법률의 개정)
+① 「전자정부법」 일부를 다음과 같이 개정한다.
+제10조를 다음과 같이 신설한다.
+제10조(전자문서) 행정기관은 전자문서를 작성할 수 있다.
+② 「주민등록법」 일부를 다음과 같이 개정한다.
+제11조제1항 중 \"시장\"을 \"구청장\"으로 한다.
+제4조(경과조치) 이 법 시행 당시 종전의 예에 따라 처리한 사항은 유효한 것으로 본다.
+";
+    let ops = parse_partial_amend_ops(&doc, body, default_eff);
+    // Positive: body insert keeps heading + item line (not truncated at heading).
+    assert!(matches!(
+        &ops[0],
+        PartialAmendOp::InsertUnit { text, .. }
+            if text.contains("제3조(정의)") && text.contains("살아 있는 개인")
+    ), "body insert truncated: {ops:?}");
+    assert!(matches!(ops[1], PartialAmendOp::DeleteUnit { .. }));
+    // Expiry date stays on its own condition only.
+    assert!(matches!(
+        &ops[2],
+        PartialAmendOp::TransitionalCondition { effective_from, .. }
+            if *effective_from == Some(CalendarDate::new(2026, 9, 1).unwrap())
+    ));
+    // Negative control: later 경과조치 gets 시행일, not the expiry date.
+    assert!(matches!(
+        &ops[3],
+        PartialAmendOp::TransitionalCondition { condition_text, effective_from, .. }
+            if condition_text.contains("경과조치")
+                && *effective_from == Some(CalendarDate::new(2026, 9, 1).unwrap())
+    ), "expiry leaked into 경과조치: {ops:?}");
+
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    assert_eq!(cross.len(), 2, "{cross:?}");
+    // Negative control: cross-statute effective date is 시행일, not expiry.
+    assert_eq!(cross[0].effective_date, CalendarDate::new(2026, 9, 1).unwrap());
+    assert_eq!(cross[0].target_doc.eff_date, CalendarDate::new(2026, 9, 1).unwrap());
+    // Positive: cross insert keeps its own heading line.
+    assert!(matches!(
+        &cross[0].operations[0],
+        PartialAmendOp::InsertUnit { text, .. }
+            if text.contains("제10조(전자문서)") && text.contains("전자문서를 작성")
+    ), "cross insert truncated: {cross:?}");
+    assert_eq!(cross[1].effective_date, CalendarDate::new(2026, 9, 1).unwrap());
+}
+
+#[test]
+fn addendum_same_line_abolition_proviso_and_false_start_controls() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+    // Same-line header+target+directive, abolition block, 다만 proviso,
+    // 경과조치 기준일, and a body line starting with 부칙 that is not a heading.
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙 제1조에 따라 정하는 사항은 대통령령으로 정한다.
+제3조제1항 중 \"옛 기준\"을 \"새 기준\"으로 한다.
+부칙
+제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+다만, 제3조의 개정규정은 2027년 1월 1일부터 시행한다.
+제2조(경과조치) 2020년 1월 1일 당시 종전의 예에 따라 처리한 사항은 유효한 것으로 본다.
+제3조(다른 법률의 개정) ① 「전자정부법」 일부를 다음과 같이 개정한다. 제10조제2항 중 \"종전\"을 \"통합\"으로 한다.
+제4조(다른 법률의 폐지)
+① 「구 전자정부법」은 폐지한다.
+";
+    let ops = parse_partial_amend_ops(&doc, body, default_eff);
+    // Body directive after the false 부칙 start is preserved; 경과조치
+    // effective_from is 시행일, not its 2020 기준일 nor the 다만 date.
+    assert!(matches!(ops[0], PartialAmendOp::ReplaceSpan { .. }), "{ops:?}");
+    assert!(matches!(
+        &ops[1],
+        PartialAmendOp::TransitionalCondition { effective_from, .. }
+            if *effective_from == Some(CalendarDate::new(2026, 9, 1).unwrap())
+    ), "{ops:?}");
+
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    assert_eq!(cross.len(), 2, "{cross:?}");
+    assert_eq!(cross[0].target_statute, "전자정부법");
+    assert_eq!(cross[0].effective_date, CalendarDate::new(2026, 9, 1).unwrap());
+    assert!(matches!(cross[0].operations[0], PartialAmendOp::ReplaceSpan { .. }));
+    // Abolition is preserved explicitly, not silently dropped.
+    assert_eq!(cross[1].target_statute, "구 전자정부법");
+    assert!(matches!(
+        &cross[1].operations[0],
+        PartialAmendOp::TransitionalCondition { condition_text, .. }
+            if condition_text.contains("폐지한다")
+    ));
+}
+
+#[test]
+fn addendum_cross_statute_unquoted_statute_names_are_parsed() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+    // Real statutes and bills usually write the amended statute without 「」, often on the
+    // same line as the article header.
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제2조(다른 법률의 개정) ① 전자정부법 일부를 다음과 같이 개정한다.
+제10조제2항 중 \"종전 시스템\"을 \"통합 시스템\"으로 한다.
+② 정보통신망 이용촉진 및 정보보호 등에 관한 법률 일부를 다음과 같이 개정한다.
+제22조제3항 중 \"기존\"을 \"변경\"으로 한다.
+③ 법률 제19910호 해양이용영향평가법 일부를 다음과 같이 개정한다.
+제9조제1항 중 \"기존 절차\"를 \"변경 절차\"로 한다.
+제3조(다른 법률의 폐지)
+① 구 전자정부법은 폐지한다.
+";
+
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    assert_eq!(cross.len(), 4, "unquoted target clauses must not be dropped: {cross:?}");
+    assert_eq!(cross[0].target_statute, "전자정부법");
+    assert_eq!(cross[0].effective_date, CalendarDate::new(2026, 9, 1).unwrap());
+    assert_eq!(cross[0].operations.len(), 1);
+    assert!(matches!(cross[0].operations[0], PartialAmendOp::ReplaceSpan { .. }));
+
+    assert_eq!(
+        cross[1].target_statute,
+        "정보통신망 이용촉진 및 정보보호 등에 관한 법률"
+    );
+    assert_eq!(cross[1].operations.len(), 1);
+
+    assert_eq!(cross[2].target_statute, "해양이용영향평가법");
+    assert_eq!(cross[2].operations.len(), 1);
+
+    assert_eq!(cross[3].target_statute, "구 전자정부법");
+    assert!(matches!(
+        &cross[3].operations[0],
+        PartialAmendOp::TransitionalCondition { condition_text, .. }
+            if condition_text.contains("폐지한다")
+    ));
+
+    let ops = parse_partial_amend_ops(&doc, body, default_eff);
+    assert!(ops.is_empty(), "cross-statute directives must not leak into primary ops: {ops:?}");
+}
+
+#[test]
+fn addendum_cross_statute_insert_keeps_keyword_titles_and_second_heading() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제2조(다른 법률의 개정)
+① 「전자정부법」 일부를 다음과 같이 개정한다.
+제5조를 다음과 같이 신설한다.
+제5조(다른 법률과의 관계) 이 법은 다른 법률에 우선한다.
+제11조(신고) 사업자는 변경을 신고하여야 한다.
+제25조제1항을 삭제한다.
+제3조(다른 법령과의 관계) 이 법 시행 당시 종전의 규정에 따른다.
+";
+
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    assert_eq!(cross.len(), 1, "{cross:?}");
+    assert_eq!(cross[0].operations.len(), 2, "{:?}", cross[0].operations);
+    match &cross[0].operations[0] {
+        PartialAmendOp::InsertUnit { text, .. } => {
+            assert!(
+                text.contains("제5조(다른 법률과의 관계) 이 법은 다른 법률에 우선한다."),
+                "keyword title dropped: {text:?}"
+            );
+            assert!(text.contains("제11조(신고)"), "second heading dropped: {text:?}");
+            assert!(
+                !text.contains("다른 법령과의 관계"),
+                "next 부칙 article must end the inserted body: {text:?}"
+            );
+        }
+        other => panic!("expected InsertUnit, got {other:?}"),
+    }
+    assert!(matches!(cross[0].operations[1], PartialAmendOp::DeleteUnit { .. }));
+}
+
+#[test]
+fn addendum_effective_date_ignores_article_internal_from_sijeong_dates() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(경과조치) ① 제5조의 개정규정은 2027년 1월 1일부터 시행되는 사업부터 적용하며 종전의 예에 따른다.
+제2조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제3조(다른 법률의 개정) ① 전자정부법 일부를 다음과 같이 개정한다.
+제10조제2항 중 \"종전\"을 \"통합\"으로 한다.
+";
+
+    let ops = parse_partial_amend_ops(&doc, body, default_eff);
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        PartialAmendOp::TransitionalCondition { effective_from, .. }
+            if *effective_from == Some(CalendarDate::new(2026, 9, 1).unwrap())
+    )), "{ops:?}");
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    assert_eq!(cross.len(), 1);
+    assert_eq!(cross[0].effective_date, CalendarDate::new(2026, 9, 1).unwrap());
+
+    let relative = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(적용례) 2027년 1월 1일부터 시행되는 사업에 적용한다.
+제2조(시행일) 이 법은 공포 후 6개월이 경과한 날부터 시행한다.
+";
+    let cross_rel = parse_addendum_cross_statute_amendments(&doc, relative, default_eff);
+    assert!(cross_rel.is_empty());
+    let ops_rel = parse_partial_amend_ops(&doc, relative, default_eff);
+    assert!(matches!(
+        &ops_rel[0],
+        PartialAmendOp::TransitionalCondition { effective_from, .. }
+            if *effective_from == Some(default_eff)
+    ), "{ops_rel:?}");
+}
+
+#[test]
+fn addendum_start_with_spaced_buchik_article_form_is_accepted() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부 칙 제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+부 칙 제2조(다른 법률의 개정) ① 전자정부법 일부를 다음과 같이 개정한다.
+제10조제2항 중 \"종전\"을 \"통합\"으로 한다.
+";
+
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    assert_eq!(cross.len(), 1, "{cross:?}");
+    assert_eq!(cross[0].target_statute, "전자정부법");
+    assert_eq!(cross[0].effective_date, CalendarDate::new(2026, 9, 1).unwrap());
+    let ops = parse_partial_amend_ops(&doc, body, default_eff);
+    assert!(ops.is_empty(), "cross-statute directives must not leak into primary ops: {ops:?}");
+}
+
+#[test]
+fn addendum_same_line_multiple_directives_are_all_kept() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제2조(다른 법률의 개정) ① 「전자정부법」 일부를 다음과 같이 개정한다. 제10조제2항 중 \"종전\"을 \"통합\"으로 한다. 제11조제1항을 삭제한다.
+";
+
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    assert_eq!(cross.len(), 1, "{cross:?}");
+    assert_eq!(cross[0].operations.len(), 2, "{:?}", cross[0].operations);
+    assert!(matches!(cross[0].operations[0], PartialAmendOp::ReplaceSpan { .. }));
+    assert!(matches!(cross[0].operations[1], PartialAmendOp::DeleteUnit { .. }));
+}
+
+#[test]
+fn addendum_multiple_abolished_statutes_become_separate_entries() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제2조(다른 법률의 폐지)
+① 「구 전자정부법」 및 「구 주민등록법」은 폐지한다.
+";
+
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    assert_eq!(cross.len(), 2, "{cross:?}");
+    assert_eq!(cross[0].target_statute, "구 전자정부법");
+    assert_eq!(cross[1].target_statute, "구 주민등록법");
+    for entry in &cross {
+        assert!(matches!(
+            &entry.operations[0],
+            PartialAmendOp::TransitionalCondition { condition_text, .. }
+                if condition_text.contains("폐지한다")
+        ));
+    }
+}
+
+#[test]
+fn addendum_abolish_does_not_capture_ordinary_sentence() {
+    let doc = sample_doc();
+    let default_eff = CalendarDate::new(2026, 1, 1).unwrap();
+    let body = "\
+개인정보 보호법 일부를 다음과 같이 개정한다.
+부칙
+제1조(시행일) 이 법은 2026년 9월 1일부터 시행한다.
+제2조(다른 법률의 개정) ① 「전자정부법」 일부를 다음과 같이 개정한다.
+이 사업을 폐지한다.
+제10조제2항 중 \"종전\"을 \"통합\"으로 한다.
+";
+
+    let cross = parse_addendum_cross_statute_amendments(&doc, body, default_eff);
+    assert_eq!(cross.len(), 1, "{cross:?}");
+    assert_eq!(cross[0].target_statute, "전자정부법");
+    assert_eq!(cross[0].operations.len(), 1, "{:?}", cross[0].operations);
+    assert!(matches!(cross[0].operations[0], PartialAmendOp::ReplaceSpan { .. }));
 }
