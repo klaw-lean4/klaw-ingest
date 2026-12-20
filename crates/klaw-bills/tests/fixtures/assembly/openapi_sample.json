@@ -1,0 +1,43 @@
+{
+  "nzmimeepazxkubdpn": [
+    {
+      "head": [
+        {
+          "list_total_count": 2
+        },
+        {
+          "RESULT": {
+            "CODE": "INFO-000",
+            "MESSAGE": "정상 처리되었습니다."
+          }
+        }
+      ]
+    },
+    {
+      "row": [
+        {
+          "BILL_ID": "PRC_A2B4C0D6E0F1",
+          "BILL_NO": "2200001",
+          "BILL_NAME": "개인정보 보호법 일부개정법률안",
+          "PROPOSER": "홍길동의원 등 12인",
+          "PROPOSE_DT": "2026-03-15",
+          "COMMITTEE": "정무위원회",
+          "PROC_RESULT": "계류",
+          "DETAIL_LINK": "https://likms.assembly.go.kr/bill/billDetail.do?billId=PRC_A2B4C0D6E0F1",
+          "AGE": "22"
+        },
+        {
+          "BILL_ID": "PRC_A2B4C0D6E0F2",
+          "BILL_NO": "2200002",
+          "BILL_NAME": "인공지능 기본법안",
+          "PROPOSER": "김철수의원 등 15인",
+          "PROPOSE_DT": "2026-04-01",
+          "COMMITTEE": "과학기술정보방송통신위원회",
+          "PROC_RESULT": "",
+          "DETAIL_LINK": "https://likms.assembly.go.kr/bill/billDetail.do?billId=PRC_A2B4C0D6E0F2",
+          "AGE": "22"
+        }
+      ]
+    }
+  ]
+}

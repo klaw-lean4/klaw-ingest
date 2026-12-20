@@ -7,6 +7,10 @@ use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+use serde::ser::SerializeStruct;
+use serde::{Serialize, Serializer};
+
+#[derive(Serialize)]
 pub struct ExpiryTarget {
     pub art: Int,
     pub para: Int,
@@ -24,6 +28,23 @@ pub struct ExpirySkipped {
     pub tgt: Option<(Int, Int, Int)>,
 }
 
+impl Serialize for ExpirySkipped {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let len = if self.tgt.is_some() { 6 } else { 3 };
+        let mut st = serializer.serialize_struct("ExpirySkipped", len)?;
+        st.serialize_field("why", &self.why)?;
+        st.serialize_field("prom", &self.prom)?;
+        st.serialize_field("quote", &self.quote)?;
+        if let Some((a, p, it)) = &self.tgt {
+            st.serialize_field("art", a)?;
+            st.serialize_field("para", p)?;
+            st.serialize_field("item", it)?;
+        }
+        st.end()
+    }
+}
+
+#[derive(Serialize)]
 pub struct Expiry {
     pub targets: Vec<ExpiryTarget>,
     pub skipped: Vec<ExpirySkipped>,
