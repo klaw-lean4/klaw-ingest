@@ -96,19 +96,52 @@ fn client_error_path_redacts_api_key() {
 
 #[test]
 fn client_sends_user_agent_header_to_openapi_endpoint() {
-    use std::io::{Read, Write};
+    use std::io::{ErrorKind, Read, Write};
     use std::net::TcpListener;
     use std::thread;
+    use std::time::{Duration, Instant};
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind local loopback listener");
     let addr = listener.local_addr().unwrap();
-    let expected_ua = klaw_bills::client::USER_AGENT.to_string();
+    // 기대값은 구현 상수(USER_AGENT)가 아니라 패키지 메타데이터에서 독립적으로 파생한다.
+    let expected_ua = format!("klaw-bills/{}", env!("CARGO_PKG_VERSION"));
 
     let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept loopback client");
-        let mut buf = [0u8; 4096];
-        let n = stream.read(&mut buf).expect("read HTTP request");
-        let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+        // 연결이 오지 않아도 테스트가 매달리지 않도록 accept 와 read 모두에 마감을 둔다.
+        listener
+            .set_nonblocking(true)
+            .expect("set loopback listener nonblocking");
+        let accept_deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < accept_deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("accept loopback client: {e}"),
+            }
+        };
+        stream
+            .set_nonblocking(false)
+            .expect("set loopback stream blocking");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set loopback read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set loopback write timeout");
+
+        // TCP 분할로 헤더가 나뉘어 도착해도 헤더 종료(CRLF CRLF)까지 모은다.
+        let mut req_bytes = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !req_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut chunk).expect("read HTTP request");
+            if n == 0 {
+                break;
+            }
+            req_bytes.extend_from_slice(&chunk[..n]);
+        }
+        let req_text = String::from_utf8_lossy(&req_bytes).to_string();
 
         let body = r#"{"nzmimeepazxkubdpn":[{"head":[{"list_total_count":0},{"RESULT":{"CODE":"INFO-000","MESSAGE":"정상 처리되었습니다."}}]},{"row":[]}]}"#;
         let resp = format!(
@@ -116,7 +149,9 @@ fn client_sends_user_agent_header_to_openapi_endpoint() {
             body.len(),
             body
         );
-        stream.write_all(resp.as_bytes()).expect("write HTTP response");
+        stream
+            .write_all(resp.as_bytes())
+            .expect("write HTTP response");
         req_text
     });
 
@@ -135,6 +170,12 @@ fn client_sends_user_agent_header_to_openapi_endpoint() {
         .unwrap_or_else(|| panic!("missing User-Agent header in request:\n{req_text}"));
     let ua_value = ua_line.split_once(':').unwrap().1.trim();
     assert_eq!(ua_value, expected_ua);
+    assert!(
+        ua_value
+            .strip_prefix("klaw-bills/")
+            .is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.')),
+        "User-Agent must be klaw-bills/<version>, got {ua_value:?}"
+    );
     assert_eq!(page.result_code, "INFO-000");
     assert!(!page.source_url_redacted.contains(secret));
 }
