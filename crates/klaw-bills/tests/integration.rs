@@ -95,6 +95,51 @@ fn client_error_path_redacts_api_key() {
 }
 
 #[test]
+fn client_sends_user_agent_header_to_openapi_endpoint() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local loopback listener");
+    let addr = listener.local_addr().unwrap();
+    let expected_ua = klaw_bills::client::USER_AGENT.to_string();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept loopback client");
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).expect("read HTTP request");
+        let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+
+        let body = r#"{"nzmimeepazxkubdpn":[{"head":[{"list_total_count":0},{"RESULT":{"CODE":"INFO-000","MESSAGE":"정상 처리되었습니다."}}]},{"row":[]}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).expect("write HTTP response");
+        req_text
+    });
+
+    let secret = "SYNTHETIC_UA_TEST_KEY";
+    let key = AssemblyApiKey::from_raw(secret).unwrap();
+    let endpoint = format!("http://{addr}/portal/openapi/nzmimeepazxkubdpn");
+    let client = OpenAssemblyClient::with_endpoint(key, endpoint).unwrap();
+    let page = client
+        .fetch_bills(&BillQuery::new("22", 1, 1))
+        .expect("local loopback fetch should succeed");
+
+    let req_text = server.join().expect("join loopback server thread");
+    let ua_line = req_text
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("user-agent:"))
+        .unwrap_or_else(|| panic!("missing User-Agent header in request:\n{req_text}"));
+    let ua_value = ua_line.split_once(':').unwrap().1.trim();
+    assert_eq!(ua_value, expected_ua);
+    assert_eq!(page.result_code, "INFO-000");
+    assert!(!page.source_url_redacted.contains(secret));
+}
+
+#[test]
 fn parse_openapi_fixture_with_sha256_provenance() {
     let bytes = std::fs::read(fixture_path("openapi_sample.json")).unwrap();
     let page = parse_open_assembly_response(
