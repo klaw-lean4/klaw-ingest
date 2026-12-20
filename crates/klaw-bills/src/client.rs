@@ -8,6 +8,7 @@ use url::Url;
 
 pub const OPEN_ASSEMBLY_ENDPOINT: &str =
     "https://open.assembly.go.kr/portal/openapi/nzmimeepazxkubdpn";
+pub const USER_AGENT: &str = concat!("klaw-bills/", env!("CARGO_PKG_VERSION"));
 const SERVICE_KEY: &str = "nzmimeepazxkubdpn";
 const SUCCESS_CODE: &str = "INFO-000";
 
@@ -94,6 +95,7 @@ impl OpenAssemblyClient {
         endpoint: impl Into<String>,
     ) -> Result<Self, ClientError> {
         let http = reqwest::blocking::Client::builder()
+            .user_agent(USER_AGENT)
             .build()
             .map_err(|e| ClientError::Http(e.to_string()))?;
         Ok(Self {
