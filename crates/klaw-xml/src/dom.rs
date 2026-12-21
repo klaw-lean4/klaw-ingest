@@ -206,13 +206,20 @@ impl<'a> Dom<'a> {
     /// `s` 는 디코드하고 줄끝을 정규화한 글 (`normalize_eol`).
     pub fn parse(s: &'a str, strict: bool) -> Result<Dom<'a>, String> {
         if strict || has_doctype(s) {
-            let d = nesting_depth(s);
-            if d > MAX_DEPTH {
-                return Err(format!("XMLSyntaxError: document is nested too deeply (depth {d} > {MAX_DEPTH})"));
-            }
-            return Self::parse_rox(s);
+            return Self::parse_rox_checked(s);
         }
         Self::parse_quick(s)
+    }
+
+    /// roxmltree 경로에 들어가기 전에 중첩 깊이 상한을 확인한다(#763).
+    /// `parse_quick` 이 처리는 중 `Event::DocType` 을 만나면 루트 앞의 DOCTYPE 이 아니어도
+    /// 이 경로로 넘어오므로, 어느 쪽에서 들어와도 같은 상한을 받아야 한다(#15).
+    fn parse_rox_checked(s: &'a str) -> Result<Dom<'a>, String> {
+        let d = nesting_depth(s);
+        if d > MAX_DEPTH {
+            return Err(format!("XMLSyntaxError: document is nested too deeply (depth {d} > {MAX_DEPTH})"));
+        }
+        Self::parse_rox(s)
     }
 
     fn parse_quick(s: &'a str) -> Result<Dom<'a>, String> {
@@ -329,7 +336,7 @@ impl<'a> Dom<'a> {
                 }
                 Event::Comment(_) | Event::PI(_) => b.other(),
                 Event::Decl(_) => {}
-                Event::DocType(_) => return Self::parse_rox(s),
+                Event::DocType(_) => return Self::parse_rox_checked(s),
                 Event::Eof => break,
             }
         }
@@ -417,11 +424,37 @@ pub(crate) fn nesting_depth(s: &str) -> usize {
             continue;
         }
         if rest.starts_with("<!") {
-            // DOCTYPE (내부 부분집합의 `[...]` 포함)
+            // DOCTYPE (내부 부분집합의 `[...]` 포함). 따옴표 안의 `[`·`]`·`>` 는 문법이 아니다.
+            // 내부 부분집합 안의 주석·처리명령도 건너뛴다(#15).
+            let bytes = rest.as_bytes();
             let mut j = 2usize;
             let mut bracket = false;
-            while j < rest.len() {
-                match rest.as_bytes()[j] {
+            let mut quote = 0u8;
+            while j < bytes.len() {
+                let c = bytes[j];
+                if quote != 0 {
+                    if c == quote {
+                        quote = 0;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if bracket && bytes[j..].starts_with(b"<!--") {
+                    j += bytes[j + 4..]
+                        .windows(3)
+                        .position(|w| w == b"-->")
+                        .map_or(bytes.len() - j, |p| 4 + p + 3);
+                    continue;
+                }
+                if bracket && bytes[j..].starts_with(b"<?") {
+                    j += bytes[j + 2..]
+                        .windows(2)
+                        .position(|w| w == b"?>")
+                        .map_or(bytes.len() - j, |p| 2 + p + 2);
+                    continue;
+                }
+                match c {
+                    b'"' | b'\'' => quote = c,
                     b'[' => bracket = true,
                     b']' => bracket = false,
                     b'>' if !bracket => break,
