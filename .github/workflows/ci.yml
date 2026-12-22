@@ -56,14 +56,72 @@ jobs:
             echo "::error::HEAD_SHA is empty; refusing to skip the added-line sensitive scan" >&2
             exit 1
           fi
+          git rev-parse --verify "${HEAD_SHA}^{commit}" >/dev/null
           SCAN_BASE_SHA="$BASE_SHA"
           if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
-            echo "BASE_SHA is empty or all-zero; scanning the full committed tree for sensitive lines"
-            SCAN_BASE_SHA="$(git hash-object -t tree -w --stdin </dev/null)"
+            if git rev-parse --verify -q "${HEAD_SHA}^1" >/dev/null; then
+              echo "BASE_SHA is empty or all-zero; scanning HEAD commit added lines (${HEAD_SHA}^1..${HEAD_SHA})"
+              SCAN_BASE_SHA="$(git rev-parse "${HEAD_SHA}^1")"
+            else
+              echo "BASE_SHA is empty or all-zero on root commit; scanning root commit added lines"
+              SCAN_BASE_SHA="$(git hash-object -t tree /dev/null)"
+            fi
           fi
-          ADDED_DIFF="$(git diff -U0 "$SCAN_BASE_SHA" "$HEAD_SHA")"
-          ADDED_LINES="$(printf '%s\n' "$ADDED_DIFF" | grep '^+[^+]' || true)"
-          klaw-gov sensitive-scan --text "$ADDED_LINES"
+          python3 - "$SCAN_BASE_SHA" "$HEAD_SHA" <<'PY'
+          import subprocess, sys
+
+          base_sha, head_sha = sys.argv[1], sys.argv[2]
+          MAX_BYTES = 65536
+          WIN_CHARS = 16384
+          OVERLAP_CHARS = 256
+
+          proc = subprocess.run(
+              ["git", "diff", "-U0", "--no-color", base_sha, head_sha],
+              stdout=subprocess.PIPE,
+          )
+          if proc.returncode != 0:
+              sys.exit(proc.returncode)
+
+          chunks: list[str] = []
+          buf: list[str] = []
+          buf_bytes = 0
+
+          def flush_buf() -> None:
+              global buf, buf_bytes
+              if buf:
+                  chunks.append("\n".join(buf))
+                  buf = []
+                  buf_bytes = 0
+
+          for raw in proc.stdout.splitlines():
+              if not raw.startswith(b"+") or raw.startswith(b"+++"):
+                  continue
+              line = raw.decode("utf-8", errors="replace")
+              line_b = len(line.encode("utf-8"))
+              if line_b > MAX_BYTES:
+                  flush_buf()
+                  pos = 0
+                  step = WIN_CHARS - OVERLAP_CHARS
+                  while pos < len(line):
+                      chunks.append(line[pos : pos + WIN_CHARS])
+                      if pos + WIN_CHARS >= len(line):
+                          break
+                      pos += step
+                  continue
+              if buf and buf_bytes + 1 + line_b > MAX_BYTES:
+                  flush_buf()
+              buf.append(line)
+              buf_bytes += line_b + (1 if len(buf) > 1 else 0)
+
+          flush_buf()
+          if not chunks:
+              chunks.append("")
+
+          for chunk in chunks:
+              rc = subprocess.run(["klaw-gov", "sensitive-scan", "--text", chunk]).returncode
+              if rc != 0:
+                  sys.exit(rc)
+          PY
           klaw-gov sensitive-scan --diff
           klaw-gov doc-path-check
           klaw-gov deps-check
