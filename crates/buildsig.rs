@@ -54,6 +54,32 @@ pub fn compute_crate_code_sem_hash(manifest_dir: &Path) -> String {
         hasher.update(&(toml_norm.len() as u64).to_le_bytes());
         hasher.update(toml_norm.as_bytes());
     }
+    // 멤버 Cargo.toml 이 `.workspace = true` 상속을 사용하므로 워크스페이스 루트 Cargo.toml
+    // ([workspace.dependencies]·[profile.release]) 및 rust-toolchain.toml 변경 시에도 해시를 회전시킨다 (#28).
+    let ws_toml = manifest_dir.join("../../Cargo.toml");
+    if ws_toml.is_file() {
+        let ws_src = fs::read_to_string(&ws_toml)
+            .unwrap_or_else(|e| panic!("buildsig: failed to read {}: {e}", ws_toml.display()));
+        if ws_src.contains("[workspace]") {
+            println!("cargo:rerun-if-changed={}", ws_toml.display());
+            let ws_norm = strip_toml_comments(&ws_src);
+            hasher.update(b"../../Cargo.toml\0");
+            hasher.update(&(ws_norm.len() as u64).to_le_bytes());
+            hasher.update(ws_norm.as_bytes());
+
+            let ws_tc = manifest_dir.join("../../rust-toolchain.toml");
+            if ws_tc.is_file() {
+                println!("cargo:rerun-if-changed={}", ws_tc.display());
+                let tc_src = fs::read_to_string(&ws_tc).unwrap_or_else(|e| {
+                    panic!("buildsig: failed to read {}: {e}", ws_tc.display())
+                });
+                let tc_norm = strip_toml_comments(&tc_src);
+                hasher.update(b"../../rust-toolchain.toml\0");
+                hasher.update(&(tc_norm.len() as u64).to_le_bytes());
+                hasher.update(tc_norm.as_bytes());
+            }
+        }
+    }
     let hex = hasher.finalize_hex();
     format!("KLW_CODE_{}", &hex[..32])
 }
