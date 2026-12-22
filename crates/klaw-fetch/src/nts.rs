@@ -382,11 +382,21 @@ pub fn is_valid_nts_xml(path: &Path, expected_root: &str) -> bool {
     is_valid_nts_xml_bytes(&bytes, expected_root)
 }
 
+/// XML 1.0 Char (klaw-xml dom.rs `is_xml_char` 와 동일 범위)
+fn is_xml_char(c: char) -> bool {
+    matches!(c as u32, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
+}
+
 /// quick-xml 0.42 부터 `&...;` 는 `Event::GeneralRef` 로 따로 온다. 정의된 XML 엔티티 다섯 개와
-/// 문자 참조(`&#N;`·`&#xH;`)만 풀고, 그 밖의 미정의 엔티티는 오류로 돌려준다.
+/// XML Char 인 문자 참조(`&#N;`·`&#xH;`)만 풀고, `&#1;` 같은 비-XML 문자 참조와 미정의
+/// 엔티티는 오류로 돌려준다 (dom.rs GeneralRef 처리와 같은 판정).
 fn resolve_general_ref(r: &quick_xml::events::BytesRef) -> std::result::Result<String, String> {
     match r.resolve_char_ref().map_err(|err| err.to_string())? {
-        Some(ch) => Ok(ch.to_string()),
+        Some(ch) if is_xml_char(ch) => Ok(ch.to_string()),
+        Some(_) => Err(format!(
+            "invalid xmlChar value in character reference `{}`",
+            r.as_ref()
+        )),
         None => quick_xml::escape::resolve_predefined_entity(r.as_ref())
             .map(str::to_string)
             .ok_or_else(|| format!("unrecognized entity `{}`", r.as_ref())),
@@ -449,9 +459,11 @@ pub fn is_valid_nts_xml_bytes(bytes: &[u8], expected_root: &str) -> bool {
                     return false;
                 }
             }
-            Ok(Event::GeneralRef(_)) => {
+            Ok(Event::GeneralRef(r)) => {
                 // 루트 밖 엔티티 참조는 비공백 글자다 (quick-xml 0.42 부터 Text 와 분리돼 온다).
-                if stack.is_empty() {
+                // 루트 안에서도 실제로 풀어 봐야 `&#1;` 같은 비-XML 문자 참조와 미정의
+                // 엔티티가 구조 검증을 통과하지 못한다.
+                if stack.is_empty() || resolve_general_ref(&r).is_err() {
                     return false;
                 }
             }
@@ -973,6 +985,8 @@ pub fn load_prec_evt_map_from_list_dir(list_dir: &Path) -> HashMap<String, EvtIn
         let mut serial = String::new();
         let mut kind_name = String::new();
         let mut kind_code = String::new();
+        // 필드 안 참조 해소가 실패한 항목은 잘린 값으로 맵에 넣지 않는다.
+        let mut item_invalid = false;
 
         loop {
             match reader.read_event_into(&mut buf) {
@@ -983,6 +997,7 @@ pub fn load_prec_evt_map_from_list_dir(list_dir: &Path) -> HashMap<String, EvtIn
                         serial.clear();
                         kind_name.clear();
                         kind_code.clear();
+                        item_invalid = false;
                     } else if in_item && depth == 2 {
                         active_tag = Some(tag);
                         active_text.clear();
@@ -996,8 +1011,12 @@ pub fn load_prec_evt_map_from_list_dir(list_dir: &Path) -> HashMap<String, EvtIn
                 }
                 Ok(Event::GeneralRef(r)) => {
                     if in_item && depth == 3 && active_tag.is_some() {
-                        if let Ok(t) = resolve_general_ref(&r) {
-                            active_text.push_str(&t);
+                        match resolve_general_ref(&r) {
+                            Ok(t) => active_text.push_str(&t),
+                            // 미정의 엔티티·비-XML 문자 참조를 조용히 버리고 앞뒤 텍스트만
+                            // 이어 붙이면 잘린 serial/종류 값이 정상 항목처럼 맵에 들어간다.
+                            // 이 항목만 제외하고 나머지 항목·파일 스캔은 계속한다.
+                            Err(_) => item_invalid = true,
                         }
                     }
                 }
@@ -1022,7 +1041,10 @@ pub fn load_prec_evt_map_from_list_dir(list_dir: &Path) -> HashMap<String, EvtIn
                             }
                         }
                     } else if in_item && depth == 1 {
-                        if !serial.is_empty() && (!kind_name.is_empty() || !kind_code.is_empty()) {
+                        if !item_invalid
+                            && !serial.is_empty()
+                            && (!kind_name.is_empty() || !kind_code.is_empty())
+                        {
                             map.insert(
                                 serial.clone(),
                                 EvtInfo {
@@ -1168,6 +1190,42 @@ mod tests {
         assert!(!is_valid_nts_xml_bytes(empty_pair, "PrecService"));
         let multi_root = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><a>1</a></PrecService><PrecService><a>2</a></PrecService>"#.as_bytes();
         assert!(!is_valid_nts_xml_bytes(multi_root, "PrecService"));
+    }
+
+    #[test]
+    fn is_valid_nts_xml_bytes_entity_and_char_refs() {
+        // 양성: 사전정의 엔티티와 유효한 문자 참조는 통과한다.
+        let ok = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><a>1 &amp; 2 &lt; 3 &#65;&#x42;</a></PrecService>"#.as_bytes();
+        assert!(is_valid_nts_xml_bytes(ok, "PrecService"));
+        // 음성: 비-XML 문자 참조와 미정의 엔티티는 거부한다 (dom.rs 와 같은 판정).
+        for bad_ref in ["&#1;", "&#xFFFE;", "&undefined;"] {
+            let bad = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><a>x{bad_ref}y</a></PrecService>"#
+            );
+            assert!(
+                !is_valid_nts_xml_bytes(bad.as_bytes(), "PrecService"),
+                "{bad_ref} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn load_prec_evt_map_skips_item_with_unresolvable_ref() {
+        let dir = std::env::temp_dir().join(format!("klaw_ingest38_prec_evt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // 양성 항목 1건 + 미정의 엔티티 항목 + 비-XML 문자 참조 항목.
+        fs::write(
+            dir.join("page_1.xml"),
+            "<root>             <prec><판례일련번호>100</판례일련번호><사건종류명>A&amp;B</사건종류명><사건종류코드>1</사건종류코드></prec>             <prec><판례일련번호>200</판례일련번호><사건종류명>X&undefined;Y</사건종류명><사건종류코드>2</사건종류코드></prec>             <prec><판례일련번호>30&#1;0</판례일련번호><사건종류명>Z</사건종류명><사건종류코드>3</사건종류코드></prec>             </root>",
+        )
+        .unwrap();
+        let map = load_prec_evt_map_from_list_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(map.len(), 1, "only the resolvable item may enter the map: {map:?}");
+        assert_eq!(map["100"].kind_name, "A&B");
+        assert!(!map.contains_key("200"));
+        assert!(!map.contains_key("300"));
     }
 
     #[tokio::test]
