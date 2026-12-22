@@ -320,15 +320,26 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
     let p1 = tmp_base.join("pos_mutable_tag");
     copy_fixture(&real_root, &p1);
     let ci = fs::read_to_string(p1.join(".github/workflows/ci.yml")).unwrap();
-    fs::write(
-        p1.join(".github/workflows/ci.yml"),
-        ci.replacen(
-            "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4",
-            "actions/checkout@v4",
-            1,
-        ),
-    )
-    .unwrap();
+    let mut replaced_checkout = false;
+    let mutated_ci = ci
+        .lines()
+        .map(|line| {
+            if !replaced_checkout {
+                if let Some((prefix, _)) = line.split_once("actions/checkout@") {
+                    replaced_checkout = true;
+                    return format!("{prefix}actions/checkout@v4");
+                }
+            }
+            line.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert!(
+        replaced_checkout && mutated_ci != ci,
+        "fixture must mutate at least one pinned actions/checkout step"
+    );
+    fs::write(p1.join(".github/workflows/ci.yml"), mutated_ci).unwrap();
     assert!(
         audit_supply_chain(&p1)
             .iter()
