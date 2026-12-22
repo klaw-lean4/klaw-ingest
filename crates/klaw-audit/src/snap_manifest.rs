@@ -59,10 +59,12 @@ fn sha256_file(path: &Path) -> io::Result<(u64, String)> {
     Ok((total, hex_lower(&hasher.finalize())))
 }
 
-/// 경로에서 이미 존재하는 가장 깊은 조상 디렉터리만 `canonicalize`하고 나머지 상대 꼬리를 이어 붙인다.
+/// 경로를 절대 경로로 만든 뒤, 디스크에 실제로 존재하는 가장 긴 조상 접두사만 `canonicalize`하고
+/// 아직 생성되지 않은 나머지 꼬리(`.` 제거)를 이어 붙인다.
 /// `snap_dir`이 심볼릭 링크(`/snap/current`)이고 `manifest_path`가 아직 생성 전인 하위 디렉터리를 가리켜도
-/// `strip_prefix`가 정확히 동작하게 한다.
-fn canonicalize_preserving_missing_tail(path: &Path) -> PathBuf {
+/// `strip_prefix`가 정확히 동작하게 하며, 미생성 중간 디렉터리(또는 비디렉터리 파일)를 거치는 `..` 경로는
+/// 유령 디렉터리 생성·자기 포함(`exclude_rel` 불일치)·봉인/검증 비대칭을 막기 위해 명시적으로 거부한다 (`INV-06`, `INV-07`).
+fn canonicalize_preserving_missing_tail(path: &Path) -> io::Result<PathBuf> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -70,43 +72,90 @@ fn canonicalize_preserving_missing_tail(path: &Path) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
     };
-    let mut cur = abs.as_path();
-    let mut tail = Vec::new();
-    loop {
-        if let Ok(canon) = fs::canonicalize(cur) {
-            let mut out = canon;
-            for comp in tail.into_iter().rev() {
-                out.push(comp);
+    let comps: Vec<std::path::Component<'_>> = abs.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            let mut ancestor = PathBuf::new();
+            for c in &comps[..idx] {
+                ancestor.push(c.as_os_str());
             }
-            return out;
-        }
-        match (cur.parent(), cur.file_name()) {
-            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
-                tail.push(name.to_os_string());
-                cur = parent;
+            if !ancestor.as_os_str().is_empty()
+                && !fs::metadata(&ancestor).is_ok_and(|m| m.is_dir())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "manifest path cannot traverse '..' through non-existent or non-directory ancestor (INV-07): {}",
+                        path.display()
+                    ),
+                ));
             }
-            _ => return abs,
         }
     }
+    for split in (1..=comps.len()).rev() {
+        let mut prefix = PathBuf::new();
+        for c in &comps[..split] {
+            prefix.push(c.as_os_str());
+        }
+        if let Ok(mut canon) = fs::canonicalize(&prefix) {
+            if split < comps.len() && !canon.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "manifest path traverses non-directory ancestor (INV-07): {}",
+                        path.display()
+                    ),
+                ));
+            }
+            for c in &comps[split..] {
+                match c {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "manifest path cannot traverse '..' through non-existent intermediate directory (INV-07): {}",
+                                path.display()
+                            ),
+                        ));
+                    }
+                    std::path::Component::Normal(name) => canon.push(name),
+                    other => canon.push(other.as_os_str()),
+                }
+            }
+            return Ok(canon);
+        }
+    }
+    Ok(abs)
 }
 
 /// 매니페스트 출력 경로가 `snap_dir` 내부를 가리키면 그 POSIX 상대 경로를 계산해 자기 포함을 막는다.
-fn resolve_manifest_rel_inside_snap(snap_dir: &Path, manifest_path: &Path) -> Option<String> {
-    if manifest_path.file_name().is_none() {
-        return None;
+fn resolve_manifest_rel_inside_snap(
+    snap_dir: &Path,
+    manifest_path: &Path,
+) -> io::Result<Option<String>> {
+    let mf_abs = canonicalize_preserving_missing_tail(manifest_path)?;
+    if manifest_path.file_name().is_none() && mf_abs.file_name().is_none() {
+        return Ok(None);
     }
     let snap_canon = fs::canonicalize(snap_dir).unwrap_or_else(|_| snap_dir.to_path_buf());
-    let mf_abs = canonicalize_preserving_missing_tail(manifest_path);
-    let rel = mf_abs.strip_prefix(&snap_canon).ok()?;
+    let Ok(rel) = mf_abs.strip_prefix(&snap_canon) else {
+        return Ok(None);
+    };
     let mut parts = Vec::new();
     for comp in rel.components() {
-        let s = comp.as_os_str().to_str()?;
+        let Some(s) = comp.as_os_str().to_str() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "non-UTF-8 manifest path inside snapshot is not supported",
+            ));
+        };
         parts.push(s);
     }
     if parts.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(parts.join("/"))
+        Ok(Some(parts.join("/")))
     }
 }
 
@@ -256,7 +305,10 @@ fn scan_snap_entries_excluding(
     snap_dir: &Path,
     manifest_path: Option<&Path>,
 ) -> io::Result<Vec<ManifestEntry>> {
-    let exclude_rel = manifest_path.and_then(|mp| resolve_manifest_rel_inside_snap(snap_dir, mp));
+    let exclude_rel = match manifest_path {
+        Some(mp) => resolve_manifest_rel_inside_snap(snap_dir, mp)?,
+        None => None,
+    };
     let mut entries = Vec::new();
     collect_entries(snap_dir, "", exclude_rel.as_deref(), &mut entries)?;
     entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -274,7 +326,19 @@ fn scan_snap_entries_excluding(
 
 /// 스냅샷 디렉터리의 `snap_manifest.sha256`을 원자적으로 생성하고 루트 해시를 반환한다.
 pub fn write_snap_manifest(snap_dir: &Path, out_path: &Path) -> io::Result<String> {
-    if let Some(rel) = resolve_manifest_rel_inside_snap(snap_dir, out_path) {
+    // 대상 경로 자체(스냅샷 내·외부 불문)가 심볼릭 링크이면 덮어쓰거나 따르지 않고 거부한다.
+    if let Ok(meta) = fs::symlink_metadata(out_path) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "manifest output path must not be a symlink: {}",
+                    out_path.display()
+                ),
+            ));
+        }
+    }
+    if let Some(rel) = resolve_manifest_rel_inside_snap(snap_dir, out_path)? {
         if rel.contains('\n') || rel.contains('\r') || rel.contains('\\') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -314,18 +378,6 @@ pub fn write_snap_manifest(snap_dir: &Path, out_path: &Path) -> io::Result<Strin
             io::ErrorKind::InvalidInput,
             "non-UTF-8 manifest output path is not supported",
         ));
-    }
-    // 대상 경로 자체(스냅샷 내·외부 불문)가 심볼릭 링크이면 덮어쓰거나 따르지 않고 거부한다.
-    if let Ok(meta) = fs::symlink_metadata(out_path) {
-        if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "manifest output path must not be a symlink: {}",
-                    out_path.display()
-                ),
-            ));
-        }
     }
     let entries = scan_snap_entries_excluding(snap_dir, Some(out_path))?;
     let root_hash = compute_root_hash(&entries);
@@ -378,6 +430,8 @@ pub fn verify_snap_manifest(
     snap_dir: &Path,
     manifest_path: &Path,
 ) -> Result<(String, usize), String> {
+    canonicalize_preserving_missing_tail(manifest_path)
+        .map_err(|e| format!("invalid manifest path {}: {e}", manifest_path.display()))?;
     let raw = fs::read_to_string(manifest_path)
         .map_err(|e| format!("failed to read manifest {}: {e}", manifest_path.display()))?;
     let mut lines = raw.lines();
@@ -742,6 +796,90 @@ mod tests {
         assert_eq!(
             verify_snap_manifest(&dir, &default_manifest).unwrap(),
             (def_root_three, 3)
+        );
+
+        // 8. POS/NEG (validNB-4):
+        // - 미생성 중간 디렉터리(또는 정규 파일)를 거치는 `..` 경로(`<snap>/newdir/../custom.sha256` 등)는
+        //   기존 `custom.sha256`이 이미 존재하더라도 자기 포함·유령 디렉터리 생성 없이 봉인·검증 모두 대칭 거부되어야 한다 (POS).
+        // - 반면 실제 존재하는 하위 디렉터리를 거치는 `..` 경로(`<snap>/existing_sub/../custom.sha256`)와
+        //   미생성 꼬리의 `.`(`CurDir`) 경로(`<snap>/./newsub/./sub_custom.sha256`)는 봉인·검증·재봉인 멱등성을 모두 만족해야 한다 (NEG).
+        fs::remove_file(&default_manifest).unwrap();
+        let preseeded_custom = dir.join("custom.sha256");
+        let root_custom_initial = write_snap_manifest(&dir, &preseeded_custom)
+            .expect("NEG: initial custom.sha256 seal must succeed");
+        let initial_custom_bytes = fs::read(&preseeded_custom).unwrap();
+
+        for missing_dotdot in [
+            "newdir/../custom.sha256",
+            ".bad.tmp.1.2/../custom.sha256",
+            "0001.xml/../custom.sha256",
+        ] {
+            let bad_dotdot = dir.join(missing_dotdot);
+            let seal_err = write_snap_manifest(&dir, &bad_dotdot).expect_err(
+                "POS: '..' traversing non-existent/non-dir intermediate path must fail seal",
+            );
+            assert_eq!(
+                seal_err.kind(),
+                io::ErrorKind::InvalidData,
+                "unexpected error kind for {missing_dotdot}: {seal_err}"
+            );
+            let verify_err = verify_snap_manifest(&dir, &bad_dotdot).expect_err(
+                "POS: '..' traversing non-existent/non-dir intermediate path must fail verify",
+            );
+            assert!(
+                verify_err.contains("INV-07"),
+                "expected INV-07 rejection for {missing_dotdot}, got: {verify_err}"
+            );
+        }
+        assert!(
+            !dir.join("newdir").exists() && !dir.join(".bad.tmp.1.2").exists(),
+            "failed missing-dir '..' seal must not create intermediate directories"
+        );
+        assert_eq!(
+            fs::read(&preseeded_custom).unwrap(),
+            initial_custom_bytes,
+            "failed missing-dir '..' seal must preserve pre-existing custom.sha256 untouched"
+        );
+
+        // 실제 존재하는 하위 디렉터리를 거치는 `..` 경로(기존 대상 `custom.sha256` 존재 상태)의 봉인·검증·재봉인 멱등성 (NEG)
+        let existing_sub = dir.join("existing_sub");
+        fs::create_dir_all(&existing_sub).unwrap();
+        fs::write(existing_sub.join("sub.xml"), b"<law>four</law>").unwrap();
+        let existing_dotdot_custom = dir.join("existing_sub/../custom.sha256");
+        let root_via_existing1 = write_snap_manifest(&dir, &existing_dotdot_custom)
+            .expect("NEG: '..' through existing subdirectory with pre-existing target must seal without self-inclusion");
+        assert_ne!(root_via_existing1, root_custom_initial);
+        assert_eq!(
+            verify_snap_manifest(&dir, &existing_dotdot_custom)
+                .expect("NEG: '..' through existing subdirectory must verify cleanly"),
+            (root_via_existing1.clone(), 4)
+        );
+        assert_eq!(
+            verify_snap_manifest(&dir, &preseeded_custom).unwrap(),
+            (root_via_existing1.clone(), 4)
+        );
+        let root_via_existing2 = write_snap_manifest(&dir, &existing_dotdot_custom)
+            .expect("NEG: re-sealing '..' through existing subdirectory must succeed");
+        assert_eq!(
+            root_via_existing1, root_via_existing2,
+            "re-sealing via existing_sub/../custom.sha256 must be idempotent"
+        );
+        fs::remove_file(&preseeded_custom).unwrap();
+
+        // 미생성 꼬리의 `.`(`CurDir`) 정규화 및 봉인·검증·재봉인 멱등성 (NEG)
+        let curdir_missing_tail = dir.join("./newsub/./sub_custom.sha256");
+        let root_curdir1 = write_snap_manifest(&dir, &curdir_missing_tail)
+            .expect("NEG: '.' in missing tail must normalize and seal without self-inclusion");
+        assert_eq!(
+            verify_snap_manifest(&dir, &curdir_missing_tail)
+                .expect("NEG: '.' in missing tail must verify cleanly"),
+            (root_curdir1.clone(), 4)
+        );
+        let root_curdir2 = write_snap_manifest(&dir, &curdir_missing_tail)
+            .expect("NEG: re-sealing '.' path after creation must succeed");
+        assert_eq!(
+            root_curdir1, root_curdir2,
+            "re-sealing ./newsub/./sub_custom.sha256 must be idempotent"
         );
 
         let _ = fs::remove_dir_all(&dir);
