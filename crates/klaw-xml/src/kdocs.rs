@@ -2562,6 +2562,21 @@ fn parse_doc_xml_inner(
                     repairs: r,
                 });
             }
+            // 수리본 깊이가 원본보다 깊으면 큰 스택 선택도 수리본 기준으로 다시 한다:
+            // 원본 깊이 0(주석에 묶임) -> 수리본 401 같은 경우 상한 안이라도 작은
+            // 호출 스택에서는 roxmltree 재귀가 넘칠 수 있다(#15 cue 검증).
+            let sdepth = crate::dom::nesting_depth(&sanitized);
+            if sdepth > 256 {
+                return crate::dom::with_big_stack(sdepth, || {
+                    match Document::parse(&sanitized) {
+                        Ok(d) => convert_doc(path, doc, cat, sha, d, r),
+                        Err(_) => Err(crate::ParseFailure {
+                            message: format!("{path}: XML 오류: {e}"),
+                            repairs: r,
+                        }),
+                    }
+                });
+            }
             match Document::parse(&sanitized) {
                 Ok(d) => {
                     *repairs = r;
@@ -2577,6 +2592,17 @@ fn parse_doc_xml_inner(
             }
         }
     };
+    convert_doc(path, doc, cat, sha, parsed, std::mem::take(repairs))
+}
+
+fn convert_doc(
+    path: &str,
+    doc: &str,
+    cat: DocCategory,
+    sha: String,
+    parsed: Document,
+    repairs: crate::Repairs,
+) -> Result<(Option<Law>, crate::Repairs), crate::ParseFailure> {
     let root = parsed.root_element();
     let res = if is_search_list_root(doc, root) {
         parse_list_catalog(doc, root, path, sha)
@@ -2592,7 +2618,7 @@ fn parse_doc_xml_inner(
             DocCategory::Statute => unreachable!(),
         }
     };
-    Ok((res, std::mem::take(repairs)))
+    Ok((res, repairs))
 }
 
 #[cfg(test)]

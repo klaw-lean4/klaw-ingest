@@ -612,12 +612,17 @@ pub(crate) fn nesting_depth(s: &str) -> usize {
             continue;
         }
         if b[i] == b'&' {
-            // 엔티티 참조 `&name;` (문자 참조 `&#..;` 와 미리 정의된 엔티티는 요소가 아니다)
+            // 엔티티 참조 `&name;` (문자 참조 `&#..;` 와 미리 정의된 엔티티는 요소가 아니다).
+            // 이름은 XML Name 이라 한글 등 유니코드 글자를 포함할 수 있다: ASCII 로만
+            // 자르면 선언은 모아 놓고 참조를 못 찾아 확장이 깊이에서 빠진다(#15 cue 검증).
+            // 선언된 이름과 대조하므로, 이름 후보는 `;` 앞까지 공백·꺾쇠 없이 읽으면 된다.
             let mut j = i + 1;
-            while j < b.len()
-                && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'_' | b'-' | b'.' | b':' | b'#'))
-            {
-                j += 1;
+            while j < b.len() && j - i <= 1024 {
+                let c = text[j..].chars().next().unwrap();
+                if c == ';' || c.is_whitespace() || matches!(c, '<' | '>' | '&' | '"' | '\'') {
+                    break;
+                }
+                j += c.len_utf8();
             }
             if j > i + 1 && b.get(j) == Some(&b';') && b[i + 1] != b'#' {
                 let name = &text[i + 1..j];

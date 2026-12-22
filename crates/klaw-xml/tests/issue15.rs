@@ -231,3 +231,56 @@ fn subset_comment_pi_and_single_quote_branches() {
         &law_xml("<!DOCTYPE 법령 SYSTEM 'a['>", &deep(20, "d")),
     );
 }
+
+
+#[test]
+fn unicode_entity_name_does_not_bypass_depth_limit() {
+    // cue 검증 BLK: 엔티티 이름은 XML Name이라 한글을 포함할 수 있다. 참조 스캔이
+    // ASCII로만 자르면 선언은 모아 놓고 참조를 못 찾아 확장이 깊이에서 빠진다.
+    let doctype = format!("<!DOCTYPE 법령 [<!ENTITY 깊은 \"{}\">]>", deep(30_000, "d"));
+    expect_depth_err("entity-unicode-name", &law_xml(&doctype, "&깊은;"));
+    // 양성: 상한 안 유니코드 이름 참조는 통과한다.
+    let doctype = format!("<!DOCTYPE 법령 [<!ENTITY 깊은 \"{}\">]>", deep(200, "d"));
+    expect_ok("entity-unicode-shallow", &law_xml(&doctype, "&깊은;"));
+}
+
+#[test]
+fn entity_cycle_and_mixed_quotes_still_parse() {
+    // validNB: 자기 순환·상호 순환 엔티티는 roxmltree가 확장하지 않고 글자로 남긴다.
+    // 스캐너가 순환에서 무한히 돌거나 깊이 오류로 거부하면 안 된다.
+    expect_ok(
+        "entity-self-cycle",
+        &law_xml("<!DOCTYPE 법령 [<!ENTITY e \"<z>&e;</z>\">]>", "&e;"),
+    );
+    expect_ok(
+        "entity-mutual-cycle",
+        &law_xml(
+            "<!DOCTYPE 법령 [<!ENTITY a \"<x>&b;</x>\"><!ENTITY b \"<y>&a;</y>\">]>",
+            "&a;",
+        ),
+    );
+    // validNB: 반대 따옴표가 리터럴 안에 든 경우도 스캐너가 리터럴을 끝내지 않는다.
+    expect_depth_err(
+        "mixed-quote-bracket",
+        &law_xml("<!DOCTYPE 법령 SYSTEM \"a'b[\">", &deep(30_000, "d")),
+    );
+    expect_ok(
+        "mixed-quote-ok",
+        &law_xml("<!DOCTYPE 법령 SYSTEM \"a'b[\">", &deep(20, "d")),
+    );
+    let doctype = "<!DOCTYPE 법령 [<!ENTITY e '\"<z>혼합</z>\"'>]>";
+    expect_ok("entity-mixed-quote", &law_xml(doctype, "&e;"));
+}
+
+#[test]
+fn doc_sanitize_deep_within_limit_still_parses() {
+    // cue 검증 BLK: 수리본 깊이 401(상한 안)은 원본 깊이 0이라 큰 스택 선택에서
+    // 빠졌었다. 작은 스택에서도 중단 없이 통과해야 한다.
+    let d = tmpdir("doc-sanitize-401");
+    let xml = format!(
+        "<!-- --\u{1}><lawInfo><법령명>시험법</법령명>{}</lawInfo><!-- -->",
+        deep(400, "d")
+    );
+    let p = write_file(&d, "doc.xml", xml.as_bytes());
+    assert!(klaw_xml::kdocs::parse_doc_xml(p.to_str().unwrap(), "lsAbrv").is_ok());
+}
