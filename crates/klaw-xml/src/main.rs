@@ -820,4 +820,68 @@ pub fn prod_logic() -> u8 { 2 }
         let _ = std::fs::remove_dir_all(&empty_crate);
         assert!(panic_res.is_err(), "empty src/ directory must panic in buildsig");
     }
+
+    #[test]
+    fn inv10_workspace_root_manifest_and_toolchain_closure() {
+        let ws = std::env::temp_dir().join(format!("klaw_xml_ws_closure_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let crate_dir = ws.join("crates/demo");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        std::fs::write(crate_dir.join("src/lib.rs"), "pub fn f() -> u32 { 42 }\n").unwrap();
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dependencies]\nserde_json.workspace = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\nserde_json = { version = \"1\", features = [\"raw_value\"] }\n[profile.release]\noverflow-checks = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.100.1\"\n",
+        )
+        .unwrap();
+
+        let h0 = buildsig::compute_crate_code_sem_hash(&crate_dir);
+
+        // 음성 대조: 루트 Cargo.toml 주석·빈 줄 변경은 해시 불변
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "# comment\n\n[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\nserde_json = { version = \"1\", features = [\"raw_value\"] }\n[profile.release]\noverflow-checks = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            h0,
+            buildsig::compute_crate_code_sem_hash(&crate_dir),
+            "comment/blank-line edits in root Cargo.toml must not alter code_sem_hash"
+        );
+
+        // 양성 대조 1: 루트 [workspace.dependencies] 피처 변경 시 해시 회전
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\nserde_json = \"1\"\n[profile.release]\noverflow-checks = true\n",
+        )
+        .unwrap();
+        let h_dep = buildsig::compute_crate_code_sem_hash(&crate_dir);
+        assert_ne!(
+            h0, h_dep,
+            "root [workspace.dependencies] feature change must rotate code_sem_hash"
+        );
+
+        // 양성 대조 2: rust-toolchain.toml 채널 변경 시 해시 회전
+        std::fs::write(
+            ws.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.101.0\"\n",
+        )
+        .unwrap();
+        let h_tc = buildsig::compute_crate_code_sem_hash(&crate_dir);
+        assert_ne!(
+            h_dep, h_tc,
+            "root rust-toolchain.toml channel change must rotate code_sem_hash"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }

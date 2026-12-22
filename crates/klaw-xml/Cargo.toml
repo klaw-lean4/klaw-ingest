@@ -2,6 +2,9 @@
 name = "klaw-xml"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.100"
+publish = false
+autobins = false
 description = "법제처 XML → 조·항·호·목 AST (ksem/klawc.py parse_law_xml 포팅)"
 license = "Apache-2.0"
 
@@ -14,13 +17,13 @@ name = "klaw-xml"
 path = "src/main.rs"
 
 [dependencies]
-encoding_rs = "0.8"
-klaw-spec = { git = "https://github.com/klaw-lean4/klaw-spec.git", tag = "v0.1.1" }
-md-5 = "0.10"
-quick-xml = "0.37"
-rayon = "1"
-regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
-roxmltree = "0.20"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
-sha2 = "0.10"
+encoding_rs.workspace = true
+klaw-spec.workspace = true
+md-5.workspace = true
+quick-xml.workspace = true
+rayon.workspace = true
+regex.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
