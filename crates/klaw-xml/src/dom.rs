@@ -568,6 +568,9 @@ pub(crate) fn nesting_depth(s: &str) -> usize {
     // 엔티티 이름 -> (상대 최대 깊이, 순 깊이 변화)
     let mut cache: HashMap<String, (isize, isize)> = HashMap::new();
     let mut visiting: Vec<String> = Vec::new();
+    // 참조 이름 스캔 상한은 선언된 가장 긴 이름에 맞춘다: 고정 상한이면 긴 이름의
+    // 참조가 절단돼 확장이 깊이 계산에서 빠진다(#15 qwen 검증).
+    let mut max_name_len = 64usize;
     let mut depth: isize = 0;
     let mut max: isize = 0;
     let mut stack: Vec<Frame> = vec![Frame {
@@ -617,7 +620,7 @@ pub(crate) fn nesting_depth(s: &str) -> usize {
             // 자르면 선언은 모아 놓고 참조를 못 찾아 확장이 깊이에서 빠진다(#15 cue 검증).
             // 선언된 이름과 대조하므로, 이름 후보는 `;` 앞까지 공백·꺾쇠 없이 읽으면 된다.
             let mut j = i + 1;
-            while j < b.len() && j - i <= 1024 {
+            while j < b.len() && j - i <= max_name_len + 2 {
                 let c = text[j..].chars().next().unwrap();
                 if c == ';' || c.is_whitespace() || matches!(c, '<' | '>' | '&' | '"' | '\'') {
                     break;
@@ -668,6 +671,7 @@ pub(crate) fn nesting_depth(s: &str) -> usize {
         }
         if frame.top && rest.starts_with("<!DOCTYPE") {
             frame.pos = scan_doctype(text, i, &mut entities);
+            max_name_len = entities.keys().map(|k| k.len()).max().unwrap_or(64).max(64);
             // 새 정의가 생겼으므로 이전 메모이제이션은 버린다.
             cache.clear();
             continue;

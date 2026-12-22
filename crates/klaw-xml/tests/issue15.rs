@@ -284,3 +284,15 @@ fn doc_sanitize_deep_within_limit_still_parses() {
     let p = write_file(&d, "doc.xml", xml.as_bytes());
     assert!(klaw_xml::kdocs::parse_doc_xml(p.to_str().unwrap(), "lsAbrv").is_ok());
 }
+
+
+#[test]
+fn long_entity_name_does_not_bypass_depth_limit() {
+    // qwen 검증 validNB: 참조 이름 스캔 상한이 고정값이면 긴 이름이 절단돼
+    // 확장이 깊이 계산에서 빠진다.
+    let name = "e".repeat(2_000);
+    let doctype = format!("<!DOCTYPE 법령 [<!ENTITY {name} \"{}\">]>", deep(30_000, "d"));
+    expect_depth_err("entity-long-name", &law_xml(&doctype, &format!("&{name};")));
+    let doctype = format!("<!DOCTYPE 법령 [<!ENTITY {name} \"{}\">]>", deep(200, "d"));
+    expect_ok("entity-long-name-ok", &law_xml(&doctype, &format!("&{name};")));
+}
