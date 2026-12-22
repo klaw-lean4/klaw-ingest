@@ -494,9 +494,11 @@ fn scan_doctype<'a>(s: &'a str, start: usize, entities: &mut HashMap<String, &'a
     b.len()
 }
 
-/// `<!ENTITY` 뒤부터 선언 끝까지 읽어 내부 일반 엔티티 값(따옴표 리터럴)을 모은다.
-/// 파라미터 엔티티와 외부 엔티티는 본문 요소로 확장되지 않으므로 모으지 않는다
-/// (roxmltree 는 엔티티 값 안 `%pe;` 를 확장하지 않고 글자로 남긴다, #15 실측).
+/// `<!ENTITY` 뒤부터 선언 끝까지 읽어 내부 엔티티 값(따옴표 리터럴)을 모은다.
+/// roxmltree 는 파라미터 엔티티 선언(`<!ENTITY % pe "...">`)도 일반 엔티티와 같은
+/// 이름공간에 적재해 본문 `&pe;` 참조 시 확장하므로, `%` 선언도 같은 방식으로 모은다
+/// (#15 gemini 검증). 엔티티 값 안 `%pe;` 참조 자체는 확장하지 않고 글자로 남긴다.
+/// 외부 엔티티는 본문 요소로 확장되지 않으므로 모으지 않는다.
 /// 같은 이름이 다시 정의되면 첫 정의가 이긴다(XML 규격·roxmltree 실측).
 fn scan_entity_decl<'a>(s: &'a str, mut i: usize, entities: &mut HashMap<String, &'a str>) -> usize {
     let b = s.as_bytes();
@@ -507,7 +509,8 @@ fn scan_entity_decl<'a>(s: &'a str, mut i: usize, entities: &mut HashMap<String,
         i
     };
     i = skip_ws(i);
-    let param = b.get(i) == Some(&b'%');
+    let param = b.get(i) == Some(&b'%')
+        && matches!(b.get(i + 1), Some(b' ' | b'\t' | b'\r' | b'\n'));
     if param {
         i = skip_ws(i + 1);
     }
@@ -524,7 +527,7 @@ fn scan_entity_decl<'a>(s: &'a str, mut i: usize, entities: &mut HashMap<String,
         while j < b.len() && b[j] != q {
             j += 1;
         }
-        if !param && !name.is_empty() {
+        if !name.is_empty() {
             entities.entry(name.to_string()).or_insert(&s[v_start..j.min(b.len())]);
         }
         i = (j + 1).min(b.len());

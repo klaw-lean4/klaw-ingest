@@ -296,3 +296,21 @@ fn long_entity_name_does_not_bypass_depth_limit() {
     let doctype = format!("<!DOCTYPE 법령 [<!ENTITY {name} \"{}\">]>", deep(200, "d"));
     expect_ok("entity-long-name-ok", &law_xml(&doctype, &format!("&{name};")));
 }
+
+
+#[test]
+fn parameter_entity_decl_does_not_bypass_depth_limit() {
+    // gemini 검증 BLK: roxmltree는 파라미터 엔티티 선언도 일반 엔티티와 같은
+    // 이름공간에 적재해 본문 참조 시 확장한다. 스캐너가 % 선언을 버리면 우회된다.
+    let doctype = format!("<!DOCTYPE 법령 [<!ENTITY % pe \"{}\">]>", deep(30_000, "d"));
+    expect_depth_err("param-entity-deep", &law_xml(&doctype, "&pe;"));
+    // 선착순 섀도잉: 먼저 선언된 % e가 뒤의 일반 e보다 이긴다.
+    let doctype = format!(
+        "<!DOCTYPE 법령 [<!ENTITY % e \"{}\"><!ENTITY e \"ok\">]>",
+        deep(30_000, "d")
+    );
+    expect_depth_err("param-entity-shadow", &law_xml(&doctype, "&e;"));
+    // 양성: 상한 안 % 선언 참조는 확장돼 통과한다.
+    let doctype = format!("<!DOCTYPE 법령 [<!ENTITY % pe \"{}\">]>", deep(200, "d"));
+    expect_ok("param-entity-shallow", &law_xml(&doctype, "&pe;"));
+}
