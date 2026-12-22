@@ -17,7 +17,7 @@ quick-xml = "0.37"
 rayon = "1"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "deflate", "gzip", "rustls-tls", "stream"] }
-roxmltree = "0.20"
+roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
