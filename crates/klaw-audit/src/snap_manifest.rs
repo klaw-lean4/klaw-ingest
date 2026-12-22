@@ -7,8 +7,9 @@
 //! ```
 //!
 //! - 빈 스냅샷(`count == 0`)은 봉인·검증 모두 오류로 거부한다 (`INV-03`).
-//! - 심볼릭 링크·특수 파일·비UTF-8 파일명은 침묵 제외하지 않고 즉시 오류로 거부한다 (`INV-05`).
-//! - 스냅샷 내부 매니페스트 파일 자신(기본명 및 `--out`/`--manifest` 지정 경로)은 자기 포함을 방지한다.
+//! - 심볼릭 링크·특수 파일·비UTF-8 파일명은 예약명·제외 경로 여부를 불문하고 침묵 제외 없이 즉시 오류로 거부한다 (`INV-05`).
+//! - 스냅샷 내부 매니페스트 파일 자신(실제 활성 `out_path`/`manifest_path` 정규 파일 1건)만 자기 포함을 방지하며, 외부·커스텀 매니페스트 사용 시 스냅샷 루트에 남은 예약명(`snap_manifest.sha256`)이나 원자적 스테이징 임시 파일(`.*.tmp.<pid>.<seq>`, `.snap_manifest.sha256.tmp*`) 잔재·경합은 즉시 오류로 거부한다 (`INV-05`, `INV-07`).
+//! - 봉인 대상은 정규 파일 엔트리이며, 파일이 없는 하위 빈 디렉터리는 별도 행으로 기록하지 않는다(전체 정규 파일 `0`건이면 `INV-03`으로 거부).
 //! - 경로는 POSIX 구분자(`/`) 기준 사전순으로 정렬해 플랫폼 독립 결정론을 보장한다 (`INV-06`).
 //! - 고유 임시 파일 작성 후 `sync_all` + `rename`(+ 부모 디렉터리 sync)으로 원자적으로 교체한다 (`INV-07`).
 
@@ -58,26 +59,44 @@ fn sha256_file(path: &Path) -> io::Result<(u64, String)> {
     Ok((total, hex_lower(&hasher.finalize())))
 }
 
+/// 경로에서 이미 존재하는 가장 깊은 조상 디렉터리만 `canonicalize`하고 나머지 상대 꼬리를 이어 붙인다.
+/// `snap_dir`이 심볼릭 링크(`/snap/current`)이고 `manifest_path`가 아직 생성 전인 하위 디렉터리를 가리켜도
+/// `strip_prefix`가 정확히 동작하게 한다.
+fn canonicalize_preserving_missing_tail(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut cur = abs.as_path();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut out = canon;
+            for comp in tail.into_iter().rev() {
+                out.push(comp);
+            }
+            return out;
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                tail.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return abs,
+        }
+    }
+}
+
 /// 매니페스트 출력 경로가 `snap_dir` 내부를 가리키면 그 POSIX 상대 경로를 계산해 자기 포함을 막는다.
 fn resolve_manifest_rel_inside_snap(snap_dir: &Path, manifest_path: &Path) -> Option<String> {
+    if manifest_path.file_name().is_none() {
+        return None;
+    }
     let snap_canon = fs::canonicalize(snap_dir).unwrap_or_else(|_| snap_dir.to_path_buf());
-    let mf_abs: PathBuf = match manifest_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => {
-            let base = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            match manifest_path.file_name() {
-                Some(name) => base.join(name),
-                None => base,
-            }
-        }
-        _ => match manifest_path.file_name() {
-            Some(name) => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                let cwd_c = fs::canonicalize(&cwd).unwrap_or(cwd);
-                cwd_c.join(name)
-            }
-            None => return None,
-        },
-    };
+    let mf_abs = canonicalize_preserving_missing_tail(manifest_path);
     let rel = mf_abs.strip_prefix(&snap_canon).ok()?;
     let mut parts = Vec::new();
     for comp in rel.components() {
@@ -89,6 +108,52 @@ fn resolve_manifest_rel_inside_snap(snap_dir: &Path, manifest_path: &Path) -> Op
     } else {
         Some(parts.join("/"))
     }
+}
+
+/// `write_snap_manifest`가 생성하는 원자적 스테이징 임시 파일(`.<name>.tmp.<pid>.<seq>`) 또는
+/// 기본/활성 매니페스트의 `.tmp` 잔재 패턴인지 판별한다 (`INV-07`).
+fn is_manifest_staging_temp(name_str: &str, rel_prefix: &str, exclude_rel: Option<&str>) -> bool {
+    let default_tmp_prefix = format!(".{DEFAULT_MANIFEST_NAME}.tmp");
+    if name_str == default_tmp_prefix
+        || name_str
+            .strip_prefix(&default_tmp_prefix)
+            .is_some_and(|rest| rest.starts_with('.'))
+    {
+        return true;
+    }
+    if let Some(ex) = exclude_rel {
+        let (ex_parent, ex_name) = match ex.rsplit_once('/') {
+            Some((p, n)) => (p, n),
+            None => ("", ex),
+        };
+        if rel_prefix == ex_parent {
+            let active_tmp_prefix = format!(".{ex_name}.tmp");
+            if name_str == active_tmp_prefix
+                || name_str
+                    .strip_prefix(&active_tmp_prefix)
+                    .is_some_and(|rest| rest.starts_with('.'))
+            {
+                return true;
+            }
+        }
+    }
+    // 다른 커스텀 `--out <snap>/<other>` 실행이 남긴 `.<other>.tmp.<pid>.<seq>` 크래시 잔재도 차단한다.
+    if let Some(after_dot) = name_str.strip_prefix('.') {
+        if let Some((base, pid_seq)) = after_dot.rsplit_once(".tmp.") {
+            if !base.is_empty() {
+                if let Some((pid, seq)) = pid_seq.split_once('.') {
+                    if !pid.is_empty()
+                        && !seq.is_empty()
+                        && pid.bytes().all(|b| b.is_ascii_digit())
+                        && seq.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn collect_entries(
@@ -112,21 +177,46 @@ fn collect_entries(
                 format!("disallowed control/backslash char in snapshot entry: {name_str}"),
             ));
         }
-        // 진행 중 원자적 매니페스트 스테이징 임시 파일(`.*.tmp.<pid>.<seq>`)은 건너뛰지 않고
-        // 매니페스트 쓰기 전에 스캔이 끝나므로 일반 파일과 구분된다.
         let rel_posix = if rel_prefix.is_empty() {
             name_str.to_string()
         } else {
             format!("{rel_prefix}/{name_str}")
         };
-        if rel_posix == DEFAULT_MANIFEST_NAME || exclude_rel == Some(rel_posix.as_str()) {
-            continue;
-        }
+        // 심볼릭 링크 검사는 제외 경로·예약명 분기보다 항상 먼저 수행해 침묵 제외를 원천 차단한다 (INV-05).
         let ft = ent.file_type()?;
         if ft.is_symlink() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("symlink entry is not allowed in sealed snapshot: {rel_posix}"),
+            ));
+        }
+        // 중단 잔재 또는 동시 봉인 스테이징 임시 파일(`.<manifest>.tmp.<pid>.<seq>`)이 일반 항목으로
+        // 봉인·오염되는 것을 명시적 오류로 차단한다 (INV-07).
+        if is_manifest_staging_temp(name_str, rel_prefix, exclude_rel) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "manifest staging temporary file residue/conflict in snapshot (INV-07): {rel_posix}"
+                ),
+            ));
+        }
+        if exclude_rel == Some(rel_posix.as_str()) {
+            if !ft.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "manifest path inside snapshot must be a regular file: {rel_posix}"
+                    ),
+                ));
+            }
+            continue;
+        }
+        if rel_posix == DEFAULT_MANIFEST_NAME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unexpected reserved manifest entry in snapshot when using external/custom manifest path (INV-05): {rel_posix}"
+                ),
             ));
         }
         let path = ent.path();
@@ -184,6 +274,31 @@ fn scan_snap_entries_excluding(
 
 /// 스냅샷 디렉터리의 `snap_manifest.sha256`을 원자적으로 생성하고 루트 해시를 반환한다.
 pub fn write_snap_manifest(snap_dir: &Path, out_path: &Path) -> io::Result<String> {
+    if let Some(rel) = resolve_manifest_rel_inside_snap(snap_dir, out_path) {
+        if rel.contains('\n') || rel.contains('\r') || rel.contains('\\') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("disallowed control/backslash char in manifest path inside snapshot: {rel}"),
+            ));
+        }
+    } else if out_path.to_str().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "non-UTF-8 manifest output path is not supported",
+        ));
+    }
+    // 대상 경로 자체(스냅샷 내·외부 불문)가 심볼릭 링크이면 덮어쓰거나 따르지 않고 거부한다.
+    if let Ok(meta) = fs::symlink_metadata(out_path) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "manifest output path must not be a symlink: {}",
+                    out_path.display()
+                ),
+            ));
+        }
+    }
     let entries = scan_snap_entries_excluding(snap_dir, Some(out_path))?;
     let root_hash = compute_root_hash(&entries);
     let mut text = format!("# schema=1 root={root_hash} count={}\n", entries.len());
@@ -255,7 +370,9 @@ pub fn verify_snap_manifest(
         return Err("manifest count=0 is rejected (INV-03)".to_string());
     }
 
-    let mut expected_entries = Vec::with_capacity(expected_count);
+    // 조작된 거대 `count=` 헤더로 인한 사전 할당 OOM abort를 막기 위해 실제 행 수 이하로 초기 용량을 제한한다.
+    let line_bound = raw.bytes().filter(|&b| b == b'\n').count();
+    let mut expected_entries = Vec::with_capacity(expected_count.min(line_bound));
     for line in lines {
         if line.is_empty() {
             continue;
@@ -403,5 +520,134 @@ mod tests {
         let err = write_snap_manifest(&dir, &manifest).unwrap_err();
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn inv10_reserved_manifest_name_and_staging_temp_controls() {
+        // 1. NEG (정상 허용): 외부 매니페스트 경로 봉인·검증 및 일반 `.xml`/`tmp` 포함 정상 파일명 수용
+        let dir = temp_dir("ext_clean");
+        let ext_dir = temp_dir("ext_out");
+        fs::write(dir.join("0001.xml"), b"<law>one</law>").unwrap();
+        fs::write(dir.join("notes.tmp.xml"), b"<law>two</law>").unwrap();
+        let ext_manifest = ext_dir.join("external_snap.sha256");
+
+        let root_clean = write_snap_manifest(&dir, &ext_manifest)
+            .expect("NEG: clean snapshot with external manifest must seal");
+        let (vroot, vcount) = verify_snap_manifest(&dir, &ext_manifest)
+            .expect("NEG: clean snapshot with external manifest must verify");
+        assert_eq!(vroot, root_clean);
+        assert_eq!(vcount, 2);
+
+        // 2. POS (BLK-1a): 외부 매니페스트 사용 중 스냅샷 루트에 예약명 `snap_manifest.sha256` 정규 파일이 끼어들면
+        // 침묵 제외 없이 봉인·검증 모두 즉시 거부해야 한다.
+        let rogue_reserved = dir.join(DEFAULT_MANIFEST_NAME);
+        fs::write(&rogue_reserved, b"stale manifest payload\n").unwrap();
+        let verify_err = verify_snap_manifest(&dir, &ext_manifest)
+            .expect_err("POS: stale root snap_manifest.sha256 must fail external verification");
+        assert!(
+            verify_err.contains("reserved manifest") || verify_err.contains(DEFAULT_MANIFEST_NAME),
+            "unexpected error: {verify_err}"
+        );
+        let seal_err = write_snap_manifest(&dir, &ext_manifest)
+            .expect_err("POS: stale root snap_manifest.sha256 must fail external sealing");
+        assert_eq!(seal_err.kind(), io::ErrorKind::InvalidData);
+        fs::remove_file(&rogue_reserved).unwrap();
+
+        // 복구 확인 (NEG): 오염 파일 제거 후 외부 검증 재통과
+        assert_eq!(
+            verify_snap_manifest(&dir, &ext_manifest).unwrap(),
+            (root_clean.clone(), 2)
+        );
+
+        // 3. POS (BLK-1b, Unix): 예약명 `snap_manifest.sha256`이 심볼릭 링크인 경우 외부 매니페스트뿐 아니라
+        // 기본 매니페스트 경로에서도 타입 검사 전 침묵 제외 없이 거부해야 한다.
+        #[cfg(unix)]
+        {
+            let outside_target = ext_dir.join("outside_target.txt");
+            fs::write(&outside_target, b"target").unwrap();
+            std::os::unix::fs::symlink(&outside_target, &rogue_reserved).unwrap();
+
+            let ext_sym_err = verify_snap_manifest(&dir, &ext_manifest)
+                .expect_err("POS: symlink named snap_manifest.sha256 must fail external verify");
+            assert!(
+                ext_sym_err.contains("symlink"),
+                "expected symlink rejection, got: {ext_sym_err}"
+            );
+            let def_sym_seal_err = write_snap_manifest(&dir, &rogue_reserved)
+                .expect_err("POS: symlink at default manifest path must fail seal");
+            assert_eq!(def_sym_seal_err.kind(), io::ErrorKind::InvalidData);
+            let def_sym_verify_err = verify_snap_manifest(&dir, &rogue_reserved)
+                .expect_err("POS: symlink at default manifest path must fail verify");
+            assert!(
+                def_sym_verify_err.contains("symlink")
+                    || def_sym_verify_err.contains("invalid manifest"),
+                "unexpected error: {def_sym_verify_err}"
+            );
+            fs::remove_file(&rogue_reserved).unwrap();
+        }
+
+        // 4. POS (BLK-1c): 스냅샷 내부 커스텀 매니페스트(`<snap>/custom.sha256`) 사용 시에도 루트 `snap_manifest.sha256` 침묵 제외 차단
+        let custom_in_snap = dir.join("custom.sha256");
+        fs::write(&rogue_reserved, b"stale default manifest\n").unwrap();
+        assert!(
+            write_snap_manifest(&dir, &custom_in_snap).is_err(),
+            "POS: root snap_manifest.sha256 must not be silently skipped when sealing custom.sha256"
+        );
+        fs::remove_file(&rogue_reserved).unwrap();
+        let custom_root = write_snap_manifest(&dir, &custom_in_snap)
+            .expect("NEG: custom manifest inside clean snapshot must seal");
+        assert_eq!(
+            verify_snap_manifest(&dir, &custom_in_snap).unwrap(),
+            (custom_root, 2)
+        );
+        fs::remove_file(&custom_in_snap).unwrap();
+
+        // 5. POS (BLK-2): 크래시 잔재·동시 봉인 스테이징 임시 파일(`.snap_manifest.sha256.tmp.*`, `.<custom>.tmp.<pid>.<seq>`)이
+        // 일반 항목으로 봉인·오염되지 않고 봉인·검증 모두 즉시 거부되는지 검증
+        let default_manifest = dir.join(DEFAULT_MANIFEST_NAME);
+        for tmp_residue in [
+            ".snap_manifest.sha256.tmp.424242.0",
+            ".snap_manifest.sha256.tmp",
+            ".custom.sha256.tmp.99999.7",
+        ] {
+            let p = dir.join(tmp_residue);
+            fs::write(&p, b"partial staging residue").unwrap();
+            let err_def = write_snap_manifest(&dir, &default_manifest)
+                .expect_err("POS: staging temp residue must be rejected during default seal");
+            assert_eq!(err_def.kind(), io::ErrorKind::InvalidData);
+            let err_ext = verify_snap_manifest(&dir, &ext_manifest)
+                .expect_err("POS: staging temp residue must be rejected during external verify");
+            assert!(
+                err_ext.contains("staging temporary file"),
+                "unexpected error for {tmp_residue}: {err_ext}"
+            );
+            fs::remove_file(&p).unwrap();
+        }
+
+        // 잔재 정리 후 기본 매니페스트 정상 봉인·재봉인·검증 통과 (NEG)
+        let def_root1 = write_snap_manifest(&dir, &default_manifest).unwrap();
+        let def_root2 = write_snap_manifest(&dir, &default_manifest).unwrap();
+        assert_eq!(def_root1, def_root2);
+        assert_eq!(
+            verify_snap_manifest(&dir, &default_manifest).unwrap(),
+            (def_root1, 2)
+        );
+
+        // 6. POS: 거대 `count=` 조작 헤더 검증 시 OOM abort 없이 정상 `Err` 반환
+        let forged = ext_dir.join("forged_huge_count.sha256");
+        fs::write(
+            &forged,
+            format!("# schema=1 root={root_clean} count=18446744073709551615\n"),
+        )
+        .unwrap();
+        let forged_err = verify_snap_manifest(&dir, &forged)
+            .expect_err("POS: huge forged count must return Err without OOM abort");
+        assert!(
+            forged_err.contains("mismatch") || forged_err.contains("invalid manifest count"),
+            "unexpected error: {forged_err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&ext_dir);
     }
 }
