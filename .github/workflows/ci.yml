@@ -68,12 +68,12 @@ jobs:
             fi
           fi
           python3 - "$SCAN_BASE_SHA" "$HEAD_SHA" <<'PY'
-          import subprocess, sys
+          import re, subprocess, sys
 
           base_sha, head_sha = sys.argv[1], sys.argv[2]
           MAX_BYTES = 65536
-          WIN_CHARS = 16384
-          OVERLAP_CHARS = 256
+          OVERLAP_BYTES = 16384
+          STEP_BYTES = MAX_BYTES - OVERLAP_BYTES
 
           proc = subprocess.run(
               ["git", "diff", "-U0", "--no-color", base_sha, head_sha],
@@ -93,6 +93,51 @@ jobs:
                   buf = []
                   buf_bytes = 0
 
+          def utf8_prefix_end(s: str, start: int, max_b: int) -> int:
+              lo, hi = start, len(s)
+              while lo < hi:
+                  mid = (lo + hi + 1) // 2
+                  if len(s[start:mid].encode("utf-8")) <= max_b:
+                      lo = mid
+                  else:
+                      hi = mid - 1
+              return lo
+
+          def split_oversized_line(line: str) -> None:
+              # 1. Delimiter-separated token packing: keeps any contiguous token <= 64 KiB intact in a single chunk.
+              tok_buf: list[str] = []
+              tok_bytes = 0
+              for m in re.finditer(r"\S+", line):
+                  tok = m.group(0)
+                  tb = len(tok.encode("utf-8"))
+                  if tb > MAX_BYTES:
+                      if tok_buf:
+                          chunks.append(" ".join(tok_buf))
+                          tok_buf = []
+                          tok_bytes = 0
+                      # >64 KiB single non-whitespace token: UTF-8 byte-accurate sliding windows with 16 KiB overlap.
+                      pos = 0
+                      while pos < len(tok):
+                          end = utf8_prefix_end(tok, pos, MAX_BYTES)
+                          if end <= pos:
+                              end = pos + 1
+                          chunks.append(tok[pos:end])
+                          if end >= len(tok):
+                              break
+                          next_pos = utf8_prefix_end(tok, pos, STEP_BYTES)
+                          pos = next_pos if next_pos > pos else pos + 1
+                  else:
+                      sep = 1 if tok_buf else 0
+                      if tok_buf and tok_bytes + sep + tb > MAX_BYTES:
+                          chunks.append(" ".join(tok_buf))
+                          tok_buf = [tok]
+                          tok_bytes = tb
+                      else:
+                          tok_buf.append(tok)
+                          tok_bytes += sep + tb
+              if tok_buf:
+                  chunks.append(" ".join(tok_buf))
+
           for raw in proc.stdout.splitlines():
               if not raw.startswith(b"+") or raw.startswith(b"+++"):
                   continue
@@ -100,13 +145,7 @@ jobs:
               line_b = len(line.encode("utf-8"))
               if line_b > MAX_BYTES:
                   flush_buf()
-                  pos = 0
-                  step = WIN_CHARS - OVERLAP_CHARS
-                  while pos < len(line):
-                      chunks.append(line[pos : pos + WIN_CHARS])
-                      if pos + WIN_CHARS >= len(line):
-                          break
-                      pos += step
+                  split_oversized_line(line)
                   continue
               if buf and buf_bytes + 1 + line_b > MAX_BYTES:
                   flush_buf()
