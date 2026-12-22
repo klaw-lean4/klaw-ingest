@@ -8,7 +8,7 @@
 //!
 //! - 빈 스냅샷(`count == 0`)은 봉인·검증 모두 오류로 거부한다 (`INV-03`).
 //! - 심볼릭 링크·특수 파일·비UTF-8 파일명은 예약명·제외 경로 여부를 불문하고 침묵 제외 없이 즉시 오류로 거부한다 (`INV-05`).
-//! - 스냅샷 내부 매니페스트 파일 자신(실제 활성 `out_path`/`manifest_path` 정규 파일 1건)만 자기 포함을 방지하며, 외부·커스텀 매니페스트 사용 시 스냅샷 루트에 남은 예약명(`snap_manifest.sha256`)이나 원자적 스테이징 임시 파일(`.*.tmp.<pid>.<seq>`, `.snap_manifest.sha256.tmp*`) 잔재·경합은 즉시 오류로 거부한다 (`INV-05`, `INV-07`).
+//! - 스냅샷 내부 매니페스트 파일 자신(실제 활성 `out_path`/`manifest_path` 정규 파일 1건)만 자기 포함을 방지하며, 외부·커스텀 매니페스트 사용 시 스냅샷 루트에 남은 예약명(`snap_manifest.sha256`)이나 원자적 스테이징 임시 파일(`.snap_manifest.sha256.tmp`, `.snap_manifest.sha256.tmp.*`, 활성 `.<manifest>.tmp` / `.<manifest>.tmp.*`, `.<name>.tmp.<pid>.<seq>`) 잔재·경합·출력 경로 충돌은 봉인·검증 모두 즉시 오류로 거부한다 (`INV-05`, `INV-07`).
 //! - 봉인 대상은 정규 파일 엔트리이며, 파일이 없는 하위 빈 디렉터리는 별도 행으로 기록하지 않는다(전체 정규 파일 `0`건이면 `INV-03`으로 거부).
 //! - 경로는 POSIX 구분자(`/`) 기준 사전순으로 정렬해 플랫폼 독립 결정론을 보장한다 (`INV-06`).
 //! - 고유 임시 파일 작성 후 `sync_all` + `rename`(+ 부모 디렉터리 sync)으로 원자적으로 교체한다 (`INV-07`).
@@ -280,6 +280,34 @@ pub fn write_snap_manifest(snap_dir: &Path, out_path: &Path) -> io::Result<Strin
                 io::ErrorKind::InvalidInput,
                 format!("disallowed control/backslash char in manifest path inside snapshot: {rel}"),
             ));
+        }
+        // 스냅샷 내부 출력 경로(파일명 또는 상위 하위디렉터리) 자체가 스테이징 임시 파일 패턴이나
+        // 루트 예약명 디렉터리와 겹치면 봉인은 성공하고 직후 검증이 실패하는 비대칭이 생기므로 사전 거부한다 (INV-05, INV-07).
+        let mut comp_prefix = String::new();
+        for comp in rel.split('/') {
+            if is_manifest_staging_temp(comp, &comp_prefix, Some(rel.as_str())) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "manifest output path inside snapshot collides with staging temporary file pattern (INV-07): {rel}"
+                    ),
+                ));
+            }
+            if comp_prefix.is_empty()
+                && comp == DEFAULT_MANIFEST_NAME
+                && rel != DEFAULT_MANIFEST_NAME
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "manifest output path inside snapshot cannot traverse reserved root manifest name (INV-05): {rel}"
+                    ),
+                ));
+            }
+            if !comp_prefix.is_empty() {
+                comp_prefix.push('/');
+            }
+            comp_prefix.push_str(comp);
         }
     } else if out_path.to_str().is_none() {
         return Err(io::Error::new(
@@ -563,8 +591,11 @@ mod tests {
         // 기본 매니페스트 경로에서도 타입 검사 전 침묵 제외 없이 거부해야 한다.
         #[cfg(unix)]
         {
-            let outside_target = ext_dir.join("outside_target.txt");
-            fs::write(&outside_target, b"target").unwrap();
+            // 링크 대상을 현 스냅샷의 실제 유효 매니페스트 본문으로 두어 헤더 파싱 실패가 아니라
+            // collect_entries의 symlink 선행 검사(INV-05)가 실제로 거부하는지 판별한다.
+            let outside_target = ext_dir.join("outside_valid_manifest.sha256");
+            let valid_manifest_bytes = fs::read(&ext_manifest).unwrap();
+            fs::write(&outside_target, &valid_manifest_bytes).unwrap();
             std::os::unix::fs::symlink(&outside_target, &rogue_reserved).unwrap();
 
             let ext_sym_err = verify_snap_manifest(&dir, &ext_manifest)
@@ -576,12 +607,12 @@ mod tests {
             let def_sym_seal_err = write_snap_manifest(&dir, &rogue_reserved)
                 .expect_err("POS: symlink at default manifest path must fail seal");
             assert_eq!(def_sym_seal_err.kind(), io::ErrorKind::InvalidData);
-            let def_sym_verify_err = verify_snap_manifest(&dir, &rogue_reserved)
-                .expect_err("POS: symlink at default manifest path must fail verify");
+            let def_sym_verify_err = verify_snap_manifest(&dir, &rogue_reserved).expect_err(
+                "POS: symlink at default manifest path pointing to valid manifest must fail verify",
+            );
             assert!(
-                def_sym_verify_err.contains("symlink")
-                    || def_sym_verify_err.contains("invalid manifest"),
-                "unexpected error: {def_sym_verify_err}"
+                def_sym_verify_err.contains("symlink"),
+                "expected symlink rejection (not header parse failure), got: {def_sym_verify_err}"
             );
             fs::remove_file(&rogue_reserved).unwrap();
         }
@@ -645,6 +676,72 @@ mod tests {
         assert!(
             forged_err.contains("mismatch") || forged_err.contains("invalid manifest count"),
             "unexpected error: {forged_err}"
+        );
+
+        // 7. POS/NEG (validNB-1 & validNB-2):
+        // - 스냅샷 내부 `--out` 경로가 스테이징 임시 파일 패턴(`.x.tmp.1.2`, `.snap_manifest.sha256.tmp`, `.snap_manifest.sha256.tmp.*`, 하위 경로) 또는
+        //   루트 예약명 디렉터리와 겹치면 첫 봉인 단계에서부터 대칭적으로 거부하고 디스크 잔재를 남기지 않아야 한다 (POS).
+        // - 반면 매처 범위 밖 접미사(`.snap_manifest.sha256.tmpfoo`) 일반 파일과 스냅샷 외부 출력 경로(`ext_dir/.ext.tmp.1.2`)는
+        //   봉인·검증 모두 정상 수용되어야 한다 (NEG).
+        fs::remove_file(&default_manifest).unwrap();
+        for colliding_rel in [
+            ".x.tmp.1.2",
+            ".snap_manifest.sha256.tmp",
+            ".snap_manifest.sha256.tmp.99",
+            "sub/.x.tmp.1.2",
+            ".sub.tmp.1.2/custom.sha256",
+            "snap_manifest.sha256/custom.sha256",
+        ] {
+            let bad_out = dir.join(colliding_rel);
+            let seal_err = write_snap_manifest(&dir, &bad_out).expect_err(
+                "POS: in-snapshot manifest output colliding with staging temp/reserved dir must fail seal",
+            );
+            assert_eq!(
+                seal_err.kind(),
+                io::ErrorKind::InvalidData,
+                "unexpected kind for {colliding_rel}: {seal_err}"
+            );
+            assert!(
+                !bad_out.exists(),
+                "failed colliding seal must not create output file: {colliding_rel}"
+            );
+        }
+        assert!(
+            !dir.join("sub").exists()
+                && !dir.join(".sub.tmp.1.2").exists()
+                && !dir.join(DEFAULT_MANIFEST_NAME).exists(),
+            "failed colliding seal must not create intermediate directories inside snapshot"
+        );
+
+        // 수동으로 스테이징 충돌 경로에 유효 매니페스트 본문을 기록해 두어도 verify가 대칭적으로 거부하는지 확인 (POS)
+        let manual_colliding = dir.join(".x.tmp.1.2");
+        let valid_body = fs::read(&ext_manifest).unwrap();
+        fs::write(&manual_colliding, &valid_body).unwrap();
+        let colliding_verify_err = verify_snap_manifest(&dir, &manual_colliding)
+            .expect_err("POS: in-snapshot colliding manifest path must also fail verify");
+        assert!(
+            colliding_verify_err.contains("INV-07"),
+            "expected INV-07 staging temp rejection, got: {colliding_verify_err}"
+        );
+        fs::remove_file(&manual_colliding).unwrap();
+
+        // 매처 범위 밖(`.tmp` 뒤가 `.`이 아닌 `.snap_manifest.sha256.tmpfoo`)은 일반 코퍼스 파일로 정상 봉인·검증 (NEG)
+        let non_tmp_file = dir.join(".snap_manifest.sha256.tmpfoo");
+        fs::write(&non_tmp_file, b"<law>three</law>").unwrap();
+        let ext_weird_out = ext_dir.join(".ext.tmp.1.2");
+        let root_three = write_snap_manifest(&dir, &ext_weird_out)
+            .expect("NEG: external output path and .tmpfoo regular file must seal cleanly");
+        assert_eq!(
+            verify_snap_manifest(&dir, &ext_weird_out)
+                .expect("NEG: external output path and .tmpfoo regular file must verify cleanly"),
+            (root_three.clone(), 3)
+        );
+        let def_root_three = write_snap_manifest(&dir, &default_manifest)
+            .expect("NEG: default manifest with .tmpfoo regular file must seal cleanly");
+        assert_eq!(def_root_three, root_three);
+        assert_eq!(
+            verify_snap_manifest(&dir, &default_manifest).unwrap(),
+            (def_root_three, 3)
         );
 
         let _ = fs::remove_dir_all(&dir);
