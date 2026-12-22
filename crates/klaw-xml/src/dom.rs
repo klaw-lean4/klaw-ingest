@@ -12,6 +12,7 @@
 //! (허용 글자, 속성 중복 등)을 libxml2 처럼 엄격히 따지고, quick-xml 은 덜 따진다.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -206,13 +207,20 @@ impl<'a> Dom<'a> {
     /// `s` 는 디코드하고 줄끝을 정규화한 글 (`normalize_eol`).
     pub fn parse(s: &'a str, strict: bool) -> Result<Dom<'a>, String> {
         if strict || has_doctype(s) {
-            let d = nesting_depth(s);
-            if d > MAX_DEPTH {
-                return Err(format!("XMLSyntaxError: document is nested too deeply (depth {d} > {MAX_DEPTH})"));
-            }
-            return Self::parse_rox(s);
+            return Self::parse_rox_checked(s);
         }
         Self::parse_quick(s)
+    }
+
+    /// roxmltree 경로에 들어가기 전에 중첩 깊이 상한을 확인한다(#763).
+    /// `parse_quick` 이 처리는 중 `Event::DocType` 을 만나면 루트 앞의 DOCTYPE 이 아니어도
+    /// 이 경로로 넘어오므로, 어느 쪽에서 들어와도 같은 상한을 받아야 한다(#15).
+    fn parse_rox_checked(s: &'a str) -> Result<Dom<'a>, String> {
+        let d = nesting_depth(s);
+        if d > MAX_DEPTH {
+            return Err(format!("XMLSyntaxError: document is nested too deeply (depth {d} > {MAX_DEPTH})"));
+        }
+        with_big_stack(d, || Self::parse_rox(s))
     }
 
     fn parse_quick(s: &'a str) -> Result<Dom<'a>, String> {
@@ -329,7 +337,7 @@ impl<'a> Dom<'a> {
                 }
                 Event::Comment(_) | Event::PI(_) => b.other(),
                 Event::Decl(_) => {}
-                Event::DocType(_) => return Self::parse_rox(s),
+                Event::DocType(_) => return Self::parse_rox_checked(s),
                 Event::Eof => break,
             }
         }
@@ -392,44 +400,288 @@ pub(crate) fn is_xml_char(c: char) -> bool {
 /// 스택이 넘쳐 프로세스가 중단된다(3만 겹에서 확인). 그래서 풀기 전에 깊이를 재어 명시 오류로 거부한다(#763).
 pub(crate) const MAX_DEPTH: usize = 1024;
 
-/// 요소 중첩의 최대 깊이를 센다. 주석·CDATA·처리명령·DOCTYPE·속성값 안의 `<` 는 세지 않는다.
-pub(crate) fn nesting_depth(s: &str) -> usize {
+/// 깊이가 크면 큰 스택 스레드에서 실행한다. `MAX_DEPTH`(1024) 안이라도 debug 프로파일의
+/// 작은 스레드 스택(2MiB)에서는 roxmltree 재귀가 먼저 넘칠 수 있어(#15 validNB), 상한 검사를
+/// 통과한 문서가 스택 크기에 따라 중단되는 일을 막는다. 얕은 문서는 그대로 실행한다.
+pub(crate) fn with_big_stack<T: Send>(depth: usize, f: impl FnOnce() -> T + Send) -> T {
+    if depth <= 256 {
+        return f();
+    }
+    let f = std::sync::Mutex::new(Some(f));
+    std::thread::scope(|scope| {
+        let x = match std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn_scoped(scope, || f.lock().unwrap().take().unwrap()())
+        {
+            Ok(h) => match h.join() {
+                Ok(v) => v,
+                Err(e) => std::panic::resume_unwind(e),
+            },
+            // 스레드를 못 만들면 원래 스레드에서라도 시도한다(깊이 상한은 이미 통과했다).
+            Err(_) => f.lock().unwrap().take().unwrap()(),
+        };
+        x
+    })
+}
+
+/// DOCTYPE 선언 하나를 roxmltree 의 토큰화와 같은 방식으로 건너뛰고, 내부 부분집합의
+/// 일반 엔티티 정의를 모은다. 반환값은 선언 끝 다음 위치다.
+///
+/// 선언 종류마다 따옴표 취급이 다르다(#15 BLK-3): `<!ENTITY` 값은 따옴표 리터럴이라
+/// 그 안의 `>`·`]>` 가 선언을 끝내지 않지만, `<!ELEMENT`·`<!ATTLIST`·`<!NOTATION` 은
+/// roxmltree 가 따옴표를 보지 않고 첫 `>` 에서 선언을 끝낸다. 스캐너가 실제 파서보다
+/// 더 건너뛰면 그 뒤 본문이 깊이 계산에서 사라져 상한을 우회한다.
+fn scan_doctype<'a>(s: &'a str, start: usize, entities: &mut HashMap<String, &'a str>) -> usize {
     let b = s.as_bytes();
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    let mut max = 0usize;
+    let mut i = start + "<!DOCTYPE".len();
+    // 내부 부분집합 `[` 또는 선언 끝 `>` 까지: SYSTEM/PUBLIC 리터럴의 따옴표는 지킨다.
+    let mut quote = 0u8;
     while i < b.len() {
-        if b[i] != b'<' {
+        let c = b[i];
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == b'[' {
+            break;
+        } else if c == b'>' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    if i >= b.len() {
+        return b.len();
+    }
+    i += 1; // '['
+    while i < b.len() {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
             i += 1;
-            continue;
+        }
+        if i >= b.len() {
+            break;
         }
         let rest = &s[i..];
+        if rest.starts_with(']') {
+            // 부분집합 뒤에는 공백과 `>` 만 온다.
+            return match rest.find('>') {
+                Some(p) => i + p + 1,
+                None => b.len(),
+            };
+        }
         if rest.starts_with("<!--") {
             i += rest[4..].find("-->").map_or(rest.len(), |p| 4 + p + 3);
-            continue;
-        }
-        if rest.starts_with("<![CDATA[") {
-            i += rest[9..].find("]]>").map_or(rest.len(), |p| 9 + p + 3);
             continue;
         }
         if rest.starts_with("<?") {
             i += rest[2..].find("?>").map_or(rest.len(), |p| 2 + p + 2);
             continue;
         }
+        if rest.starts_with("<!ENTITY") && matches!(b.get(i + 8), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            i = scan_entity_decl(s, i + 8, entities);
+            continue;
+        }
         if rest.starts_with("<!") {
-            // DOCTYPE (내부 부분집합의 `[...]` 포함)
-            let mut j = 2usize;
-            let mut bracket = false;
-            while j < rest.len() {
-                match rest.as_bytes()[j] {
-                    b'[' => bracket = true,
-                    b']' => bracket = false,
-                    b'>' if !bracket => break,
-                    _ => {}
-                }
-                j += 1;
+            // ELEMENT/ATTLIST/NOTATION 등: roxmltree 처럼 따옴표를 보지 않고 첫 `>` 에서 끝낸다.
+            i += rest.find('>').map_or(rest.len(), |p| p + 1);
+            continue;
+        }
+        // 파라미터 엔티티 참조(`%pe;`) 등 그 밖의 토큰: roxmltree 가 거부하는 자리라
+        // 깊이에 영향이 없다. 한 글자씩 전진해 무한 루프만 피한다.
+        i += rest.chars().next().map_or(1, |c| c.len_utf8());
+    }
+    b.len()
+}
+
+/// `<!ENTITY` 뒤부터 선언 끝까지 읽어 내부 엔티티 값(따옴표 리터럴)을 모은다.
+/// roxmltree 는 파라미터 엔티티 선언(`<!ENTITY % pe "...">`)도 일반 엔티티와 같은
+/// 이름공간에 적재해 본문 `&pe;` 참조 시 확장하므로, `%` 선언도 같은 방식으로 모은다
+/// (#15 gemini 검증). 엔티티 값 안 `%pe;` 참조 자체는 확장하지 않고 글자로 남긴다.
+/// 외부 엔티티는 본문 요소로 확장되지 않으므로 모으지 않는다.
+/// 같은 이름이 다시 정의되면 첫 정의가 이긴다(XML 규격·roxmltree 실측).
+fn scan_entity_decl<'a>(s: &'a str, mut i: usize, entities: &mut HashMap<String, &'a str>) -> usize {
+    let b = s.as_bytes();
+    let skip_ws = |mut i: usize| {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        i
+    };
+    i = skip_ws(i);
+    let param = b.get(i) == Some(&b'%')
+        && matches!(b.get(i + 1), Some(b' ' | b'\t' | b'\r' | b'\n'));
+    if param {
+        i = skip_ws(i + 1);
+    }
+    let name_start = i;
+    while i < b.len() && !matches!(b[i], b' ' | b'\t' | b'\r' | b'\n' | b'>') {
+        i += 1;
+    }
+    let name = &s[name_start..i];
+    i = skip_ws(i);
+    if matches!(b.get(i), Some(b'"' | b'\'')) {
+        let q = b[i];
+        let v_start = i + 1;
+        let mut j = v_start;
+        while j < b.len() && b[j] != q {
+            j += 1;
+        }
+        if !name.is_empty() {
+            entities.entry(name.to_string()).or_insert(&s[v_start..j.min(b.len())]);
+        }
+        i = (j + 1).min(b.len());
+    }
+    // 선언 끝 `>` 까지: 외부 식별자 리터럴의 따옴표는 지킨다.
+    let mut quote = 0u8;
+    while i < b.len() {
+        let c = b[i];
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
             }
-            i += (j + 1).min(rest.len());
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == b'>' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    b.len()
+}
+
+/// 요소 중첩의 최대 깊이를 센다. 주석·CDATA·처리명령·DOCTYPE·속성값 안의 `<` 는 세지 않는다.
+/// 본문에서 참조되는 일반 엔티티는 확장된 마크업의 깊이를 참조 지점 깊이에 합산한다(#15 BLK-1):
+/// 엔티티 값 안 중첩은 따옴표 안이라 태그로 세지 않지만, 참조되면 실제 요소가 된다.
+/// 미참조 엔티티는 세지 않는다. 엔티티 체인·분기 확장은 명시 스택과 메모이제이션으로
+/// 처리해 스캐너 자체가 재귀 깊이나 지수 확장에 무너지지 않는다.
+pub(crate) fn nesting_depth(s: &str) -> usize {
+    struct Frame<'a> {
+        text: &'a str,
+        pos: usize,
+        /// 엔티티 확장 프레임이면 그 이름(순환 검출·메모이제이션용).
+        name: Option<String>,
+        entry_depth: isize,
+        frame_max: isize,
+        /// 순환 참조를 건너뛴 프레임은 메모이제이션하지 않는다(문맥 의존).
+        cycle_skip: bool,
+        top: bool,
+    }
+    let mut entities: HashMap<String, &str> = HashMap::new();
+    // 엔티티 이름 -> (상대 최대 깊이, 순 깊이 변화)
+    let mut cache: HashMap<String, (isize, isize)> = HashMap::new();
+    let mut visiting: Vec<String> = Vec::new();
+    // 참조 이름 스캔 상한은 선언된 가장 긴 이름에 맞춘다: 고정 상한이면 긴 이름의
+    // 참조가 절단돼 확장이 깊이 계산에서 빠진다(#15 qwen 검증).
+    let mut max_name_len = 64usize;
+    let mut depth: isize = 0;
+    let mut max: isize = 0;
+    let mut stack: Vec<Frame> = vec![Frame {
+        text: s,
+        pos: 0,
+        name: None,
+        entry_depth: 0,
+        frame_max: 0,
+        cycle_skip: false,
+        top: true,
+    }];
+    while let Some(frame) = stack.last_mut() {
+        let text = frame.text;
+        let b = text.as_bytes();
+        if frame.pos >= b.len() {
+            let done = stack.pop().unwrap();
+            if done.name.is_some() {
+                visiting.pop();
+            }
+            if let Some(name) = &done.name {
+                if !done.cycle_skip {
+                    cache.insert(
+                        name.clone(),
+                        (done.frame_max - done.entry_depth, depth - done.entry_depth),
+                    );
+                }
+            }
+            if let Some(parent) = stack.last_mut() {
+                parent.frame_max = parent.frame_max.max(done.frame_max);
+                parent.cycle_skip |= done.cycle_skip;
+            }
+            continue;
+        }
+        // 다음 `<` 또는 `&` 까지 글자 구간은 건너뛴다.
+        let start = frame.pos;
+        let mut i = start;
+        while i < b.len() && b[i] != b'<' && b[i] != b'&' {
+            i += 1;
+        }
+        if i > start {
+            frame.pos = i;
+            continue;
+        }
+        if b[i] == b'&' {
+            // 엔티티 참조 `&name;` (문자 참조 `&#..;` 와 미리 정의된 엔티티는 요소가 아니다).
+            // 이름은 XML Name 이라 한글 등 유니코드 글자를 포함할 수 있다: ASCII 로만
+            // 자르면 선언은 모아 놓고 참조를 못 찾아 확장이 깊이에서 빠진다(#15 cue 검증).
+            // 선언된 이름과 대조하므로, 이름 후보는 `;` 앞까지 공백·꺾쇠 없이 읽으면 된다.
+            let mut j = i + 1;
+            while j < b.len() && j - i <= max_name_len + 2 {
+                let c = text[j..].chars().next().unwrap();
+                if c == ';' || c.is_whitespace() || matches!(c, '<' | '>' | '&' | '"' | '\'') {
+                    break;
+                }
+                j += c.len_utf8();
+            }
+            if j > i + 1 && b.get(j) == Some(&b';') && b[i + 1] != b'#' {
+                let name = &text[i + 1..j];
+                frame.pos = j + 1;
+                if let Some(&(rel_max, net)) = cache.get(name) {
+                    max = max.max(depth + rel_max);
+                    frame.frame_max = frame.frame_max.max(depth + rel_max);
+                    depth += net;
+                } else if visiting.iter().any(|n| n == name) {
+                    // 순환 참조는 roxmltree 가 확장하지 않고 글자로 남긴다(#15 실측).
+                    frame.cycle_skip = true;
+                } else if let Some(&value) = entities.get(name) {
+                    visiting.push(name.to_string());
+                    let entry = depth;
+                    stack.push(Frame {
+                        text: value,
+                        pos: 0,
+                        name: Some(name.to_string()),
+                        entry_depth: entry,
+                        frame_max: entry,
+                        cycle_skip: false,
+                        top: false,
+                    });
+                }
+                continue;
+            }
+            frame.pos = i + 1;
+            continue;
+        }
+        // b[i] == b'<'
+        let rest = &text[i..];
+        if rest.starts_with("<!--") {
+            frame.pos = i + rest[4..].find("-->").map_or(rest.len(), |p| 4 + p + 3);
+            continue;
+        }
+        if rest.starts_with("<![CDATA[") {
+            frame.pos = i + rest[9..].find("]]>").map_or(rest.len(), |p| 9 + p + 3);
+            continue;
+        }
+        if rest.starts_with("<?") {
+            frame.pos = i + rest[2..].find("?>").map_or(rest.len(), |p| 2 + p + 2);
+            continue;
+        }
+        if frame.top && rest.starts_with("<!DOCTYPE") {
+            frame.pos = scan_doctype(text, i, &mut entities);
+            max_name_len = entities.keys().map(|k| k.len()).max().unwrap_or(64).max(64);
+            // 새 정의가 생겼으므로 이전 메모이제이션은 버린다.
+            cache.clear();
+            continue;
+        }
+        if rest.starts_with("<!") {
+            // 그 밖의 선언은 roxmltree 가 거부하거나 첫 `>` 에서 끝낸다.
+            frame.pos = i + rest.find('>').map_or(rest.len(), |p| p + 1);
             continue;
         }
         // 시작·끝 태그: 따옴표 안의 `>` 는 태그 끝이 아니다
@@ -453,16 +705,15 @@ pub(crate) fn nesting_depth(s: &str) -> usize {
         }
         let closing = rest.as_bytes().get(1) == Some(&b'/');
         if closing {
-            depth = depth.saturating_sub(1);
+            depth -= 1;
         } else if !self_close {
             depth += 1;
-            if depth > max {
-                max = depth;
-            }
+            max = max.max(depth);
+            frame.frame_max = frame.frame_max.max(depth);
         }
-        i += j.min(rest.len());
+        frame.pos = i + j.min(rest.len());
     }
-    max
+    max.max(0) as usize
 }
 
 /// 루트 요소 앞자리의 **실제 DOCTYPE 선언**만 본다(#763).

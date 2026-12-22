@@ -1214,7 +1214,12 @@ fn audit_xml_bytes_checked(data: &[u8]) -> (AuditOutcome, Option<&'static str>) 
                 Err(e) => return (fail(e), Some(reason)),
             };
             let has_doctype = has_doctype_decl(&text, decl_end);
-            let (max_depth, xmlns_hits) = measure_nesting_and_xmlns(&text, decl_end);
+            let (mut max_depth, xmlns_hits) = measure_nesting_and_xmlns(&text, decl_end);
+            if has_doctype {
+                // 엔티티 확장은 태그 측정으로 안 보인다: klaw-xml 의 스캐너(확장 합산)로
+                // 다시 재어, 확장 깊이가 깊으면 아래 큰 스택 경로를 타게 한다(#15 NB-4).
+                max_depth = max_depth.max(klaw_xml::xml_nesting_depth(&text));
+            }
 
             // DOCTYPE이 없는 깊은 중첩·대량 이름공간 문서는 비재귀 반복 파서로 직접 검증해
             // roxmltree 호출 스택/ShortRange/u16 이름공간 상한 패닉을 원천 회피한다 (#13).
@@ -1281,7 +1286,7 @@ fn audit_xml_bytes_checked(data: &[u8]) -> (AuditOutcome, Option<&'static str>) 
             let doctype_res: Result<Result<(String, u64, u64), String>, String> =
                 if max_depth > 256 {
                     let owned = text.into_owned();
-                    let stack_mib = ((max_depth / 512) + 16).min(256);
+                    let stack_mib = ((max_depth / 128) + 16).min(1024);
                     match std::thread::Builder::new()
                         .stack_size(stack_mib << 20)
                         .spawn(move || parse_fallback(&owned))
@@ -2983,6 +2988,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entity_expansion_depth_uses_big_stack_fallback() {
+        // #15 NB-4: 엔티티 확장 깊이는 태그 측정으로 안 보인다. 확장 깊이를 재어
+        // 큰 스택 폴백을 타야 하며, 그렇지 않으면 roxmltree 재귀가 중단된다.
+        let deep = "<d>".repeat(30_000) + &"</d>".repeat(30_000);
+        let xml = format!(
+            "<?xml version=\"1.0\"?><!DOCTYPE 법령 [<!ENTITY e \"{deep}\">]><법령>&e;</법령>"
+        );
+        let res = audit_xml_bytes(xml.as_bytes());
+        assert!(res.error.is_empty(), "{}", res.error);
+        assert!(res.elements >= 30_000, "elements={}", res.elements);
+        // 양성 대조: 얕은 엔티티 확장도 종전처럼 센다.
+        let xml = "<?xml version=\"1.0\"?><!DOCTYPE 법령 [<!ENTITY e \"<d>x</d>\">]><법령>&e;</법령>";
+        let res = audit_xml_bytes(xml.as_bytes());
+        assert!(res.error.is_empty(), "{}", res.error);
+        assert_eq!(res.elements, 2);
+    }
 
     #[test]
     fn fallback_accepts_valid_pi_doctype_namespace_and_rejects_broken_xml() {

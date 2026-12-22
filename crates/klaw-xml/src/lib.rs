@@ -12,6 +12,7 @@ mod pytables;
 pub mod signals;
 
 pub use kdocs::parse_doc_xml;
+
 use py::{decimal_value, is_decimal, isdigit, mul1000_add, norm, prefix_chars, py_int, strip, Int};
 use regex::Regex;
 use dom::{Dom, El};
@@ -19,6 +20,12 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
+
+/// 요소 중첩의 최대 깊이(엔티티 확장 합산 포함). roxmltree 재귀 경로에 들어가기 전
+/// 깊이 상한을 재는 다른 크레이트(klaw-audit)가 같은 스캐너를 쓰게 공개한다(#15).
+pub fn xml_nesting_depth(s: &str) -> usize {
+    dom::nesting_depth(s)
+}
 
 // ------------------------------------------------------------ 상수 (klawc.py 와 같은 이름)
 
@@ -1580,7 +1587,9 @@ fn parse_law_bytes_inner(
     let sanitized;
     let doc = match Dom::parse(&s, strict) {
         Ok(d) => d,
-        Err(e) if !strict => {
+        // 깊이 상한 거부는 수리로 우회하지 않는다: sanitize 가 엔티티 참조를 이스케이프하면
+        // 깊은 엔티티 문서가 오류 대신 글자로 조용히 강등된다(#15 BLK-1).
+        Err(e) if !strict && !e.contains("nested too deeply") => {
             let (fixed, r) = sanitize_xml_lossy_report(&s);
             if r.is_empty() {
                 // 고칠 것이 없었으면 다시 읽을 필요가 없다: 원래 오류를 그대로 돌려준다

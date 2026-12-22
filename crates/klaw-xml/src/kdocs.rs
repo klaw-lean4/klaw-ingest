@@ -2528,8 +2528,24 @@ pub fn parse_doc_xml_report(
     let decoded = crate::decode(&raw).map_err(|e| crate::ParseFailure::from(format!("{path}: {e}")))?;
     let xml = decoded.into_owned();
     let mut repairs = crate::Repairs::default();
-    let sanitized;
     check_depth(&xml).map_err(crate::ParseFailure::from)?;
+    // 상한 안이라도 깊은 문서는 큰 스택에서 읽는다(debug 작은 스택 보호, #15 validNB).
+    // 아래 변환(collect_elem_text 등)도 같은 재귀 깊이를 타므로 파싱과 함께 감싼다.
+    let depth = crate::dom::nesting_depth(&xml);
+    return crate::dom::with_big_stack(depth, || {
+        parse_doc_xml_inner(path, doc, cat, sha, xml, &mut repairs)
+    });
+}
+
+fn parse_doc_xml_inner(
+    path: &str,
+    doc: &str,
+    cat: DocCategory,
+    sha: String,
+    xml: String,
+    repairs: &mut crate::Repairs,
+) -> Result<(Option<Law>, crate::Repairs), crate::ParseFailure> {
+    let sanitized: String;
     let parsed = match Document::parse(&xml) {
         Ok(d) => d,
         Err(e) => {
@@ -2538,9 +2554,32 @@ pub fn parse_doc_xml_report(
                 return Err(format!("{path}: XML 오류: {e}").into());
             }
             sanitized = fixed;
+            // 수리본은 원본과 깊이가 다를 수 있다: 깨진 주석/CDATA 닫힘이 복원되면
+            // 원본에서 주석으로 묶여 있던 깊은 중첩이 실물화된다. 재파싱 전 다시 잰다(#15 BLK-2).
+            if let Err(de) = check_depth(&sanitized) {
+                return Err(crate::ParseFailure {
+                    message: format!("{path}: {de}"),
+                    repairs: r,
+                });
+            }
+            // 수리본 깊이가 원본보다 깊으면 큰 스택 선택도 수리본 기준으로 다시 한다:
+            // 원본 깊이 0(주석에 묶임) -> 수리본 401 같은 경우 상한 안이라도 작은
+            // 호출 스택에서는 roxmltree 재귀가 넘칠 수 있다(#15 cue 검증).
+            let sdepth = crate::dom::nesting_depth(&sanitized);
+            if sdepth > 256 {
+                return crate::dom::with_big_stack(sdepth, || {
+                    match Document::parse(&sanitized) {
+                        Ok(d) => convert_doc(path, doc, cat, sha, d, r),
+                        Err(_) => Err(crate::ParseFailure {
+                            message: format!("{path}: XML 오류: {e}"),
+                            repairs: r,
+                        }),
+                    }
+                });
+            }
             match Document::parse(&sanitized) {
                 Ok(d) => {
-                    repairs = r;
+                    *repairs = r;
                     d
                 }
                 // 다시 읽기에 실패해도 시도한 수리가 오류 레코드에 남는다.
@@ -2553,6 +2592,17 @@ pub fn parse_doc_xml_report(
             }
         }
     };
+    convert_doc(path, doc, cat, sha, parsed, std::mem::take(repairs))
+}
+
+fn convert_doc(
+    path: &str,
+    doc: &str,
+    cat: DocCategory,
+    sha: String,
+    parsed: Document,
+    repairs: crate::Repairs,
+) -> Result<(Option<Law>, crate::Repairs), crate::ParseFailure> {
     let root = parsed.root_element();
     let res = if is_search_list_root(doc, root) {
         parse_list_catalog(doc, root, path, sha)
