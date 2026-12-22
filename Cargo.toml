@@ -11,7 +11,7 @@ hex = "0.4"
 klaw-spec = { git = "https://github.com/klaw-lean4/klaw-spec.git", tag = "v0.1.1" }
 klaw-xml = { path = "crates/klaw-xml" }
 libc = "0.2"
-md-5 = "0.10"
+md-5 = "0.11"
 memchr = "2"
 quick-xml = "0.37"
 rayon = "1"
@@ -20,7 +20,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-sha2 = "0.10"
+sha2 = "0.11"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "signal"] }
 url = "2"
