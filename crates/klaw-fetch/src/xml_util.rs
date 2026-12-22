@@ -66,11 +66,22 @@ fn check_attributes(e: &quick_xml::events::BytesStart) -> std::result::Result<()
     Ok(())
 }
 
+/// XML 1.0 Char (nts.rs·klaw-xml dom.rs `is_xml_char` 와 동일 범위).
+/// nts.rs 는 별도 바이너리(nts_main)에도 포함돼 이 모듈을 공유할 수 없어 같은 정의를 둔다.
+fn is_xml_char(c: char) -> bool {
+    matches!(c as u32, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
+}
+
 /// quick-xml 0.42 부터 `&...;` 는 `Event::GeneralRef` 로 따로 온다. 정의된 XML 엔티티 다섯 개와
-/// 문자 참조(`&#N;`·`&#xH;`)만 풀고, 그 밖의 미정의 엔티티는 오류로 돌려준다 (#767).
+/// XML Char 인 문자 참조(`&#N;`·`&#xH;`)만 풀고, `&#1;` 같은 비-XML 문자 참조와 미정의
+/// 엔티티는 오류로 돌려준다 (#767).
 pub(crate) fn resolve_general_ref(r: &quick_xml::events::BytesRef) -> std::result::Result<String, String> {
     match r.resolve_char_ref().map_err(|err| err.to_string())? {
-        Some(ch) => Ok(ch.to_string()),
+        Some(ch) if is_xml_char(ch) => Ok(ch.to_string()),
+        Some(_) => Err(format!(
+            "invalid xmlChar value in character reference `{}`",
+            r.as_ref()
+        )),
         None => quick_xml::escape::resolve_predefined_entity(r.as_ref())
             .map(str::to_string)
             .ok_or_else(|| format!("unrecognized entity `{}`", r.as_ref())),
@@ -1807,6 +1818,40 @@ mod tests {
             matches!(validate_xml(dup_attr.as_bytes()), XmlVerdict::Invalid(_)),
             "중복 속성은 Invalid 여야 함"
         );
+    }
+
+    #[test]
+    fn validate_xml_char_refs_require_xml_char() {
+        // INV-10 음성: XML 1.0 Char 범위 밖 문자 참조는 거부한다.
+        // (nts.rs resolve_general_ref 와 같은 판정이어야 한다.)
+        for bad_ref in ["&#1;", "&#xFFFE;", "&#xD800;"] {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>7001</판례정보일련번호><판례내용>손상 {bad_ref} 본문입니다 충분히 깁니다</판례내용></PrecService>"#
+            );
+            assert!(
+                matches!(validate_xml(xml.as_bytes()), XmlVerdict::Invalid(_)),
+                "비-XML 문자 참조 {bad_ref} 는 Invalid 여야 함"
+            );
+        }
+
+        // INV-10 음성 유지: 미정의 엔티티도 계속 거부한다.
+        let undefined = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>7001</판례정보일련번호><판례내용>손상 &undefined; 본문입니다 충분히 깁니다</판례내용></PrecService>"#;
+        assert!(
+            matches!(validate_xml(undefined.as_bytes()), XmlVerdict::Invalid(_)),
+            "미정의 엔티티는 Invalid 여야 함"
+        );
+
+        // INV-10 양성: XML Char 문자 참조와 정의된 엔티티는 허용한다.
+        for good_ref in ["&#65;", "&#xAC00;", "&amp;", "&lt;", "&gt;", "&quot;", "&apos;"] {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>7001</판례정보일련번호><판례내용>정상 {good_ref} 본문입니다 충분히 깁니다</판례내용></PrecService>"#
+            );
+            assert_eq!(
+                validate_xml(xml.as_bytes()),
+                XmlVerdict::Valid,
+                "정상 참조 {good_ref} 는 Valid 여야 함"
+            );
+        }
     }
 
     #[test]
