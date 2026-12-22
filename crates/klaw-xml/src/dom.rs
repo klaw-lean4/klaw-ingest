@@ -232,16 +232,6 @@ impl<'a> Dom<'a> {
         if let Some(c) = bad_char(s.as_bytes()) {
             return Err(format!("XMLSyntaxError: invalid char U+{:04X}", c));
         }
-        // from_str 로 읽으므로 빌린 조각은 s 의 부분이다: 다시 UTF-8 검사하지 않고 s 를 자른다(경계는 '<', '>' 라 글자 경계다)
-        let utf8 = |c: Cow<'a, [u8]>| -> Result<Cow<'a, str>, String> {
-            Ok(match c {
-                Cow::Borrowed(x) => {
-                    let off = x.as_ptr() as usize - s.as_ptr() as usize;
-                    Cow::Borrowed(s.get(off..off + x.len()).ok_or_else(|| err(&"bad slice"))?)
-                }
-                Cow::Owned(x) => Cow::Owned(String::from_utf8(x).map_err(|e| err(&e))?),
-            })
-        };
         let mut rd = quick_xml::Reader::from_str(s);
         rd.config_mut().check_end_names = true;
         rd.config_mut().check_comments = true;
@@ -259,28 +249,28 @@ impl<'a> Dom<'a> {
             let mut dflt = *def_ns.last().unwrap_or(&false);
             for a in e.attributes() {
                 let a = a.map_err(|x| err(&x))?;
-                if a.value.contains(&b'<') {
+                if a.value.contains('<') {
                     return Err("XMLSyntaxError: Unescaped '<' not allowed in attributes values".into());
                 }
                 // 속성값도 본문과 같은 기준으로 본다: 정의되지 않은 엔티티와 비허용 문자 참조를 거부한다(#763).
-                let raw = std::str::from_utf8(&a.value).map_err(|x| err(&x))?;
+                let raw: &str = &a.value;
                 let un = quick_xml::escape::unescape(raw).map_err(|x| err(&x))?;
                 if matches!(un, Cow::Owned(_)) && !un.chars().all(is_xml_char) {
                     return Err("XMLSyntaxError: xmlParseCharRef: invalid xmlChar value".into());
                 }
                 let k = a.key.as_ref();
-                if k == b"xmlns" {
+                if k == "xmlns" {
                     dflt = !a.value.is_empty();
-                } else if let Some(p) = k.strip_prefix(b"xmlns:") {
+                } else if let Some(p) = k.strip_prefix("xmlns:") {
                     // 접두어에 건 이름공간은 비울 수 없다(`xmlns:p=""`). 기본 이름공간(`xmlns=""`)만 끌 수 있다.
                     if a.value.is_empty() {
                         return Err("XMLSyntaxError: Empty XML namespace is not allowed".into());
                     }
-                    prefixes.push((depth, p.to_vec()));
+                    prefixes.push((depth, p.as_bytes().to_vec()));
                 }
             }
             let name = e.name();
-            let name = name.as_ref();
+            let name = name.as_ref().as_bytes();
             let colon = name.iter().position(|&c| c == b':');
             if let Some(i) = colon {
                 let p = &name[..i];
@@ -315,7 +305,7 @@ impl<'a> Dom<'a> {
                     close(&mut b, &mut def_ns, &mut prefixes);
                 }
                 Event::Text(t) => {
-                    let raw = utf8(t.into_inner())?;
+                    let raw = t.into_inner();
                     if raw.contains("]]>") {
                         return Err("XMLSyntaxError: Sequence ']]>' not allowed in content".into());
                     }
@@ -329,11 +319,32 @@ impl<'a> Dom<'a> {
                     }
                     b.text(u)?;
                 }
+                Event::GeneralRef(r) => {
+                    // quick-xml 0.42 부터 엔티티·문자 참조는 Text 와 분리된 GeneralRef 로 온다.
+                    // 정의된 다섯 엔티티와 XML Char 인 문자 참조만 허용한다(lxml 적격성과 같다).
+                    let u: Cow<'a, str> = if r.is_char_ref() {
+                        let ch = match r.resolve_char_ref() {
+                            Ok(Some(c)) => c,
+                            Ok(None) => return Err("XMLSyntaxError: xmlParseCharRef: invalid xmlChar value".into()),
+                            Err(e) => return Err(format!("XMLSyntaxError: {}", e)),
+                        };
+                        if !is_xml_char(ch) {
+                            return Err("XMLSyntaxError: xmlParseCharRef: invalid xmlChar value".into());
+                        }
+                        Cow::Owned(ch.to_string())
+                    } else {
+                        match quick_xml::escape::resolve_predefined_entity(r.as_ref()) {
+                            Some(v) => Cow::Borrowed(v),
+                            None => return Err(format!("XMLSyntaxError: unrecognized entity `{}`", r.as_ref())),
+                        }
+                    };
+                    b.text(u)?;
+                }
                 Event::CData(t) => {
                     if b.stack.is_empty() {
                         return Err("XMLSyntaxError: CDATA outside the root element".into());
                     }
-                    b.text(utf8(t.into_inner())?)?;
+                    b.text(t.into_inner())?;
                 }
                 Event::Comment(_) | Event::PI(_) => b.other(),
                 Event::Decl(_) => {}
@@ -345,7 +356,7 @@ impl<'a> Dom<'a> {
     }
 
     fn parse_rox(s: &'a str) -> Result<Dom<'a>, String> {
-        let opt = roxmltree::ParsingOptions { allow_dtd: true, nodes_limit: u32::MAX };
+        let opt = roxmltree::ParsingOptions { allow_dtd: true, nodes_limit: u32::MAX, entity_resolver: None };
         let doc = roxmltree::Document::parse_with_options(s, opt).map_err(|e| format!("XMLSyntaxError: {}", e))?;
         let mut b = Builder::new();
         // 깊은 중첩은 `MAX_DEPTH` 가 먼저 거부하므로(roxmltree 해석기 자체가 재귀다) 이 재귀는 1024 겹을 넘지 않는다.
