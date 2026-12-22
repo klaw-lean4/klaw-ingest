@@ -236,6 +236,8 @@ fn cmd_parse(mut args: impl Iterator<Item = std::ffi::OsString>) {
         std::process::exit(2);
     }
     let pool = rayon::ThreadPoolBuilder::new()
+        // 상한(1024) 안의 깊은 문서도 debug 프로파일에서 스택이 넘치지 않게(#15 validNB)
+        .stack_size(64 << 20)
         .num_threads(jobs.unwrap_or(0))
         .build()
         .unwrap_or_else(|e| {
@@ -483,6 +485,8 @@ fn cmd_emit_ast(mut args: impl Iterator<Item = std::ffi::OsString>) {
     }
 
     let pool = rayon::ThreadPoolBuilder::new()
+        // 상한(1024) 안의 깊은 문서도 debug 프로파일에서 스택이 넘치지 않게(#15 validNB)
+        .stack_size(64 << 20)
         .num_threads(jobs.unwrap_or(0))
         .build()
         .unwrap_or_else(|e| {

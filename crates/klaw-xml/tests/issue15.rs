@@ -103,3 +103,131 @@ fn doctype_entity_value_with_fake_tags_does_not_reject_valid_doc() {
     let law = klaw_xml::parse_law_xml(p.to_str().unwrap(), false, None, false).expect("유효한 문서가 거부됐다");
     assert_eq!(law.name, "시험법");
 }
+
+
+// ------------------------------------------------- Round 1/2 차단·비차단 해소 (#15)
+
+fn expect_depth_err(tag: &str, xml: &str) {
+    let d = tmpdir(tag);
+    let p = write_file(&d, "a.xml", xml.as_bytes());
+    match klaw_xml::parse_law_xml(p.to_str().unwrap(), false, None, false) {
+        Ok(_) => panic!("깊이 상한 없이 통과했다: {tag}"),
+        Err(e) => assert!(e.contains("deeply"), "깊이 상한 오류가 아니다({tag}): {e}"),
+    }
+}
+
+fn expect_ok(tag: &str, xml: &str) {
+    let d = tmpdir(tag);
+    let p = write_file(&d, "a.xml", xml.as_bytes());
+    let law = klaw_xml::parse_law_xml(p.to_str().unwrap(), false, None, false)
+        .unwrap_or_else(|e| panic!("유효한 문서가 거부됐다({tag}): {e}"));
+    assert_eq!(law.name, "시험법", "{tag}");
+}
+
+#[test]
+fn referenced_entity_markup_does_not_bypass_depth_limit() {
+    // BLK-1: 엔티티 값 안 중첩은 따옴표 안이라 태그로 세지 않지만 참조되면 실제 요소가 된다.
+    let doctype = format!("<!DOCTYPE 법령 [<!ENTITY e \"{}\">]>", deep(30_000, "d"));
+    expect_depth_err("entity-deep", &law_xml(&doctype, "&e;"));
+    // 엔티티 체인(a -> b)도 합산한다.
+    let doctype = format!(
+        "<!DOCTYPE 법령 [<!ENTITY a \"<x>&b;</x>\"><!ENTITY b \"{}\">]>",
+        deep(2_000, "d")
+    );
+    expect_depth_err("entity-chain", &law_xml(&doctype, "&a;"));
+    // 참조 지점의 실제 중첩과 엔티티 확장 깊이의 합이 상한을 넘으면 거부한다.
+    let doctype = format!("<!DOCTYPE 법령 [<!ENTITY e \"{}\">]>", deep(600, "d"));
+    let tail = format!("{}&e;{}", "<d>".repeat(600), "</d>".repeat(600));
+    expect_depth_err("entity-sum", &law_xml(&doctype, &tail));
+}
+
+#[test]
+fn referenced_entity_within_limit_and_unreferenced_still_parse() {
+    // 양성: 상한 안 참조는 확장돼 통과하고, 미참조 깊은 엔티티는 세지 않는다.
+    let doctype = format!("<!DOCTYPE 법령 [<!ENTITY e \"{}\">]>", deep(200, "d"));
+    expect_ok("entity-shallow", &law_xml(&doctype, "&e;"));
+    let doctype = format!("<!DOCTYPE 법령 [<!ENTITY e \"{}\">]>", deep(30_000, "d"));
+    expect_ok("entity-unref", &law_xml(&doctype, &deep(20, "d")));
+}
+
+#[test]
+fn subset_decl_quote_does_not_swallow_body() {
+    // BLK-3: ELEMENT/ATTLIST/NOTATION 선언은 roxmltree 가 따옴표를 보지 않고 첫 `>` 에서
+    // 끝낸다. 스캐너가 따옴표를 따라가면 뒤 본문 전체가 깊이 계산에서 사라진다.
+    for (tag, decl) in [
+        ("attlist", "<!ATTLIST a b \">"),
+        ("element", "<!ELEMENT a \">"),
+        ("notation", "<!NOTATION a \">"),
+    ] {
+        let doctype = format!("<!DOCTYPE 법령 [{decl}]>");
+        expect_depth_err(tag, &law_xml(&doctype, &deep(30_000, "d")));
+    }
+    // 양성: 정상 ATTLIST 선언은 그대로 통과한다.
+    expect_ok(
+        "attlist-ok",
+        &law_xml("<!DOCTYPE 법령 [<!ATTLIST 법령 a CDATA \"x\">]>", &deep(20, "d")),
+    );
+}
+
+#[test]
+fn doc_sanitize_reparse_checks_depth() {
+    // BLK-2: 깨진 주석 닫힘이 sanitize 로 복원되면 주석에 묶여 있던 깊은 중첩이
+    // 실물화된다. 수리본 재파싱 전에 깊이를 다시 재야 한다.
+    let d = tmpdir("doc-sanitize-deep");
+    let xml = format!(
+        "<!-- --\u{1}><lawInfo><법령명>시험법</법령명>{}</lawInfo><!-- -->",
+        deep(30_000, "d")
+    );
+    let p = write_file(&d, "doc.xml", xml.as_bytes());
+    match klaw_xml::kdocs::parse_doc_xml(p.to_str().unwrap(), "lsAbrv") {
+        Ok(_) => panic!("수리본 깊이 검사 없이 통과했다"),
+        Err(e) => assert!(e.contains("deeply"), "깊이 상한 오류가 아니다: {e}"),
+    }
+    // 양성: 얕은 수리본은 종전처럼 수리해 통과한다.
+    let d = tmpdir("doc-sanitize-shallow");
+    let xml = format!(
+        "<!-- --\u{1}><lawInfo><법령명>시험법</법령명>{}</lawInfo><!-- -->",
+        deep(20, "d")
+    );
+    let p = write_file(&d, "doc.xml", xml.as_bytes());
+    assert!(klaw_xml::kdocs::parse_doc_xml(p.to_str().unwrap(), "lsAbrv").is_ok());
+}
+
+#[test]
+fn depth_boundary_1024_passes_1025_rejected() {
+    // NB-2: 상한 경계 양성/음성 쌍. tail 은 법령(깊이 1) 안에 붙으므로
+    // deep(1023) 이 총 1024, deep(1024) 가 총 1025 다. DOCTYPE 으로 roxmltree 경로를 강제한다.
+    expect_ok("boundary-1024", &law_xml("<!DOCTYPE 법령>", &deep(1023, "d")));
+    expect_depth_err("boundary-1025", &law_xml("<!DOCTYPE 법령>", &deep(1024, "d")));
+}
+
+#[test]
+fn subset_comment_pi_and_single_quote_branches() {
+    // NB-1: 내부 부분집합 주석·PI 안의 따옴표/대괄호, 단일 따옴표 리터럴 분기.
+    // 음성: 스캐너가 본문을 삼키면 깊은 중첩이 통과한다.
+    expect_depth_err(
+        "subset-comment",
+        &law_xml("<!DOCTYPE 법령 [<!-- \" [ -->]>", &deep(30_000, "d")),
+    );
+    expect_depth_err(
+        "subset-pi",
+        &law_xml("<!DOCTYPE 법령 [<?pi \" [ ?>]>", &deep(30_000, "d")),
+    );
+    expect_depth_err(
+        "single-quote-bracket",
+        &law_xml("<!DOCTYPE 법령 SYSTEM 'a['>", &deep(30_000, "d")),
+    );
+    // 양성: 같은 선언에 얕은 본문은 통과한다.
+    expect_ok(
+        "subset-comment-ok",
+        &law_xml("<!DOCTYPE 법령 [<!-- \" [ -->]>", &deep(20, "d")),
+    );
+    expect_ok(
+        "subset-pi-ok",
+        &law_xml("<!DOCTYPE 법령 [<?pi \" [ ?>]>", &deep(20, "d")),
+    );
+    expect_ok(
+        "single-quote-ok",
+        &law_xml("<!DOCTYPE 법령 SYSTEM 'a['>", &deep(20, "d")),
+    );
+}

@@ -15,3 +15,4 @@ libc = "0.2"
 memchr = "2"
 roxmltree = "0.20"
 sha2 = "0.10"
+klaw-xml = { path = "../klaw-xml" }
