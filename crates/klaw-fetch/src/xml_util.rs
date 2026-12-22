@@ -60,10 +60,21 @@ fn trim_xml_prefix(bytes: &[u8]) -> &[u8] {
 fn check_attributes(e: &quick_xml::events::BytesStart) -> std::result::Result<(), String> {
     for attr in e.attributes() {
         let attr = attr.map_err(|err| format!("XML attribute error: {err}"))?;
-        attr.unescape_value()
+        attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
             .map_err(|err| format!("XML attribute value decode error: {err}"))?;
     }
     Ok(())
+}
+
+/// quick-xml 0.42 부터 `&...;` 는 `Event::GeneralRef` 로 따로 온다. 정의된 XML 엔티티 다섯 개와
+/// 문자 참조(`&#N;`·`&#xH;`)만 풀고, 그 밖의 미정의 엔티티는 오류로 돌려준다 (#767).
+pub(crate) fn resolve_general_ref(r: &quick_xml::events::BytesRef) -> std::result::Result<String, String> {
+    match r.resolve_char_ref().map_err(|err| err.to_string())? {
+        Some(ch) => Ok(ch.to_string()),
+        None => quick_xml::escape::resolve_predefined_entity(r.as_ref())
+            .map(str::to_string)
+            .ok_or_else(|| format!("unrecognized entity `{}`", r.as_ref())),
+    }
 }
 
 /// 깊은 곳의 메시지를 오류로 판정할 때 쓰는 말. 인증·한도 실패를 확실히 가리키는 것만 둔다.
@@ -173,7 +184,7 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
                 if let Err(msg) = check_attributes(&e) {
                     return XmlVerdict::Invalid(msg);
                 }
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = e.name().as_ref().to_owned();
                 let depth = stack.len();
                 if depth == 0 {
                     root_count += 1;
@@ -201,7 +212,7 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
                 if let Err(msg) = check_attributes(&e) {
                     return XmlVerdict::Invalid(msg);
                 }
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = e.name().as_ref().to_owned();
                 let depth = stack.len();
                 if depth == 0 {
                     root_count += 1;
@@ -243,8 +254,20 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
                 }
             }
             Ok(Event::Text(e)) => {
-                // 엔티티 해석 실패(미정의 엔티티·비UTF-8)를 버리면 손상 본문이 통과한다 (#767).
-                let t = match e.unescape() {
+                let t: &str = e.as_ref();
+                if stack.is_empty() && !t.trim().is_empty() {
+                    return XmlVerdict::Invalid("non-whitespace text outside XML root".to_string());
+                }
+                if stack.len() == 1 && root_child_elements == 0 {
+                    push_capped(&mut root_text, t, MAX_STATUS_TEXT_BYTES);
+                }
+                if let Some(top) = stack.last_mut() {
+                    push_capped(&mut top.1, t, MAX_STATUS_TEXT_BYTES);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                // 엔티티 해석 실패(미정의 엔티티)를 버리면 손상 본문이 통과한다 (#767).
+                let t = match resolve_general_ref(&r) {
                     Ok(t) => t,
                     Err(err) => {
                         return XmlVerdict::Invalid(format!("XML text decode error: {err}"));
@@ -264,12 +287,12 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
                 if stack.is_empty() {
                     return XmlVerdict::Invalid("CDATA outside XML root".to_string());
                 }
-                let s = String::from_utf8_lossy(e.as_ref());
+                let s: &str = e.as_ref();
                 if stack.len() == 1 && root_child_elements == 0 {
-                    push_capped(&mut root_text, &s, MAX_STATUS_TEXT_BYTES);
+                    push_capped(&mut root_text, s, MAX_STATUS_TEXT_BYTES);
                 }
                 if let Some(top) = stack.last_mut() {
-                    push_capped(&mut top.1, &s, MAX_STATUS_TEXT_BYTES);
+                    push_capped(&mut top.1, s, MAX_STATUS_TEXT_BYTES);
                 }
             }
             Ok(Event::Eof) => break,
@@ -595,7 +618,7 @@ pub fn validate_body_xml_with_date_policy(
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = e.name().as_ref().to_owned();
                 let depth = stack.len();
                 if depth == 0 {
                     root_tag = name.clone();
@@ -608,7 +631,16 @@ pub fn validate_body_xml_with_date_policy(
                 // 비어 있는 자가 종료 태그(<판례내용/> 등)는 본문 도메인 내용으로 인정하지 않는다 (#588).
             }
             Ok(Event::Text(e)) => {
-                if let Ok(t) = e.unescape() {
+                let t: &str = e.as_ref();
+                if let Some(top) = stack.last_mut() {
+                    if !t.trim().is_empty() {
+                        top.2 = true;
+                    }
+                    push_capped(&mut top.1, t, MAX_STATUS_TEXT_BYTES);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if let Ok(t) = resolve_general_ref(&r) {
                     if let Some(top) = stack.last_mut() {
                         if !t.trim().is_empty() {
                             top.2 = true;
@@ -619,11 +651,11 @@ pub fn validate_body_xml_with_date_policy(
             }
             Ok(Event::CData(e)) => {
                 if let Some(top) = stack.last_mut() {
-                    let s = String::from_utf8_lossy(e.as_ref());
+                    let s: &str = e.as_ref();
                     if !s.trim().is_empty() {
                         top.2 = true;
                     }
-                    push_capped(&mut top.1, &s, MAX_STATUS_TEXT_BYTES);
+                    push_capped(&mut top.1, s, MAX_STATUS_TEXT_BYTES);
                 }
             }
             Ok(Event::End(_)) => {
@@ -1010,7 +1042,7 @@ fn parse_list_page_with_meta(bytes: &[u8], spec: &TargetSpec) -> Result<ListPage
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 check_attributes(&e).map_err(|msg| anyhow!("{msg}"))?;
-                let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let tag = e.name().as_ref().to_owned();
                 if depth == 0 {
                     root_count += 1;
                     if root_count > 1 {
@@ -1055,7 +1087,7 @@ fn parse_list_page_with_meta(bytes: &[u8], spec: &TargetSpec) -> Result<ListPage
             }
             Ok(Event::Empty(e)) => {
                 check_attributes(&e).map_err(|msg| anyhow!("{msg}"))?;
-                let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let tag = e.name().as_ref().to_owned();
                 if depth == 0 {
                     root_count += 1;
                     if root_count > 1 {
@@ -1086,7 +1118,19 @@ fn parse_list_page_with_meta(bytes: &[u8], spec: &TargetSpec) -> Result<ListPage
                 }
             }
             Ok(Event::Text(e)) => {
-                let text = e.unescape().map_err(|err| anyhow!("XML unescape error: {err}"))?;
+                let text: &str = e.as_ref();
+                if in_total_tag && depth >= 2 {
+                    total_text.push_str(text);
+                } else if in_page_tag && depth >= 2 {
+                    page_text.push_str(text);
+                } else if in_target_tag && depth >= 2 {
+                    target_text.push_str(text);
+                } else if in_item && active_field.is_some() && depth >= item_depth + 2 {
+                    active_text.push_str(text);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                let text = resolve_general_ref(&r).map_err(|err| anyhow!("XML unescape error: {err}"))?;
                 if in_total_tag && depth >= 2 {
                     total_text.push_str(&text);
                 } else if in_page_tag && depth >= 2 {
@@ -1098,15 +1142,15 @@ fn parse_list_page_with_meta(bytes: &[u8], spec: &TargetSpec) -> Result<ListPage
                 }
             }
             Ok(Event::CData(e)) => {
-                let text = String::from_utf8_lossy(e.as_ref());
+                let text: &str = e.as_ref();
                 if in_total_tag && depth >= 2 {
-                    total_text.push_str(&text);
+                    total_text.push_str(text);
                 } else if in_page_tag && depth >= 2 {
-                    page_text.push_str(&text);
+                    page_text.push_str(text);
                 } else if in_target_tag && depth >= 2 {
-                    target_text.push_str(&text);
+                    target_text.push_str(text);
                 } else if in_item && active_field.is_some() && depth >= item_depth + 2 {
-                    active_text.push_str(&text);
+                    active_text.push_str(text);
                 }
             }
             Ok(Event::End(e)) => {
@@ -1114,7 +1158,7 @@ fn parse_list_page_with_meta(bytes: &[u8], spec: &TargetSpec) -> Result<ListPage
                     return Err(anyhow!("unexpected closing tag in list XML"));
                 }
                 depth -= 1;
-                let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let tag = e.name().as_ref().to_owned();
                 if in_total_tag && depth == 1 {
                     let s = total_text.trim();
                     let n = s.parse::<usize>().map_err(|_| {

@@ -382,6 +382,17 @@ pub fn is_valid_nts_xml(path: &Path, expected_root: &str) -> bool {
     is_valid_nts_xml_bytes(&bytes, expected_root)
 }
 
+/// quick-xml 0.42 부터 `&...;` 는 `Event::GeneralRef` 로 따로 온다. 정의된 XML 엔티티 다섯 개와
+/// 문자 참조(`&#N;`·`&#xH;`)만 풀고, 그 밖의 미정의 엔티티는 오류로 돌려준다.
+fn resolve_general_ref(r: &quick_xml::events::BytesRef) -> std::result::Result<String, String> {
+    match r.resolve_char_ref().map_err(|err| err.to_string())? {
+        Some(ch) => Ok(ch.to_string()),
+        None => quick_xml::escape::resolve_predefined_entity(r.as_ref())
+            .map(str::to_string)
+            .ok_or_else(|| format!("unrecognized entity `{}`", r.as_ref())),
+    }
+}
+
 #[allow(dead_code)]
 pub fn is_valid_nts_xml_bytes(bytes: &[u8], expected_root: &str) -> bool {
     if bytes.len() < 40 {
@@ -401,7 +412,7 @@ pub fn is_valid_nts_xml_bytes(bytes: &[u8], expected_root: &str) -> bool {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = e.name().as_ref().to_owned();
                 if stack.is_empty() {
                     // 복수 루트 XML 거부 (#708)
                     if root_seen.is_some() || root_closed || name != expected_root {
@@ -421,7 +432,7 @@ pub fn is_valid_nts_xml_bytes(bytes: &[u8], expected_root: &str) -> bool {
                 has_child_element = true;
             }
             Ok(Event::End(e)) => {
-                let end_name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let end_name = e.name().as_ref().to_owned();
                 match stack.pop() {
                     Some(open) if open == end_name => {
                         if stack.is_empty() {
@@ -433,8 +444,14 @@ pub fn is_valid_nts_xml_bytes(bytes: &[u8], expected_root: &str) -> bool {
             }
             Ok(Event::Text(t)) => {
                 if stack.is_empty()
-                    && t.as_ref().iter().any(|b| !b.is_ascii_whitespace())
+                    && t.as_ref().chars().any(|c| !c.is_ascii_whitespace())
                 {
+                    return false;
+                }
+            }
+            Ok(Event::GeneralRef(_)) => {
+                // 루트 밖 엔티티 참조는 비공백 글자다 (quick-xml 0.42 부터 Text 와 분리돼 온다).
+                if stack.is_empty() {
                     return false;
                 }
             }
@@ -960,7 +977,7 @@ pub fn load_prec_evt_map_from_list_dir(list_dir: &Path) -> HashMap<String, EvtIn
         loop {
             match reader.read_event_into(&mut buf) {
                 Ok(Event::Start(e)) => {
-                    let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    let tag = e.name().as_ref().to_owned();
                     if depth == 1 && tag == "prec" {
                         in_item = true;
                         serial.clear();
@@ -974,14 +991,19 @@ pub fn load_prec_evt_map_from_list_dir(list_dir: &Path) -> HashMap<String, EvtIn
                 }
                 Ok(Event::Text(e)) => {
                     if in_item && depth == 3 && active_tag.is_some() {
-                        if let Ok(t) = e.unescape() {
+                        active_text.push_str(e.as_ref());
+                    }
+                }
+                Ok(Event::GeneralRef(r)) => {
+                    if in_item && depth == 3 && active_tag.is_some() {
+                        if let Ok(t) = resolve_general_ref(&r) {
                             active_text.push_str(&t);
                         }
                     }
                 }
                 Ok(Event::CData(e)) => {
                     if in_item && depth == 3 && active_tag.is_some() {
-                        active_text.push_str(&String::from_utf8_lossy(e.as_ref()));
+                        active_text.push_str(e.as_ref());
                     }
                 }
                 Ok(Event::End(_)) => {
