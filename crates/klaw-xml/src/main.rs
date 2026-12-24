@@ -844,6 +844,12 @@ pub fn prod_logic() -> u8 { 2 }
         )
         .unwrap();
 
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            "version = 4\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.140\"\n",
+        )
+        .unwrap();
+
         let h0 = buildsig::compute_crate_code_sem_hash(&crate_dir);
 
         // 음성 대조: 루트 Cargo.toml 주석·빈 줄 변경은 해시 불변
@@ -880,6 +886,30 @@ pub fn prod_logic() -> u8 { 2 }
         assert_ne!(
             h_dep, h_tc,
             "root rust-toolchain.toml channel change must rotate code_sem_hash"
+        );
+
+        // 음성 대조: Cargo.lock 주석 변경은 해시 불변
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            "# generated\nversion = 4\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.140\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            h_tc,
+            buildsig::compute_crate_code_sem_hash(&crate_dir),
+            "comment edits in Cargo.lock must not alter code_sem_hash"
+        );
+
+        // 양성 대조 3: Cargo.lock만 바뀌는 의존성 범프 시 해시 회전 (#22 과소무효화 방지)
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            "version = 4\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.141\"\n",
+        )
+        .unwrap();
+        assert_ne!(
+            h_tc,
+            buildsig::compute_crate_code_sem_hash(&crate_dir),
+            "lock-only dependency bump must rotate code_sem_hash"
         );
 
         let _ = std::fs::remove_dir_all(&ws);

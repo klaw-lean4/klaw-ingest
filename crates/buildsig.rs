@@ -67,6 +67,21 @@ pub fn compute_crate_code_sem_hash(manifest_dir: &Path) -> String {
             hasher.update(&(ws_norm.len() as u64).to_le_bytes());
             hasher.update(ws_norm.as_bytes());
 
+            // Cargo.lock만 바뀌는 의존성 범프(dependabot lock-only 갱신)에서도 해시가
+            // 회전해야 한다. lock이 해시 밖에 있으면 바이너리 의미가 바뀌어도
+            // code_sem_hash가 그대로라 상위 캐시가 낡은 산출물을 재사용한다 (#22).
+            let ws_lock = manifest_dir.join("../../Cargo.lock");
+            if ws_lock.is_file() {
+                println!("cargo:rerun-if-changed={}", ws_lock.display());
+                let lock_src = fs::read_to_string(&ws_lock).unwrap_or_else(|e| {
+                    panic!("buildsig: failed to read {}: {e}", ws_lock.display())
+                });
+                let lock_norm = strip_toml_comments(&lock_src);
+                hasher.update(b"../../Cargo.lock\0");
+                hasher.update(&(lock_norm.len() as u64).to_le_bytes());
+                hasher.update(lock_norm.as_bytes());
+            }
+
             let ws_tc = manifest_dir.join("../../rust-toolchain.toml");
             if ws_tc.is_file() {
                 println!("cargo:rerun-if-changed={}", ws_tc.display());
