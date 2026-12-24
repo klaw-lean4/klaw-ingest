@@ -24,6 +24,27 @@ fn fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// 같은 패키지의 `klaw-bills` 실행 파일 경로. 일부 cargo 환경은 `CARGO_BIN_EXE_klaw-bills`를
+/// 컴파일 시점 `env!`로 주지 않으므로(단독 `--test` 빌드 등), 실행 시점 환경변수를 먼저
+/// 보고 없으면 target 디렉터리에서 찾는다 (`klaw-fetch` 시험과 동일 패턴).
+fn bin_path() -> PathBuf {
+    if let Ok(p) = std::env::var("CARGO_BIN_EXE_klaw-bills") {
+        return PathBuf::from(p);
+    }
+    // 시험 바이너리 위치는 cargo 버전에 따라 target/debug/deps/ 또는
+    // target/debug/build/<pkg>/<hash>/out/ 로 달라지므로, 조상 디렉터리를
+    // 거슬러 올라가며 같은 프로필 디렉터리의 실행 파일을 찾는다.
+    let exe = std::env::current_exe().expect("current_exe");
+    let file = format!("klaw-bills{}", std::env::consts::EXE_SUFFIX);
+    for dir in exe.ancestors().skip(1) {
+        let candidate = dir.join(&file);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("klaw-bills binary not found above {}", exe.display());
+}
+
 fn sample_doc() -> DocUid {
     DocUid {
         corpus: CorpusKind::Law,
@@ -1153,14 +1174,14 @@ fn bill_fixture_conservation_accounts_skipped_failed_ok_and_rejects_vacuous_cli_
     ));
 
     // End-to-end CLI verification on `klaw-bills parse-fixture --bill-text`.
-    let bin = env!("CARGO_BIN_EXE_klaw-bills");
+    let bin = bin_path();
     let pid = std::process::id();
     let empty_file = std::env::temp_dir().join(format!("klaw_bills_empty_{pid}.txt"));
     let broken_file = std::env::temp_dir().join(format!("klaw_bills_broken_{pid}.txt"));
     std::fs::write(&empty_file, "  \n").unwrap();
     std::fs::write(&broken_file, "개정 지시문이 없는 일부개정 텍스트\n").unwrap();
 
-    let ok_run = Command::new(bin)
+    let ok_run = Command::new(&bin)
         .args([
             "parse-fixture",
             "--bill-text",
@@ -1170,7 +1191,7 @@ fn bill_fixture_conservation_accounts_skipped_failed_ok_and_rejects_vacuous_cli_
         .unwrap();
     assert!(ok_run.status.success(), "valid fixture CLI failed: {ok_run:?}");
 
-    let empty_run = Command::new(bin)
+    let empty_run = Command::new(&bin)
         .args(["parse-fixture", "--bill-text", empty_file.to_str().unwrap()])
         .output()
         .unwrap();
@@ -1179,7 +1200,7 @@ fn bill_fixture_conservation_accounts_skipped_failed_ok_and_rejects_vacuous_cli_
         "empty fixture CLI must not silently succeed"
     );
 
-    let broken_run = Command::new(bin)
+    let broken_run = Command::new(&bin)
         .args([
             "parse-fixture",
             "--bill-text",
