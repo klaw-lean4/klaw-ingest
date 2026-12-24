@@ -914,4 +914,79 @@ pub fn prod_logic() -> u8 { 2 }
 
         let _ = std::fs::remove_dir_all(&ws);
     }
+
+    #[test]
+    fn inv10_escaped_single_quote_char_literal_does_not_swallow_prod_code() {
+        let v1 = "pub mod m {\n #[cfg(test)]\n fn t() { let _ = ('\\'','{'); let _ = b'\\''; }\n pub fn prod() -> u8 { 1 }\n}\n";
+        let v2 = "pub mod m {\n #[cfg(test)]\n fn t() { let _ = ('\\'','{'); let _ = b'\\''; }\n pub fn prod() -> u8 { 99 }\n}\n";
+        let v1_t = "pub mod m {\n #[cfg(test)]\n fn t() { let _ = ('\\'','{'); let _ = (b'\\'', 7); }\n pub fn prod() -> u8 { 1 }\n}\n";
+        assert_ne!(buildsig::hash_normalized_str(v1), buildsig::hash_normalized_str(v2));
+        assert_eq!(buildsig::hash_normalized_str(v1), buildsig::hash_normalized_str(v1_t));
+    }
+
+    #[test]
+    fn inv10_toml_multiline_inline_comment_and_lock_closure_controls() {
+        let ws = std::env::temp_dir().join(format!("klaw_xml_tl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let cdir = ws.join("crates/demo");
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        std::fs::write(cdir.join("src/lib.rs"), "pub fn f() -> u8 { 1 }\n").unwrap();
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+        let lk = "version = 4\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\"serde_json\", \"klaw-spec\"]\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.140\"\n[[package]]\nname = \"klaw-spec\"\nversion = \"0.1.0\"\nsource = \"git+https://github.com/klaw-lean4/klaw-spec.git?tag=v0.1.1#1111\"\n[[package]]\nname = \"reqwest\"\nversion = \"0.12.0\"\n";
+        std::fs::write(ws.join("Cargo.lock"), lk).unwrap();
+        std::fs::write(cdir.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\ndescription = \"\"\"\n# alpha\n  hi\n\"\"\"\n").unwrap();
+        let h1 = buildsig::compute_crate_code_sem_hash(&cdir);
+        std::fs::write(cdir.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\ndescription = \"\"\"\n# beta\nhi\n\"\"\"\n").unwrap();
+        let h2 = buildsig::compute_crate_code_sem_hash(&cdir);
+        assert_ne!(h1, h2, "multiline TOML string edit must rotate");
+        std::fs::write(ws.join("Cargo.lock"), format!("\u{feff}# bom\r\n{}", lk.replace("version = 4", "version = 4 # c1").replace('\n', "\r\n"))).unwrap();
+        assert_eq!(h2, buildsig::compute_crate_code_sem_hash(&cdir));
+        std::fs::write(ws.join("Cargo.lock"), lk.replace("version = 4", "version = 4 # c2")).unwrap();
+        assert_eq!(h2, buildsig::compute_crate_code_sem_hash(&cdir));
+        std::fs::write(ws.join("Cargo.lock"), lk.replace("#1111", "#2222")).unwrap();
+        assert_ne!(h2, buildsig::compute_crate_code_sem_hash(&cdir));
+        std::fs::write(ws.join("Cargo.lock"), lk.replace("1.0.140", "1.0.141")).unwrap();
+        assert_ne!(h2, buildsig::compute_crate_code_sem_hash(&cdir));
+        std::fs::write(ws.join("Cargo.lock"), lk.replace("0.12.0", "0.12.9")).unwrap();
+        assert_eq!(h2, buildsig::compute_crate_code_sem_hash(&cdir));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn inv10_workspace_lock_fail_closed_rerun_and_nested_depth_controls() {
+        let ws = std::env::temp_dir().join(format!("klaw_xml_fc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let nd = ws.join("crates/group/nd");
+        std::fs::create_dir_all(nd.join("src")).unwrap();
+        std::fs::write(nd.join("src/lib.rs"), "pub fn f() -> u8 { 1 }\n").unwrap();
+        std::fs::write(nd.join("Cargo.toml"), "[package]\nname = \"nd\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(ws.join("crates/Cargo.toml"), "# [workspace]\n[package]\nname = \"decoy\"\ndescription = \"\"\"\n[workspace]\n\"\"\"\n").unwrap();
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/group/*\"]\n").unwrap();
+        std::fs::write(ws.join("rust-toolchain.toml"), "[toolchain]\nchannel = \"1.100.1\"\n").unwrap();
+        std::fs::write(ws.join("Cargo.lock"), "version = 4\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n").unwrap();
+        let mut rr = Vec::new();
+        let h1 = buildsig::compute_crate_code_sem_hash_emit(&nd, |p| rr.push(p.to_path_buf()));
+        for f in ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml"] {
+            assert!(rr.contains(&ws.join(f)), "missing rerun for {f}: {rr:?}");
+        }
+        std::fs::write(ws.join("Cargo.lock"), "version = 4\n[[package]]\nname = \"a\"\nversion = \"0.2.0\"\n").unwrap();
+        assert_ne!(h1, buildsig::compute_crate_code_sem_hash_emit(&nd, |_| {}));
+        std::fs::remove_file(ws.join("Cargo.lock")).unwrap();
+        let mut mrr = Vec::new();
+        let rm = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            buildsig::compute_crate_code_sem_hash_emit(&nd, |p| mrr.push(p.to_path_buf()))
+        }));
+        assert!(rm.is_err(), "missing lock must panic");
+        assert!(mrr.contains(&ws.join("Cargo.lock")), "must emit rerun before missing-lock panic");
+        std::fs::create_dir_all(ws.join("Cargo.lock")).unwrap();
+        assert!(std::panic::catch_unwind(|| buildsig::compute_crate_code_sem_hash(&nd)).is_err());
+        std::fs::remove_dir_all(ws.join("Cargo.lock")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/nonexistent/klaw_lock", ws.join("Cargo.lock")).unwrap();
+            assert!(std::panic::catch_unwind(|| buildsig::compute_crate_code_sem_hash(&nd)).is_err());
+            std::fs::remove_file(ws.join("Cargo.lock")).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }

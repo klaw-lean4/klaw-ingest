@@ -2986,6 +2986,10 @@ fn main() {
 }
 
 #[cfg(test)]
+#[path = "../../buildsig.rs"]
+mod buildsig_audit_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3841,5 +3845,67 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    use super::buildsig_audit_test;
+
+    #[test]
+    fn inv10_audit_cache_sig_env_and_sibling_klaw_xml_closure() {
+        let env_h = env!("KLAW_AUDIT_CODE_SEM_HASH");
+        assert!(env_h.starts_with("KLW_CODE_") && env_h.len() == "KLW_CODE_".len() + 32);
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut live_reruns = Vec::new();
+        let computed = buildsig_audit_test::compute_crate_code_sem_hash_emit(&manifest, |p| {
+            live_reruns.push(p.to_path_buf());
+        });
+        assert_eq!(env_h, computed, "KLAW_AUDIT_CODE_SEM_HASH must match buildsig computation");
+        assert!(
+            live_reruns.iter().any(|p| p.ends_with("Cargo.lock")),
+            "klaw-audit must emit rerun-if-changed for root Cargo.lock"
+        );
+        assert!(
+            live_reruns.iter().any(|p| p.ends_with("klaw-xml/src/lib.rs")),
+            "klaw-audit must emit rerun-if-changed for sibling path dep klaw-xml/src/lib.rs"
+        );
+
+        // 임시 미니 워크스페이스에서 형제 로컬 경로 의존성(klaw-xml) 프로덕션/주석/바이너리 글루 대조
+        let ws = std::env::temp_dir().join(format!("klaw_audit_sib_closure_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let xml_dir = ws.join("crates/klaw-xml");
+        let aud_dir = ws.join("crates/klaw-audit");
+        std::fs::create_dir_all(xml_dir.join("src")).unwrap();
+        std::fs::create_dir_all(aud_dir.join("src")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\nklaw-xml = { path = \"crates/klaw-xml\" }\n",
+        ).unwrap();
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            "version = 4\n[[package]]\nname = \"klaw-audit\"\nversion = \"0.1.0\"\ndependencies = [\"klaw-xml\"]\n[[package]]\nname = \"klaw-xml\"\nversion = \"0.1.0\"\n",
+        ).unwrap();
+        std::fs::write(xml_dir.join("Cargo.toml"), "[package]\nname = \"klaw-xml\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(xml_dir.join("src/lib.rs"), "pub fn xml_nesting_depth(_s: &str) -> usize { 1 }\n").unwrap();
+        std::fs::write(xml_dir.join("src/main.rs"), "fn main() { println!(\"cli v1\"); }\n").unwrap();
+        std::fs::write(
+            aud_dir.join("Cargo.toml"),
+            "[package]\nname = \"klaw-audit\"\nversion = \"0.1.0\"\n[dependencies]\nklaw-xml.workspace = true\n",
+        ).unwrap();
+        std::fs::write(aud_dir.join("src/main.rs"), "fn main() { let _ = 1; }\n").unwrap();
+
+        let h0 = buildsig_audit_test::compute_crate_code_sem_hash(&aud_dir);
+        // 음성 1: klaw-xml/src/lib.rs 주석 및 #[cfg(test)] 변경 -> klaw-audit 해시 불변
+        std::fs::write(
+            xml_dir.join("src/lib.rs"),
+            "// comment\n#[cfg(test)] fn t() { assert_eq!(1, 1); }\npub fn xml_nesting_depth(_s: &str) -> usize { 1 }\n",
+        ).unwrap();
+        assert_eq!(h0, buildsig_audit_test::compute_crate_code_sem_hash(&aud_dir));
+        // 음성 2: klaw-xml/src/main.rs (CLI 바이너리 전용) 변경 -> klaw-audit 해시 불변
+        std::fs::write(xml_dir.join("src/main.rs"), "fn main() { println!(\"cli v2\"); }\n").unwrap();
+        assert_eq!(h0, buildsig_audit_test::compute_crate_code_sem_hash(&aud_dir));
+        // 양성: klaw-xml/src/lib.rs 프로덕션 로직 변경 -> klaw-audit 해시 즉시 회전
+        std::fs::write(xml_dir.join("src/lib.rs"), "pub fn xml_nesting_depth(_s: &str) -> usize { 2 }\n").unwrap();
+        assert_ne!(h0, buildsig_audit_test::compute_crate_code_sem_hash(&aud_dir));
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }
