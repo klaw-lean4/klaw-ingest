@@ -3908,4 +3908,59 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&ws);
     }
+
+    #[test]
+    fn inv10_audit_wrapper_stdout_rerun_if_changed_m3b() {
+        if std::env::var_os("KLAW_AUDIT_WRAPPER_STDOUT_CHILD").is_some() {
+            let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let h = buildsig_audit_test::compute_crate_code_sem_hash(&manifest);
+            println!("KLAW_AUDIT_WRAPPER_CHILD_HASH={h}");
+            return;
+        }
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::inv10_audit_wrapper_stdout_rerun_if_changed_m3b",
+                "--nocapture",
+            ])
+            .env("KLAW_AUDIT_WRAPPER_STDOUT_CHILD", "1")
+            .output()
+            .expect("spawn child test process");
+        assert!(
+            out.status.success(),
+            "child wrapper probe failed: status={:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("KLAW_AUDIT_WRAPPER_CHILD_HASH=KLW_CODE_"),
+            "child did not run wrapper: {stdout}"
+        );
+        let rerun_lines: Vec<&str> = stdout
+            .lines()
+            .filter(|l| l.starts_with("cargo:rerun-if-changed="))
+            .collect();
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let ws_root = manifest.parent().unwrap().parent().unwrap().to_path_buf();
+        let expected_lock =
+            format!("cargo:rerun-if-changed={}", ws_root.join("Cargo.lock").display());
+        assert!(
+            rerun_lines.iter().any(|l| *l == expected_lock),
+            "wrapper stdout missing root Cargo.lock rerun line: {rerun_lines:?}"
+        );
+        let expected_dep = format!(
+            "cargo:rerun-if-changed={}",
+            ws_root.join("crates/klaw-xml/src/lib.rs").display()
+        );
+        assert!(
+            rerun_lines.iter().any(|l| *l == expected_dep),
+            "wrapper stdout missing sibling klaw-xml/src/lib.rs rerun line: {rerun_lines:?}"
+        );
+        assert!(
+            rerun_lines.len() >= 5,
+            "expected full rerun instruction set on wrapper stdout, got: {rerun_lines:?}"
+        );
+    }
 }

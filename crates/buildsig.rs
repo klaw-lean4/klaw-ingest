@@ -269,14 +269,15 @@ fn rel_posix(p: &Path) -> String {
 }
 
 fn find_workspace_root(manifest_dir: &Path) -> Option<(PathBuf, String)> {
+    // 자기 자신(`[package]` + `[workspace]` 를 함께 가진 루트 패키지 워크스페이스)도 후보에 포함한다.
     let mut roots_to_scan: Vec<PathBuf> = Vec::new();
-    for anc in manifest_dir.ancestors().skip(1).take(8) {
+    for anc in manifest_dir.ancestors().take(9) {
         if !anc.as_os_str().is_empty() {
             roots_to_scan.push(anc.to_path_buf());
         }
     }
     if let Ok(canon) = fs::canonicalize(manifest_dir) {
-        for anc in canon.ancestors().skip(1).take(8) {
+        for anc in canon.ancestors().take(9) {
             if !anc.as_os_str().is_empty() && !roots_to_scan.iter().any(|x| x == anc) {
                 roots_to_scan.push(anc.to_path_buf());
             }
@@ -438,8 +439,21 @@ fn parse_workspace_path_deps(ws_norm: &str) -> BTreeMap<String, String> {
                 sec = l[1..l.len() - 1].trim().to_string();
             } else if sec == "workspace.dependencies" {
                 if let Some((k, rhs)) = l.split_once('=') {
-                    if let Some(p) = parse_inline_path_field(rhs) {
-                        map.insert(k.trim().to_string(), p);
+                    let key = k.trim();
+                    let rhs = rhs.trim();
+                    if let Some(dep) = key.strip_suffix(".path") {
+                        // 점 표기: `dep.path = "crates/dep"` (또는 `"dep".path = "..."`)
+                        let dep = dep.trim().trim_matches('"').trim();
+                        if let Some(p) = rhs
+                            .strip_prefix('"')
+                            .and_then(|s| s.strip_suffix('"'))
+                        {
+                            if !dep.is_empty() {
+                                map.insert(dep.to_string(), p.to_string());
+                            }
+                        }
+                    } else if let Some(p) = parse_inline_path_field(rhs) {
+                        map.insert(key.to_string(), p);
                     }
                 }
             } else if let Some(pkg) = sec.strip_prefix("workspace.dependencies.") {
@@ -590,19 +604,92 @@ fn collect_local_path_deps<F: FnMut(&Path)>(
         .collect()
 }
 /// `Cargo.lock` 에서 `root_pkg` 의 전이적 의존 클로저(`name\tversion\tsource\tchecksum\tdeps`)만 결정적으로 추출한다.
+/// - `dependencies` 항목의 버전·소스 수식어(`"foo 1.0.0"`, `"foo 1.0.0 (source)"`)를 보존하고 BFS 를
+///   패키지 인덱스(`(name, version, source)`) 단위로 수행해 같은 이름의 미사용 다른 버전을 끌어오지 않는다.
 /// - 무관한 형제 크레이트(예: `klaw-gpu`, `klaw-impact`) 전용 의존 변경에는 해시가 흔들리지 않고,
 ///   `root_pkg` 가 직·간접으로 링크하는 로컬/외부 의존성 변경에는 즉시 회전한다.
 /// - 만약 `Cargo.lock` 에서 `root_pkg` 엔트리를 찾지 못하면 과소 무효화 방지를 위해
-///   `strip_toml_comments(lock_src)` 전체로 안전 폴백한다 (`INV-03`).
+///   `strip_toml_comments(lock_src)` 전체로 안전 폴백하고, 의존 지정자의 수식어가 어떤 엔트리와도
+///   맞지 않으면 이름 단위 후보로 폴백한다 (`INV-03`).
 #[allow(dead_code)]
 pub fn extract_crate_lock_closure(lock_src: &str, root_pkg: &str) -> String {
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct LockDep {
+        name: String,
+        version: Option<String>,
+        source: Option<String>,
+    }
+    impl LockDep {
+        /// `Cargo.lock` `dependencies` 항목 문자열(`"name"`, `"name version"`, `"name version (source)"`)을
+        /// 구조화한다. 버전·소스 수식어를 버리면 같은 이름의 다른 버전 엣지가 충돌한다.
+        fn parse(raw: &str) -> Option<Self> {
+            let s = raw.trim();
+            if s.is_empty() {
+                return None;
+            }
+            let (head, source) = match s.find('(') {
+                Some(pos) => {
+                    let src = s[pos..]
+                        .trim()
+                        .strip_prefix('(')?
+                        .strip_suffix(')')?
+                        .trim();
+                    if src.is_empty() {
+                        return None;
+                    }
+                    (s[..pos].trim(), Some(src.to_string()))
+                }
+                None => (s, None),
+            };
+            let mut parts = head.split_whitespace();
+            let name = parts.next()?.to_string();
+            let version = parts.next().map(|v| v.to_string());
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(Self {
+                name,
+                version,
+                source,
+            })
+        }
+        fn canonical(&self) -> String {
+            match (&self.version, &self.source) {
+                (Some(v), Some(src)) => format!("{} {} ({})", self.name, v, src),
+                (Some(v), None) => format!("{} {}", self.name, v),
+                (None, Some(src)) => format!("{} ({})", self.name, src),
+                (None, None) => self.name.clone(),
+            }
+        }
+    }
+
+    fn push_dep_items(items: &str, deps: &mut Vec<LockDep>) {
+        for item in items.split(',') {
+            let Some(s) = item
+                .trim()
+                .strip_prefix('"')
+                .and_then(|x| x.strip_suffix('"'))
+            else {
+                continue;
+            };
+            let dep = LockDep::parse(s).unwrap_or_else(|| LockDep {
+                name: s.split_whitespace().next().unwrap_or("").to_string(),
+                version: None,
+                source: None,
+            });
+            if !dep.name.is_empty() {
+                deps.push(dep);
+            }
+        }
+    }
+
     #[derive(Default)]
     struct LockPkg {
         name: String,
         version: String,
         source: String,
         checksum: String,
-        deps: Vec<String>,
+        deps: Vec<LockDep>,
     }
 
     let cleaned = strip_toml_comments(lock_src);
@@ -629,18 +716,7 @@ pub fn extract_crate_lock_closure(lock_src: &str, root_pkg: &str) -> String {
                 in_deps = false;
                 continue;
             }
-            for item in line.split(',') {
-                if let Some(s) = item
-                    .trim()
-                    .strip_prefix('"')
-                    .and_then(|x| x.strip_suffix('"'))
-                {
-                    let dep_name = s.split_whitespace().next().unwrap_or(s).to_string();
-                    if !dep_name.is_empty() {
-                        p.deps.push(dep_name);
-                    }
-                }
-            }
+            push_dep_items(line, &mut p.deps);
             continue;
         }
         if let Some(v) = extract_toml_str_kv(line, "name") {
@@ -654,31 +730,9 @@ pub fn extract_crate_lock_closure(lock_src: &str, root_pkg: &str) -> String {
         } else if let Some(rest) = strip_toml_key_eq(line, "dependencies") {
             if let Some(after_open) = rest.strip_prefix('[') {
                 if let Some(inner) = after_open.strip_suffix(']') {
-                    for item in inner.split(',') {
-                        if let Some(s) = item
-                            .trim()
-                            .strip_prefix('"')
-                            .and_then(|x| x.strip_suffix('"'))
-                        {
-                            let dep_name = s.split_whitespace().next().unwrap_or(s).to_string();
-                            if !dep_name.is_empty() {
-                                p.deps.push(dep_name);
-                            }
-                        }
-                    }
+                    push_dep_items(inner, &mut p.deps);
                 } else {
-                    for item in after_open.split(',') {
-                        if let Some(s) = item
-                            .trim()
-                            .strip_prefix('"')
-                            .and_then(|x| x.strip_suffix('"'))
-                        {
-                            let dep_name = s.split_whitespace().next().unwrap_or(s).to_string();
-                            if !dep_name.is_empty() {
-                                p.deps.push(dep_name);
-                            }
-                        }
-                    }
+                    push_dep_items(after_open, &mut p.deps);
                     in_deps = true;
                 }
             }
@@ -694,44 +748,76 @@ pub fn extract_crate_lock_closure(lock_src: &str, root_pkg: &str) -> String {
     for (idx, p) in pkgs.iter().enumerate() {
         by_name.entry(p.name.clone()).or_default().push(idx);
     }
-    if !by_name.contains_key(root_pkg) {
-        return format!("FALLBACK_FULL_LOCK\n{cleaned}");
-    }
+    let root_indices = match by_name.get(root_pkg) {
+        Some(v) if !v.is_empty() => v.clone(),
+        _ => return format!("FALLBACK_FULL_LOCK\n{cleaned}"),
+    };
+    // 로컬 워크스페이스 멤버(root)는 source 가 비어 있다. 같은 이름의 레지스트리 패키지가 함께 있어도
+    // 로컬 엔트리를 루트 시드로 우선한다.
+    let local_roots: Vec<usize> = root_indices
+        .iter()
+        .copied()
+        .filter(|&idx| pkgs[idx].source.is_empty())
+        .collect();
+    let seeds = if local_roots.is_empty() {
+        root_indices
+    } else {
+        local_roots
+    };
 
-    let mut visited_names: BTreeSet<String> = BTreeSet::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
-    visited_names.insert(root_pkg.to_string());
-    queue.push_back(root_pkg.to_string());
-    while let Some(nm) = queue.pop_front() {
-        if let Some(indices) = by_name.get(&nm) {
-            for &idx in indices {
-                for dep in &pkgs[idx].deps {
-                    if visited_names.insert(dep.clone()) {
-                        queue.push_back(dep.clone());
-                    }
+    // BFS 를 이름이 아닌 패키지 인덱스 단위로 수행하고, 의존 지정자의 버전·소스 수식어로 대상을 좁힌다.
+    let mut visited: BTreeSet<usize> = BTreeSet::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for seed in seeds {
+        if visited.insert(seed) {
+            queue.push_back(seed);
+        }
+    }
+    while let Some(idx) = queue.pop_front() {
+        let deps = pkgs[idx].deps.clone();
+        for dep in deps {
+            let Some(name_indices) = by_name.get(&dep.name) else {
+                continue;
+            };
+            let mut matched: Vec<usize> = name_indices
+                .iter()
+                .copied()
+                .filter(|&j| {
+                    dep.version
+                        .as_deref()
+                        .is_none_or(|v| pkgs[j].version == v)
+                        && dep
+                            .source
+                            .as_deref()
+                            .is_none_or(|s| pkgs[j].source == s)
+                })
+                .collect();
+            if matched.is_empty() {
+                // 수식어가 어떤 엔트리와도 맞지 않으면 과소 무효화 대신 이름 단위 후보로 폴백한다.
+                matched = name_indices.clone();
+            }
+            for j in matched {
+                if visited.insert(j) {
+                    queue.push_back(j);
                 }
             }
         }
     }
 
     let mut rows: Vec<String> = Vec::new();
-    for nm in visited_names {
-        if let Some(indices) = by_name.get(&nm) {
-            for &idx in indices {
-                let p = &pkgs[idx];
-                let mut sorted_deps = p.deps.clone();
-                sorted_deps.sort();
-                sorted_deps.dedup();
-                rows.push(format!(
-                    "{}\t{}\t{}\t{}\t{}",
-                    p.name,
-                    p.version,
-                    p.source,
-                    p.checksum,
-                    sorted_deps.join(",")
-                ));
-            }
-        }
+    for idx in visited {
+        let p = &pkgs[idx];
+        let mut sorted_deps: Vec<String> = p.deps.iter().map(LockDep::canonical).collect();
+        sorted_deps.sort();
+        sorted_deps.dedup();
+        rows.push(format!(
+            "{}\t{}\t{}\t{}\t{}",
+            p.name,
+            p.version,
+            p.source,
+            p.checksum,
+            sorted_deps.join(",")
+        ));
     }
     rows.sort();
     rows.join("\n")

@@ -989,4 +989,483 @@ pub fn prod_logic() -> u8 { 2 }
         }
         let _ = std::fs::remove_dir_all(&ws);
     }
+
+    #[test]
+    fn inv10_lock_closure_version_qualified_edges_controls() {
+        let lock_base = "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\n \"foo 1.0.0\",\n]\n\n[[package]]\nname = \"foo\"\nversion = \"1.0.0\"\nchecksum = \"aaa\"\n\n[[package]]\nname = \"foo\"\nversion = \"2.0.0\"\nchecksum = \"bbb\"\ndependencies = [\n \"bar\",\n]\n\n[[package]]\nname = \"bar\"\nversion = \"0.1.0\"\nchecksum = \"ccc\"\n\n[[package]]\nname = \"baz\"\nversion = \"0.1.0\"\nchecksum = \"ddd\"\n";
+        let c1 = buildsig::extract_crate_lock_closure(lock_base, "demo");
+        assert!(
+            c1.lines().any(|l| l == "demo\t0.1.0\t\t\tfoo 1.0.0"),
+            "root row must preserve version-qualified dep spec: {c1}"
+        );
+        assert!(
+            c1.lines().any(|l| l == "foo\t1.0.0\t\taaa\t"),
+            "used foo 1.0.0 row missing: {c1}"
+        );
+        assert!(
+            !c1.lines().any(|l| l.starts_with("foo\t2.0.0\t")),
+            "unused foo 2.0.0 must not enter closure: {c1}"
+        );
+        assert!(
+            !c1.lines().any(|l| l.starts_with("bar\t0.1.0\t")),
+            "dep of unused foo 2.0.0 must not enter closure: {c1}"
+        );
+        assert!(
+            !c1.lines().any(|l| l.starts_with("baz\t0.1.0\t")),
+            "unrelated baz must not enter closure: {c1}"
+        );
+
+        let lock_switched = lock_base.replace("\"foo 1.0.0\"", "\"foo 2.0.0\"");
+        let c2 = buildsig::extract_crate_lock_closure(&lock_switched, "demo");
+        assert_ne!(
+            c1, c2,
+            "switching dep edge foo 1.0.0 -> foo 2.0.0 must change closure"
+        );
+        assert!(
+            c2.lines().any(|l| l == "foo\t2.0.0\t\tbbb\tbar"),
+            "switched foo 2.0.0 row missing: {c2}"
+        );
+        assert!(
+            c2.lines().any(|l| l == "bar\t0.1.0\t\tccc\t"),
+            "transitive bar row missing: {c2}"
+        );
+        assert!(
+            !c2.lines().any(|l| l.starts_with("foo\t1.0.0\t")),
+            "former foo 1.0.0 must not remain in closure: {c2}"
+        );
+
+        // compute 경로 회귀: 합성 lock 에서 엣지 전환 시 해시 회전 + 미사용 버전 변경 불변
+        let ws = std::env::temp_dir().join(format!("klaw_xml_lockver_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let cdir = ws.join("crates/demo");
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        std::fs::write(cdir.join("src/lib.rs"), "pub fn f() -> u8 { 1 }\n").unwrap();
+        std::fs::write(
+            cdir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+        std::fs::write(ws.join("Cargo.lock"), lock_base).unwrap();
+        let h0 = buildsig::compute_crate_code_sem_hash(&cdir);
+
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            lock_base
+                .replace("bbb", "bbb-unused")
+                .replace("ccc", "ccc-unused"),
+        )
+        .unwrap();
+        assert_eq!(
+            h0,
+            buildsig::compute_crate_code_sem_hash(&cdir),
+            "changing unused foo 2.0.0/bar must not rotate code_sem_hash"
+        );
+
+        std::fs::write(ws.join("Cargo.lock"), &lock_switched).unwrap();
+        let h_switched = buildsig::compute_crate_code_sem_hash(&cdir);
+        assert_ne!(
+            h0, h_switched,
+            "foo 1.0.0 -> foo 2.0.0 edge switch must rotate code_sem_hash"
+        );
+
+        std::fs::write(ws.join("Cargo.lock"), lock_switched.replace("bbb", "bbb-mut")).unwrap();
+        assert_ne!(
+            h_switched,
+            buildsig::compute_crate_code_sem_hash(&cdir),
+            "now-used foo 2.0.0 change must rotate code_sem_hash"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn inv10_root_package_workspace_self_manifest_controls() {
+        let root = std::env::temp_dir().join(format!("klaw_xml_rootpkg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn root_fn() -> u8 { 1 }\n").unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"rootpkg\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\".\"]\n\n[dependencies]\nserde_json = \"1\"\n",
+        )
+        .unwrap();
+        let lock_v1 = "version = 4\n\n[[package]]\nname = \"rootpkg\"\nversion = \"0.1.0\"\ndependencies = [\n \"serde_json\",\n]\n\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.140\"\nchecksum = \"aaa\"\n\n[[package]]\nname = \"unused\"\nversion = \"0.1.0\"\nchecksum = \"zzz\"\n";
+        std::fs::write(root.join("Cargo.lock"), lock_v1).unwrap();
+
+        let mut rr = Vec::new();
+        let h0 = buildsig::compute_crate_code_sem_hash_emit(&root, |p| rr.push(p.to_path_buf()));
+        assert!(
+            rr.contains(&root.join("Cargo.lock")),
+            "root-package workspace must emit rerun for its own Cargo.lock: {rr:?}"
+        );
+        assert!(
+            rr.contains(&root.join("Cargo.toml")),
+            "root-package workspace must emit rerun for its own Cargo.toml: {rr:?}"
+        );
+
+        std::fs::write(root.join("Cargo.lock"), lock_v1.replace("zzz", "zz2")).unwrap();
+        assert_eq!(
+            h0,
+            buildsig::compute_crate_code_sem_hash(&root),
+            "unused lock package change in root-package workspace must not rotate code_sem_hash"
+        );
+
+        std::fs::write(root.join("Cargo.lock"), lock_v1.replace("1.0.140", "1.0.141")).unwrap();
+        assert_ne!(
+            h0,
+            buildsig::compute_crate_code_sem_hash(&root),
+            "lock-only bump in root-package workspace must rotate code_sem_hash"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv10_workspace_dependencies_dotted_path_controls() {
+        let ws = std::env::temp_dir().join(format!("klaw_xml_dotpath_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let demo = ws.join("crates/demo");
+        let dep = ws.join("crates/dep");
+        std::fs::create_dir_all(demo.join("src")).unwrap();
+        std::fs::create_dir_all(dep.join("src")).unwrap();
+        std::fs::write(demo.join("src/lib.rs"), "pub fn demo_fn() -> u8 { 1 }\n").unwrap();
+        std::fs::write(dep.join("src/lib.rs"), "pub fn dep_value() -> u8 { 1 }\n").unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\ndep.path = \"crates/dep\"\nserde_json.version = \"1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\n \"dep\",\n]\n\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            demo.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dependencies]\ndep.workspace = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dep.join("Cargo.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let h0 = buildsig::compute_crate_code_sem_hash(&demo);
+        // 음성: 의존 크레이트 주석 변경은 불변
+        std::fs::write(
+            dep.join("src/lib.rs"),
+            "// note\npub fn dep_value() -> u8 { 1 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            h0,
+            buildsig::compute_crate_code_sem_hash(&demo),
+            "comment-only change in dotted-path workspace dep must not rotate"
+        );
+        // 양성: 점 표기 [workspace.dependencies] dep.path 로 연결된 크레이트 변경 시 회전
+        std::fs::write(dep.join("src/lib.rs"), "pub fn dep_value() -> u8 { 2 }\n").unwrap();
+        let h1 = buildsig::compute_crate_code_sem_hash(&demo);
+        assert_ne!(
+            h0, h1,
+            "dotted workspace dep path source change must rotate code_sem_hash"
+        );
+        // 양성: 하위 의존 크레이트 Cargo.toml 변경 시 회전
+        std::fs::write(
+            dep.join("Cargo.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\ndescription = \"v2\"\n",
+        )
+        .unwrap();
+        assert_ne!(
+            h1,
+            buildsig::compute_crate_code_sem_hash(&demo),
+            "dotted workspace dep Cargo.toml change must rotate code_sem_hash"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn inv10_wrapper_stdout_rerun_if_changed_m3b() {
+        if std::env::var_os("KLAW_XML_WRAPPER_STDOUT_CHILD").is_some() {
+            let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let h = buildsig::compute_crate_code_sem_hash(&manifest);
+            println!("KLAW_XML_WRAPPER_CHILD_HASH={h}");
+            return;
+        }
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "cache_sig_tests::inv10_wrapper_stdout_rerun_if_changed_m3b",
+                "--nocapture",
+            ])
+            .env("KLAW_XML_WRAPPER_STDOUT_CHILD", "1")
+            .output()
+            .expect("spawn child test process");
+        assert!(
+            out.status.success(),
+            "child wrapper probe failed: status={:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("KLAW_XML_WRAPPER_CHILD_HASH=KLW_CODE_"),
+            "child did not run wrapper: {stdout}"
+        );
+        let rerun_lines: Vec<&str> = stdout
+            .lines()
+            .filter(|l| l.starts_with("cargo:rerun-if-changed="))
+            .collect();
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let ws_root = manifest.parent().unwrap().parent().unwrap().to_path_buf();
+        let expected_lock =
+            format!("cargo:rerun-if-changed={}", ws_root.join("Cargo.lock").display());
+        assert!(
+            rerun_lines.iter().any(|l| *l == expected_lock),
+            "wrapper stdout missing root Cargo.lock rerun line: {rerun_lines:?}"
+        );
+        let expected_manifest = format!(
+            "cargo:rerun-if-changed={}",
+            manifest.join("Cargo.toml").display()
+        );
+        assert!(
+            rerun_lines.iter().any(|l| *l == expected_manifest),
+            "wrapper stdout missing crate Cargo.toml rerun line: {rerun_lines:?}"
+        );
+        let expected_src = format!("cargo:rerun-if-changed={}", manifest.join("src").display());
+        assert!(
+            rerun_lines.iter().any(|l| *l == expected_src),
+            "wrapper stdout missing crate src rerun line: {rerun_lines:?}"
+        );
+        assert!(
+            rerun_lines.len() >= 5,
+            "expected full rerun instruction set on wrapper stdout, got: {rerun_lines:?}"
+        );
+    }
+
+    #[test]
+    fn inv10_toml_triple_single_quote_multiline_controls() {
+        let src_a = "description = '''\n# alpha\n  hi\n'''\n# trailing comment\n\n";
+        let norm_a = buildsig::strip_toml_comments(src_a);
+        assert!(
+            !norm_a.starts_with("RAW\0"),
+            "triple-single-quote literal must not fall back to RAW: {norm_a:?}"
+        );
+        assert!(
+            norm_a.contains("# alpha"),
+            "content inside ''' must be preserved: {norm_a:?}"
+        );
+        assert!(
+            !norm_a.contains("trailing"),
+            "comment after ''' must be stripped: {norm_a:?}"
+        );
+        assert_ne!(
+            norm_a,
+            buildsig::strip_toml_comments("description = '''\n# beta\n  hi\n'''\n# trailing comment\n\n"),
+            "edit inside ''' literal must alter normalized output"
+        );
+        assert_ne!(
+            norm_a,
+            buildsig::strip_toml_comments("description = '''\n# alpha\n    hi\n'''\n# trailing comment\n\n"),
+            "whitespace inside ''' literal must be preserved"
+        );
+        assert_eq!(
+            norm_a,
+            buildsig::strip_toml_comments("description = '''\n# alpha\n  hi\n'''\n# other comment\n\n\n"),
+            "outside-comment/blank edit must normalize identically"
+        );
+
+        // compute 경로 회귀: 크레이트 Cargo.toml 의 ''' 필드 내부 변경 회전 + 바깥 주석 변경 불변
+        let ws = std::env::temp_dir().join(format!("klaw_xml_tsq_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let cdir = ws.join("crates/demo");
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        std::fs::write(cdir.join("src/lib.rs"), "pub fn f() -> u8 { 1 }\n").unwrap();
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            "version = 4\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cdir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\ndescription = '''\n# alpha\n  hi\n'''\n# trailing comment\n",
+        )
+        .unwrap();
+        let h1 = buildsig::compute_crate_code_sem_hash(&cdir);
+        std::fs::write(
+            cdir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\ndescription = '''\n# alpha\n  hi\n'''\n# another outside comment\n\n",
+        )
+        .unwrap();
+        assert_eq!(
+            h1,
+            buildsig::compute_crate_code_sem_hash(&cdir),
+            "outside-comment edit around ''' literal must not rotate code_sem_hash"
+        );
+        std::fs::write(
+            cdir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\ndescription = '''\n# beta\n  hi\n'''\n# trailing comment\n",
+        )
+        .unwrap();
+        assert_ne!(
+            h1,
+            buildsig::compute_crate_code_sem_hash(&cdir),
+            "edit inside ''' literal must rotate code_sem_hash"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn inv10_optional_regular_file_panic_controls() {
+        let ws = std::env::temp_dir().join(format!("klaw_xml_optreg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let cdir = ws.join("crates/demo");
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        std::fs::write(cdir.join("src/lib.rs"), "pub fn f() -> u8 { 1 }\n").unwrap();
+        std::fs::write(
+            cdir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            "version = 4\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let h0 = buildsig::compute_crate_code_sem_hash(&cdir);
+
+        // rust-toolchain.toml 이 디렉터리 -> 패닉
+        std::fs::create_dir(ws.join("rust-toolchain.toml")).unwrap();
+        assert!(
+            std::panic::catch_unwind(|| buildsig::compute_crate_code_sem_hash(&cdir)).is_err(),
+            "directory rust-toolchain.toml must panic in buildsig"
+        );
+        std::fs::remove_dir(ws.join("rust-toolchain.toml")).unwrap();
+
+        // rust-toolchain.toml 깨진 심링크 -> 패닉 + rerun 선방출
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/nonexistent/klaw_tc", ws.join("rust-toolchain.toml"))
+                .unwrap();
+            let mut rr = Vec::new();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                buildsig::compute_crate_code_sem_hash_emit(&cdir, |p| rr.push(p.to_path_buf()))
+            }));
+            assert!(res.is_err(), "broken symlink rust-toolchain.toml must panic");
+            assert!(
+                rr.contains(&ws.join("rust-toolchain.toml")),
+                "must emit rerun before broken-symlink panic: {rr:?}"
+            );
+            std::fs::remove_file(ws.join("rust-toolchain.toml")).unwrap();
+        }
+
+        // 선택적 build.rs 가 디렉터리 -> 패닉
+        std::fs::create_dir(cdir.join("build.rs")).unwrap();
+        assert!(
+            std::panic::catch_unwind(|| buildsig::compute_crate_code_sem_hash(&cdir)).is_err(),
+            "directory build.rs must panic in buildsig"
+        );
+        std::fs::remove_dir(cdir.join("build.rs")).unwrap();
+
+        // 공유 buildsig.rs 후보가 디렉터리 -> 패닉
+        std::fs::create_dir(ws.join("crates/buildsig.rs")).unwrap();
+        assert!(
+            std::panic::catch_unwind(|| buildsig::compute_crate_code_sem_hash(&cdir)).is_err(),
+            "directory shared buildsig.rs must panic in buildsig"
+        );
+        std::fs::remove_dir(ws.join("crates/buildsig.rs")).unwrap();
+
+        assert_eq!(
+            h0,
+            buildsig::compute_crate_code_sem_hash(&cdir),
+            "baseline hash must return after removing non-regular inputs"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn inv10_path_build_dependencies_closure_control() {
+        let ws = std::env::temp_dir().join(format!("klaw_xml_builddep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let demo = ws.join("crates/demo");
+        let dep = ws.join("crates/dep");
+        std::fs::create_dir_all(demo.join("src")).unwrap();
+        std::fs::create_dir_all(dep.join("src")).unwrap();
+        std::fs::write(demo.join("src/lib.rs"), "pub fn demo_fn() -> u8 { 1 }\n").unwrap();
+        std::fs::write(dep.join("src/lib.rs"), "pub fn build_probe() -> u8 { 1 }\n").unwrap();
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\n \"dep\",\n]\n\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dep.join("Cargo.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        // [build-dependencies] 인라인 테이블
+        std::fs::write(
+            demo.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[build-dependencies]\ndep = { path = \"../dep\" }\n",
+        )
+        .unwrap();
+        let h0 = buildsig::compute_crate_code_sem_hash(&demo);
+        std::fs::write(dep.join("src/lib.rs"), "pub fn build_probe() -> u8 { 2 }\n").unwrap();
+        let h1 = buildsig::compute_crate_code_sem_hash(&demo);
+        assert_ne!(
+            h0, h1,
+            "path build-dependency source change must rotate code_sem_hash"
+        );
+
+        // [build-dependencies.dep] 하위 테이블
+        std::fs::write(
+            demo.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[build-dependencies.dep]\npath = \"../dep\"\n",
+        )
+        .unwrap();
+        let h2 = buildsig::compute_crate_code_sem_hash(&demo);
+        std::fs::write(dep.join("src/lib.rs"), "pub fn build_probe() -> u8 { 3 }\n").unwrap();
+        let h3 = buildsig::compute_crate_code_sem_hash(&demo);
+        assert_ne!(
+            h2, h3,
+            "[build-dependencies.dep] path change must rotate code_sem_hash"
+        );
+
+        // target.'cfg(unix)'.build-dependencies
+        std::fs::write(
+            demo.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[target.'cfg(unix)'.build-dependencies]\ndep = { path = \"../dep\" }\n",
+        )
+        .unwrap();
+        let h4 = buildsig::compute_crate_code_sem_hash(&demo);
+        std::fs::write(dep.join("src/lib.rs"), "pub fn build_probe() -> u8 { 4 }\n").unwrap();
+        let h5 = buildsig::compute_crate_code_sem_hash(&demo);
+        assert_ne!(
+            h4, h5,
+            "target build-dependencies path change must rotate code_sem_hash"
+        );
+
+        // 음성: dev-dependencies 경로 의존은 클로저 밖
+        std::fs::write(
+            demo.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dev-dependencies]\ndep = { path = \"../dep\" }\n",
+        )
+        .unwrap();
+        let h6 = buildsig::compute_crate_code_sem_hash(&demo);
+        std::fs::write(dep.join("src/lib.rs"), "pub fn build_probe() -> u8 { 5 }\n").unwrap();
+        assert_eq!(
+            h6,
+            buildsig::compute_crate_code_sem_hash(&demo),
+            "dev-dependencies path change must not rotate code_sem_hash"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }
