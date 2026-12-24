@@ -832,9 +832,16 @@ fn extract_toml_str_kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     strip_toml_string_literal(rest)
 }
 
-/// TOML 문자열 값(`"..."` 기본 문자열, `'...'` 리터럴 문자열)을 벗겨낸다.
+/// TOML 문자열 값(`"..."` 기본 문자열, `'...'` 리터럴 문자열, `"""..."""`·`'''...'''`
+/// 다중줄 문자열 구분자)을 벗겨낸다.
 fn strip_toml_string_literal(s: &str) -> Option<&str> {
     let s = s.trim();
+    for q in ['"', '\''] {
+        let triple: String = std::iter::repeat(q).take(3).collect();
+        if let Some(inner) = s.strip_prefix(triple.as_str()).and_then(|x| x.strip_suffix(triple.as_str())) {
+            return Some(inner.trim_start_matches('\n').trim_end());
+        }
+    }
     if let Some(inner) = s.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
         return Some(inner);
     }

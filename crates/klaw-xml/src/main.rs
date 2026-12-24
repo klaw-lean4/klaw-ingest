@@ -1498,7 +1498,7 @@ pub fn prod_logic() -> u8 { 2 }
             "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dependencies]\ndep.workspace = true\n";
 
         // 독립 검증 #issuecomment-8036894393 validNB-1 의 과소무효화 변형 7종
-        let variants: [(&str, &str, &str); 7] = [
+        let variants: [(&str, &str, &str); 10] = [
             (
                 "workspace dotted literal string: dep.path = 'crates/dep'",
                 "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\ndep.path = 'crates/dep'\n",
@@ -1533,6 +1533,21 @@ pub fn prod_logic() -> u8 { 2 }
                 "direct dotted literal path: dep.path = '../dep'",
                 plain_ws,
                 "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dependencies]\ndep.path = '../dep'\n",
+            ),
+            (
+                "workspace dotted multiline basic path: dep.path = \"\"\"crates/dep\"\"\"",
+                "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\ndep.path = \"\"\"crates/dep\"\"\"\n",
+                demo_ws_true,
+            ),
+            (
+                "workspace dotted multiline literal path: dep.path = '''crates/dep'''",
+                "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\ndep.path = '''crates/dep'''\n",
+                demo_ws_true,
+            ),
+            (
+                "workspace dotted spaced multiline basic path: dep . path = \"\"\"crates/dep\"\"\"",
+                "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\ndep . path = \"\"\"crates/dep\"\"\"\n",
+                demo_ws_true,
             ),
         ];
 
