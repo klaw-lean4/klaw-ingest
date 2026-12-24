@@ -1888,4 +1888,317 @@ pub fn prod_logic() -> u8 { 2 }
 
         let _ = std::fs::remove_dir_all(&ws);
     }
+
+    #[test]
+    fn inv10_blk5_five_path_dep_forms_positive_and_negative_controls() {
+        let ws = std::env::temp_dir().join(format!("klaw_xml_blk5_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let app = ws.join("crates/app");
+        let d_comma = ws.join("crates/with,comma");
+        let d_patch = ws.join("crates/patched_dep");
+        let d_dot = ws.join("crates/dotdep");
+        let d_wsdot = ws.join("crates/wsdot");
+        let d_devname = ws.join("crates/devdep");
+        let d_unused = ws.join("crates/unused_patch");
+
+        for (dir, pkg_name) in [
+            (&app, "app"),
+            (&d_comma, "comma_dep"),
+            (&d_patch, "patched_dep"),
+            (&d_dot, "dotdep"),
+            (&d_wsdot, "wsdot"),
+            (&d_devname, "dev-dependencies"),
+            (&d_unused, "unused_patch"),
+        ] {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\n"),
+            )
+            .unwrap();
+            std::fs::write(dir.join("src/lib.rs"), "pub fn val() -> u8 { 1 }\n").unwrap();
+        }
+
+        let lock_src = concat!(
+            "version = 4\n\n",
+            "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            "dependencies = [\n \"comma_dep\",\n \"dev-dependencies\",\n \"dotdep\",\n \"ext_mid\",\n \"patched_dep\",\n \"wsdot\",\n \"unused_patch\",\n]\n\n",
+            "[[package]]\nname = \"comma_dep\"\nversion = \"0.1.0\"\n\n",
+            "[[package]]\nname = \"dev-dependencies\"\nversion = \"0.1.0\"\n\n",
+            "[[package]]\nname = \"dotdep\"\nversion = \"0.1.0\"\n\n",
+            "[[package]]\nname = \"ext_mid\"\nversion = \"1.0.0\"\n",
+            "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+            "checksum = \"111\"\n",
+            "dependencies = [\n \"patched_dep\",\n]\n\n",
+            "[[package]]\nname = \"patched_dep\"\nversion = \"0.1.0\"\n\n",
+            "[[package]]\nname = \"wsdot\"\nversion = \"0.1.0\"\n\n",
+            "[[package]]\nname = \"unused_patch\"\nversion = \"0.1.0\"\n",
+        );
+        std::fs::write(ws.join("Cargo.lock"), lock_src).unwrap();
+
+        let base_ws = "[workspace]\nmembers = [\"crates/app\"]\nexclude = [\"crates/with,comma\", \"crates/patched_dep\", \"crates/dotdep\", \"crates/wsdot\", \"crates/devdep\", \"crates/unused_patch\"]\nresolver = \"2\"\n";
+        let pkg_hdr = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+
+        let cases: Vec<(&str, String, String, &std::path::Path, &str)> = vec![
+            // 1. comma 포함 path
+            (
+                "comma_inline_after_features",
+                base_ws.to_string(),
+                format!("{pkg_hdr}[dependencies]\ncomma_dep = {{ features = [\"a,b\", \"c\"], path = \"../with,comma\" }}\n"),
+                &d_comma,
+                "with,comma",
+            ),
+            (
+                "comma_subtable_literal",
+                base_ws.to_string(),
+                format!("{pkg_hdr}[dependencies.comma_dep]\npath = '../with,comma'\n"),
+                &d_comma,
+                "with,comma",
+            ),
+            (
+                "comma_workspace_inline",
+                format!("{base_ws}[workspace.dependencies]\ncomma_dep = {{ path = \"crates/with,comma\", default-features = false }}\n"),
+                format!("{pkg_hdr}[dependencies]\ncomma_dep = {{ workspace = true, features = [\"x,y\"] }}\n"),
+                &d_comma,
+                "with,comma",
+            ),
+            (
+                "comma_escaped_u002c",
+                base_ws.to_string(),
+                format!("{pkg_hdr}[dependencies]\ncomma_dep = {{ path = \"../with\\u002ccomma\" }}\n"),
+                &d_comma,
+                "with,comma",
+            ),
+            // 2. [patch.crates-io] 및 [patch] 변형
+            (
+                "patch_crates_io_inline",
+                format!("{base_ws}[patch.crates-io]\npatched_dep = {{ path = \"crates/patched_dep\" }}\nunused_patch = {{ path = \"crates/unused_patch\" }}\n"),
+                format!("{pkg_hdr}[dependencies]\npatched_dep = \"0.1.0\"\n"),
+                &d_patch,
+                "patched_dep",
+            ),
+            (
+                "patch_crates_io_subtable",
+                format!("{base_ws}[patch.crates-io.patched_dep]\npath = \"crates/patched_dep\"\n"),
+                format!("{pkg_hdr}[dependencies]\npatched_dep = {{ version = \"0.1.0\" }}\n"),
+                &d_patch,
+                "patched_dep",
+            ),
+            (
+                "patch_section_dotted",
+                format!("{base_ws}[patch]\ncrates-io.patched_dep.path = \"crates/patched_dep\"\n"),
+                format!("{pkg_hdr}[dependencies]\npatched_dep = \"0.1.0\"\n"),
+                &d_patch,
+                "patched_dep",
+            ),
+            (
+                "patch_git_url_renamed",
+                format!("{base_ws}[patch.'https://example.invalid/repo.git']\np_alias = {{ package = \"patched_dep\", path = \"crates/patched_dep\" }}\n"),
+                format!("{pkg_hdr}[dependencies]\npatched_dep = {{ git = \"https://example.invalid/repo.git\" }}\n"),
+                &d_patch,
+                "patched_dep",
+            ),
+            (
+                "patch_transitive_via_lock",
+                format!("{base_ws}[patch.crates-io]\npatched_dep = {{ path = \"crates/patched_dep\" }}\n"),
+                format!("{pkg_hdr}[dependencies]\next_mid = \"1.0.0\"\n"),
+                &d_patch,
+                "patched_dep",
+            ),
+            // 3. dotted dependencies.dep.path (루트 레벨·target 하위)
+            (
+                "top_level_dotted_dep_path",
+                base_ws.to_string(),
+                format!("dependencies.dotdep.path = \"../dotdep\"\n{pkg_hdr}"),
+                &d_dot,
+                "dotdep",
+            ),
+            (
+                "top_level_dotted_dep_inline",
+                base_ws.to_string(),
+                format!("dependencies.dotdep = {{ path = \"../dotdep\" }}\n{pkg_hdr}"),
+                &d_dot,
+                "dotdep",
+            ),
+            (
+                "top_level_dotted_build_dep_path",
+                base_ws.to_string(),
+                format!("build-dependencies.dotdep.path = \"../dotdep\"\n{pkg_hdr}"),
+                &d_dot,
+                "dotdep",
+            ),
+            (
+                "target_quoted_eq_dotted_dep_path",
+                base_ws.to_string(),
+                format!("{pkg_hdr}[target.'cfg(target_os = \"linux\")']\ndependencies.dotdep.path = \"../dotdep\"\n"),
+                &d_dot,
+                "dotdep",
+            ),
+            (
+                "top_level_target_dotted_dep_path",
+                base_ws.to_string(),
+                format!("target.'cfg(unix)'.dependencies.dotdep.path = \"../dotdep\"\n{pkg_hdr}"),
+                &d_dot,
+                "dotdep",
+            ),
+            // 4. workspace.dependencies dotted
+            (
+                "workspace_table_dotted_dep_path",
+                "[workspace]\nmembers = [\"crates/app\"]\nexclude = [\"crates/wsdot\"]\ndependencies.wsdot.path = \"crates/wsdot\"\n".to_string(),
+                format!("dependencies.wsdot.workspace = true\n{pkg_hdr}"),
+                &d_wsdot,
+                "wsdot",
+            ),
+            (
+                "workspace_table_dotted_dep_inline",
+                "[workspace]\nmembers = [\"crates/app\"]\nexclude = [\"crates/wsdot\"]\ndependencies.wsdot = { path = \"crates/wsdot\" }\n".to_string(),
+                format!("{pkg_hdr}[dependencies]\nwsdot.workspace = true\n"),
+                &d_wsdot,
+                "wsdot",
+            ),
+            (
+                "top_level_workspace_dotted_no_header",
+                "workspace.members = [\"crates/app\"]\nworkspace.exclude = [\"crates/wsdot\"]\nworkspace.dependencies.wsdot.path = \"crates/wsdot\"\n".to_string(),
+                format!("{pkg_hdr}[dependencies]\nwsdot.workspace = true\n"),
+                &d_wsdot,
+                "wsdot",
+            ),
+            (
+                "top_level_workspace_dotted_str_only_no_header",
+                "workspace.resolver = \"2\"\nworkspace.dependencies.wsdot.path = \"crates/wsdot\"\n".to_string(),
+                format!("{pkg_hdr}[dependencies]\nwsdot.workspace = true\n"),
+                &d_wsdot,
+                "wsdot",
+            ),
+            // 5. dep 이름 dev-dependencies
+            (
+                "subtable_named_dev_dependencies",
+                base_ws.to_string(),
+                format!("{pkg_hdr}[dependencies.dev-dependencies]\npath = \"../devdep\"\n"),
+                &d_devname,
+                "devdep",
+            ),
+            (
+                "inline_named_dev_dependencies",
+                base_ws.to_string(),
+                format!("{pkg_hdr}[dependencies]\ndev-dependencies = {{ path = \"../devdep\" }}\n"),
+                &d_devname,
+                "devdep",
+            ),
+            (
+                "top_level_dotted_named_dev_dependencies",
+                base_ws.to_string(),
+                format!("dependencies.dev-dependencies.path = \"../devdep\"\n{pkg_hdr}"),
+                &d_devname,
+                "devdep",
+            ),
+            (
+                "target_subtable_named_dev_dependencies",
+                base_ws.to_string(),
+                format!("{pkg_hdr}[target.'cfg(unix)'.dependencies.dev-dependencies]\npath = \"../devdep\"\n"),
+                &d_devname,
+                "devdep",
+            ),
+            (
+                "workspace_inherited_named_dev_dependencies",
+                format!("{base_ws}[workspace.dependencies]\ndev-dependencies = {{ path = \"crates/devdep\" }}\n"),
+                format!("{pkg_hdr}[dependencies]\ndev-dependencies.workspace = true\n"),
+                &d_devname,
+                "devdep",
+            ),
+        ];
+
+        for (label, ws_toml, app_toml, target_dir, dir_tail) in cases {
+            std::fs::write(ws.join("Cargo.toml"), &ws_toml).unwrap();
+            std::fs::write(app.join("Cargo.toml"), &app_toml).unwrap();
+            std::fs::write(target_dir.join("src/lib.rs"), "pub fn val() -> u8 { 1 }\n").unwrap();
+            std::fs::write(d_unused.join("src/lib.rs"), "pub fn val() -> u8 { 1 }\n").unwrap();
+
+            let mut rr = Vec::new();
+            let h0 = buildsig::compute_crate_code_sem_hash_emit(&app, |p| rr.push(p.to_path_buf()));
+            for suffix in [
+                format!("{dir_tail}/Cargo.toml"),
+                format!("{dir_tail}/src/lib.rs"),
+            ] {
+                assert!(
+                    rr.iter()
+                        .any(|p| p.to_string_lossy().replace('\\', "/").ends_with(&suffix)),
+                    "{label}: missing rerun-if-changed for {suffix}: {rr:?}"
+                );
+            }
+
+            // 음성 1: 대상 의존 크레이트 주석 및 #[cfg(test)] 전용 수정은 해시 불변
+            std::fs::write(
+                target_dir.join("src/lib.rs"),
+                "// comment only\n#[cfg(test)] fn t() { assert_eq!(1, 1); }\npub fn val() -> u8 { 1 }\n",
+            )
+            .unwrap();
+            assert_eq!(
+                h0,
+                buildsig::compute_crate_code_sem_hash(&app),
+                "{label}: comment/test-only edit in dep must not rotate hash"
+            );
+
+            // 음성 2: 미사용 patch/형제 크레이트 수정은 해시 불변
+            std::fs::write(d_unused.join("src/lib.rs"), "pub fn val() -> u8 { 99 }\n").unwrap();
+            assert_eq!(
+                h0,
+                buildsig::compute_crate_code_sem_hash(&app),
+                "{label}: unused sibling/patch crate edit must not rotate hash"
+            );
+            std::fs::write(d_unused.join("src/lib.rs"), "pub fn val() -> u8 { 1 }\n").unwrap();
+
+            // 양성: 대상 의존 크레이트 프로덕션 코드 변경 시 해시 즉시 회전
+            std::fs::write(target_dir.join("src/lib.rs"), "pub fn val() -> u8 { 9 }\n").unwrap();
+            assert_ne!(
+                h0,
+                buildsig::compute_crate_code_sem_hash(&app),
+                "{label}: dep production source edit must rotate code_sem_hash"
+            );
+
+            // 원복 대조
+            std::fs::write(target_dir.join("src/lib.rs"), "pub fn val() -> u8 { 1 }\n").unwrap();
+            assert_eq!(
+                h0,
+                buildsig::compute_crate_code_sem_hash(&app),
+                "{label}: restoring dep source must restore baseline hash"
+            );
+        }
+
+        // 음성 3: 실제 [dev-dependencies] (인라인·하위 테이블·루트 점 표기·patch 결합) 변경은 프로덕션 해시 불변
+        for (neg_label, ws_toml, app_toml, neg_dir) in [
+            (
+                "real_dev_dependencies_named_dev_dependencies",
+                base_ws.to_string(),
+                format!("{pkg_hdr}[dev-dependencies]\ndev-dependencies = {{ path = \"../devdep\" }}\n"),
+                &d_devname,
+            ),
+            (
+                "real_dev_dependencies_top_level_dotted",
+                base_ws.to_string(),
+                format!("dev-dependencies.dotdep.path = \"../dotdep\"\n{pkg_hdr}"),
+                &d_dot,
+            ),
+            (
+                "real_dev_dependencies_patched_crate",
+                format!("{base_ws}[patch.crates-io]\nunused_patch = {{ path = \"crates/unused_patch\" }}\n"),
+                format!("{pkg_hdr}[dev-dependencies]\nunused_patch = \"0.1.0\"\n"),
+                &d_unused,
+            ),
+        ] {
+            std::fs::write(ws.join("Cargo.toml"), &ws_toml).unwrap();
+            std::fs::write(app.join("Cargo.toml"), &app_toml).unwrap();
+            std::fs::write(neg_dir.join("src/lib.rs"), "pub fn val() -> u8 { 1 }\n").unwrap();
+            let h_neg = buildsig::compute_crate_code_sem_hash(&app);
+            std::fs::write(neg_dir.join("src/lib.rs"), "pub fn val() -> u8 { 77 }\n").unwrap();
+            assert_eq!(
+                h_neg,
+                buildsig::compute_crate_code_sem_hash(&app),
+                "{neg_label}: dev-dependencies source edit must not rotate production code_sem_hash"
+            );
+            std::fs::write(neg_dir.join("src/lib.rs"), "pub fn val() -> u8 { 1 }\n").unwrap();
+        }
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }

@@ -3963,4 +3963,112 @@ mod tests {
             "expected full rerun instruction set on wrapper stdout, got: {rerun_lines:?}"
         );
     }
+
+    #[test]
+    fn inv10_audit_blk5_five_path_dep_forms_closure_controls() {
+        let ws = std::env::temp_dir().join(format!("klaw_audit_blk5_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let aud = ws.join("crates/aud");
+        let d_comma = ws.join("crates/dep,comma");
+        let d_patch = ws.join("crates/dep_patch");
+        let d_dot = ws.join("crates/dep_dot");
+        let d_wsdot = ws.join("crates/dep_wsdot");
+        let d_devname = ws.join("crates/dep_devname");
+        let d_unused = ws.join("crates/dep_unused");
+
+        for (dir, pkg_name) in [
+            (&aud, "aud"),
+            (&d_comma, "dep_comma"),
+            (&d_patch, "dep_patch"),
+            (&d_dot, "dep_dot"),
+            (&d_wsdot, "dep_wsdot"),
+            (&d_devname, "dev-dependencies"),
+            (&d_unused, "dep_unused"),
+        ] {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\n"),
+            )
+            .unwrap();
+            std::fs::write(dir.join("src/lib.rs"), "pub fn v() -> u8 { 1 }\n").unwrap();
+        }
+
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            concat!(
+                "[workspace]\n",
+                "members = [\"crates/aud\"]\n",
+                "exclude = [\"crates/dep,comma\", \"crates/dep_patch\", \"crates/dep_dot\", \"crates/dep_wsdot\", \"crates/dep_devname\", \"crates/dep_unused\"]\n",
+                "dependencies.dep_wsdot.path = \"crates/dep_wsdot\"\n",
+                "[patch.crates-io]\n",
+                "dep_patch = { path = \"crates/dep_patch\" }\n",
+                "dep_unused = { path = \"crates/dep_unused\" }\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            concat!(
+                "version = 4\n",
+                "[[package]]\nname = \"aud\"\nversion = \"0.1.0\"\n",
+                "dependencies = [\"dep_comma\", \"dep_patch\", \"dep_dot\", \"dep_wsdot\", \"dev-dependencies\"]\n",
+                "[[package]]\nname = \"dep_comma\"\nversion = \"0.1.0\"\n",
+                "[[package]]\nname = \"dep_patch\"\nversion = \"0.1.0\"\n",
+                "[[package]]\nname = \"dep_dot\"\nversion = \"0.1.0\"\n",
+                "[[package]]\nname = \"dep_wsdot\"\nversion = \"0.1.0\"\n",
+                "[[package]]\nname = \"dev-dependencies\"\nversion = \"0.1.0\"\n",
+                "[[package]]\nname = \"dep_unused\"\nversion = \"0.1.0\"\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            aud.join("Cargo.toml"),
+            concat!(
+                "dependencies.dep_dot.path = \"../dep_dot\"\n",
+                "dependencies.dep_comma = { features = [\"a,b\"], path = \"../dep,comma\" }\n",
+                "dependencies.dep_patch = \"0.1.0\"\n",
+                "dependencies.dep_wsdot.workspace = true\n",
+                "[package]\nname = \"aud\"\nversion = \"0.1.0\"\n",
+                "[dependencies.dev-dependencies]\npath = \"../dep_devname\"\n",
+            ),
+        )
+        .unwrap();
+
+        let h0 = buildsig_audit_test::compute_crate_code_sem_hash(&aud);
+
+        // 미사용 patch 변경은 불변
+        std::fs::write(d_unused.join("src/lib.rs"), "pub fn v() -> u8 { 55 }\n").unwrap();
+        assert_eq!(h0, buildsig_audit_test::compute_crate_code_sem_hash(&aud));
+
+        // 5형태 각각 주석만 변경 시 불변, 프로덕션 변경 시 회전 후 원복 일치
+        for (label, dir) in [
+            ("comma_path", &d_comma),
+            ("patch_crates_io", &d_patch),
+            ("dotted_dep_path", &d_dot),
+            ("workspace_dotted", &d_wsdot),
+            ("dep_named_dev_dependencies", &d_devname),
+        ] {
+            std::fs::write(dir.join("src/lib.rs"), "// c\npub fn v() -> u8 { 1 }\n").unwrap();
+            assert_eq!(
+                h0,
+                buildsig_audit_test::compute_crate_code_sem_hash(&aud),
+                "{label}: comment edit must not rotate"
+            );
+            std::fs::write(dir.join("src/lib.rs"), "pub fn v() -> u8 { 8 }\n").unwrap();
+            assert_ne!(
+                h0,
+                buildsig_audit_test::compute_crate_code_sem_hash(&aud),
+                "{label}: source edit must rotate"
+            );
+            std::fs::write(dir.join("src/lib.rs"), "pub fn v() -> u8 { 1 }\n").unwrap();
+            assert_eq!(
+                h0,
+                buildsig_audit_test::compute_crate_code_sem_hash(&aud),
+                "{label}: restore must match baseline"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }

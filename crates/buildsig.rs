@@ -90,12 +90,24 @@ pub fn compute_crate_code_sem_hash_emit<F: FnMut(&Path)>(
             manifest_dir,
             &toml_norm,
             Some((&ws_root, &ws_norm)),
+            Some(&lock_src),
             &mut emit_rerun,
         );
         hash_local_deps(local_deps, &mut hasher, &mut emit_rerun);
     } else {
-        let local_deps =
-            collect_local_path_deps(manifest_dir, &toml_norm, None, &mut emit_rerun);
+        let opt_lock = if has_patch_or_replace_entries(&toml_norm) {
+            let lock_p = manifest_dir.join("Cargo.lock");
+            read_optional_regular_utf8_or_panic(&lock_p, &mut emit_rerun, false)
+        } else {
+            None
+        };
+        let local_deps = collect_local_path_deps(
+            manifest_dir,
+            &toml_norm,
+            None,
+            opt_lock.as_deref(),
+            &mut emit_rerun,
+        );
         hash_local_deps(local_deps, &mut hasher, &mut emit_rerun);
     }
 
@@ -306,76 +318,442 @@ fn find_workspace_root(manifest_dir: &Path) -> Option<(PathBuf, String)> {
     None
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TomlScalar {
+    Str(String),
+    Bool(bool),
+    Other,
+}
+
+struct TomlFlatParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> TomlFlatParser<'a> {
+    fn new(raw: &'a str) -> Self {
+        let s = raw.strip_prefix("RAW\0").unwrap_or(raw);
+        let s = s.strip_prefix('\u{feff}').unwrap_or(s);
+        Self {
+            src: s,
+            bytes: s.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self, allow_newlines: bool) {
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b' ' || b == b'\t' || (allow_newlines && (b == b'\n' || b == b'\r')) {
+                self.pos += 1;
+            } else if b == b'#' {
+                while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn skip_to_eol(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+            self.pos += 1;
+        }
+        if self.pos < self.bytes.len() {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_hex_scalar(&mut self, digits: usize) -> Option<char> {
+        if self.pos + digits > self.bytes.len() {
+            return None;
+        }
+        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + digits]).ok()?;
+        let code = u32::from_str_radix(hex, 16).ok()?;
+        let ch = char::from_u32(code)?;
+        self.pos += digits;
+        Some(ch)
+    }
+
+    fn unescape_into(&mut self, buf: &mut String) -> Option<()> {
+        if self.pos >= self.bytes.len() {
+            return None;
+        }
+        let esc = self.bytes[self.pos];
+        self.pos += 1;
+        match esc {
+            b'"' => buf.push('"'),
+            b'\\' => buf.push('\\'),
+            b'/' => buf.push('/'),
+            b'b' => buf.push('\x08'),
+            b'f' => buf.push('\x0c'),
+            b'n' => buf.push('\n'),
+            b'r' => buf.push('\r'),
+            b't' => buf.push('\t'),
+            b'e' => buf.push('\x1b'),
+            b'x' => buf.push(self.parse_hex_scalar(2)?),
+            b'u' => buf.push(self.parse_hex_scalar(4)?),
+            b'U' => buf.push(self.parse_hex_scalar(8)?),
+            _ => {
+                let prev = self.pos - 1;
+                let ch = self.src[prev..].chars().next()?;
+                self.pos = prev + ch.len_utf8();
+                buf.push(ch);
+            }
+        }
+        Some(())
+    }
+
+    fn parse_string_any(&mut self) -> Option<String> {
+        if self.bytes[self.pos..].starts_with(b"\"\"\"") {
+            self.pos += 3;
+            if self.bytes[self.pos..].starts_with(b"\r\n") {
+                self.pos += 2;
+            } else if self.pos < self.bytes.len() && self.bytes[self.pos] == b'\n' {
+                self.pos += 1;
+            }
+            let mut buf = String::new();
+            while self.pos < self.bytes.len() {
+                if self.bytes[self.pos..].starts_with(b"\"\"\"") {
+                    let mut q = 0usize;
+                    while self.pos + q < self.bytes.len() && self.bytes[self.pos + q] == b'"' {
+                        q += 1;
+                    }
+                    let extra = q.saturating_sub(3);
+                    for _ in 0..extra {
+                        buf.push('"');
+                    }
+                    self.pos += q;
+                    return Some(buf);
+                }
+                if self.bytes[self.pos] == b'\\' {
+                    self.pos += 1;
+                    let mut p2 = self.pos;
+                    while p2 < self.bytes.len() && matches!(self.bytes[p2], b' ' | b'\t') {
+                        p2 += 1;
+                    }
+                    if p2 < self.bytes.len()
+                        && (self.bytes[p2] == b'\n' || self.bytes[p2..].starts_with(b"\r\n"))
+                    {
+                        while p2 < self.bytes.len()
+                            && matches!(self.bytes[p2], b' ' | b'\t' | b'\r' | b'\n')
+                        {
+                            p2 += 1;
+                        }
+                        self.pos = p2;
+                        continue;
+                    }
+                    self.unescape_into(&mut buf)?;
+                } else if self.bytes[self.pos..].starts_with(b"\r\n") {
+                    buf.push('\n');
+                    self.pos += 2;
+                } else {
+                    let ch = self.src[self.pos..].chars().next()?;
+                    buf.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+            return None;
+        }
+        if self.bytes[self.pos..].starts_with(b"'''") {
+            self.pos += 3;
+            if self.bytes[self.pos..].starts_with(b"\r\n") {
+                self.pos += 2;
+            } else if self.pos < self.bytes.len() && self.bytes[self.pos] == b'\n' {
+                self.pos += 1;
+            }
+            let mut buf = String::new();
+            while self.pos < self.bytes.len() {
+                if self.bytes[self.pos..].starts_with(b"'''") {
+                    let mut q = 0usize;
+                    while self.pos + q < self.bytes.len() && self.bytes[self.pos + q] == b'\'' {
+                        q += 1;
+                    }
+                    let extra = q.saturating_sub(3);
+                    for _ in 0..extra {
+                        buf.push('\'');
+                    }
+                    self.pos += q;
+                    return Some(buf);
+                }
+                if self.bytes[self.pos..].starts_with(b"\r\n") {
+                    buf.push('\n');
+                    self.pos += 2;
+                } else {
+                    let ch = self.src[self.pos..].chars().next()?;
+                    buf.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+            return None;
+        }
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'"' {
+            self.pos += 1;
+            let mut buf = String::new();
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                if b == b'"' {
+                    self.pos += 1;
+                    return Some(buf);
+                }
+                if b == b'\n' || b == b'\r' {
+                    return None;
+                }
+                if b == b'\\' {
+                    self.pos += 1;
+                    self.unescape_into(&mut buf)?;
+                } else {
+                    let ch = self.src[self.pos..].chars().next()?;
+                    buf.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+            return None;
+        }
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'\'' {
+            self.pos += 1;
+            let start = self.pos;
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                if b == b'\'' {
+                    let s = self.src[start..self.pos].to_string();
+                    self.pos += 1;
+                    return Some(s);
+                }
+                if b == b'\n' || b == b'\r' {
+                    return None;
+                }
+                self.pos += 1;
+            }
+            return None;
+        }
+        None
+    }
+
+    fn parse_key_segment(&mut self) -> Option<String> {
+        self.skip_ws_and_comments(false);
+        if self.pos >= self.bytes.len() {
+            return None;
+        }
+        if matches!(self.bytes[self.pos], b'"' | b'\'') {
+            return self.parse_string_any();
+        }
+        let start = self.pos;
+        while self.pos < self.bytes.len() {
+            let ch = self.src[self.pos..].chars().next()?;
+            if ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '.' | '=' | '[' | ']' | '{' | '}' | ',' | '#' | '"' | '\''
+                )
+            {
+                break;
+            }
+            self.pos += ch.len_utf8();
+        }
+        if self.pos == start {
+            None
+        } else {
+            Some(self.src[start..self.pos].to_string())
+        }
+    }
+
+    fn parse_key_path(&mut self) -> Option<Vec<String>> {
+        let mut segs = vec![self.parse_key_segment()?];
+        loop {
+            self.skip_ws_and_comments(false);
+            if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
+                self.pos += 1;
+                self.skip_ws_and_comments(false);
+                segs.push(self.parse_key_segment()?);
+            } else {
+                break;
+            }
+        }
+        Some(segs)
+    }
+
+    fn skip_array(&mut self) {
+        if self.pos >= self.bytes.len() || self.bytes[self.pos] != b'[' {
+            return;
+        }
+        self.pos += 1;
+        let mut depth = 1usize;
+        while self.pos < self.bytes.len() && depth > 0 {
+            self.skip_ws_and_comments(true);
+            if self.pos >= self.bytes.len() {
+                break;
+            }
+            let b = self.bytes[self.pos];
+            if b == b'"' || b == b'\'' {
+                if self.parse_string_any().is_none() {
+                    self.pos += 1;
+                }
+            } else if b == b'[' {
+                depth += 1;
+                self.pos += 1;
+            } else if b == b']' {
+                depth -= 1;
+                self.pos += 1;
+            } else {
+                let ch = self.src[self.pos..].chars().next().unwrap();
+                self.pos += ch.len_utf8();
+            }
+        }
+    }
+
+    fn parse_value(&mut self, prefix: &[String], out: &mut Vec<(Vec<String>, TomlScalar)>) {
+        self.skip_ws_and_comments(false);
+        if self.pos >= self.bytes.len() {
+            return;
+        }
+        let b = self.bytes[self.pos];
+        if b == b'"' || b == b'\'' {
+            if let Some(s) = self.parse_string_any() {
+                out.push((prefix.to_vec(), TomlScalar::Str(s)));
+            }
+            return;
+        }
+        if b == b'{' {
+            self.pos += 1;
+            loop {
+                self.skip_ws_and_comments(true);
+                if self.pos >= self.bytes.len() {
+                    break;
+                }
+                if self.bytes[self.pos] == b'}' {
+                    self.pos += 1;
+                    break;
+                }
+                let entry_start = self.pos;
+                if let Some(sub_key) = self.parse_key_path() {
+                    self.skip_ws_and_comments(true);
+                    if self.pos < self.bytes.len() && self.bytes[self.pos] == b'=' {
+                        self.pos += 1;
+                        let mut full = prefix.to_vec();
+                        full.extend(sub_key);
+                        self.parse_value(&full, out);
+                    }
+                    self.skip_ws_and_comments(true);
+                    if self.pos < self.bytes.len() && self.bytes[self.pos] == b',' {
+                        self.pos += 1;
+                        continue;
+                    }
+                    if self.pos < self.bytes.len() && self.bytes[self.pos] == b'}' {
+                        self.pos += 1;
+                        break;
+                    }
+                }
+                if self.pos == entry_start {
+                    let ch = self.src[self.pos..].chars().next().unwrap();
+                    self.pos += ch.len_utf8();
+                }
+            }
+            return;
+        }
+        if b == b'[' {
+            self.skip_array();
+            out.push((prefix.to_vec(), TomlScalar::Other));
+            return;
+        }
+        let start = self.pos;
+        while self.pos < self.bytes.len() {
+            let c = self.bytes[self.pos];
+            if matches!(c, b'\n' | b'\r' | b'#' | b',' | b'}' | b']') {
+                break;
+            }
+            self.pos += 1;
+        }
+        let raw = self.src[start..self.pos].trim();
+        let scalar = match raw {
+            "true" => TomlScalar::Bool(true),
+            "false" => TomlScalar::Bool(false),
+            _ => TomlScalar::Other,
+        };
+        out.push((prefix.to_vec(), scalar));
+    }
+}
+
+fn parse_toml_flat(src: &str) -> Vec<(Vec<String>, TomlScalar)> {
+    let mut p = TomlFlatParser::new(src);
+    let mut out: Vec<(Vec<String>, TomlScalar)> = Vec::new();
+    let mut dummy: Vec<(Vec<String>, TomlScalar)> = Vec::new();
+    let mut cur_table: Vec<String> = Vec::new();
+    let mut in_aot = false;
+
+    loop {
+        p.skip_ws_and_comments(true);
+        if p.pos >= p.bytes.len() {
+            break;
+        }
+        let step_start = p.pos;
+        if p.bytes[p.pos..].starts_with(b"[[") {
+            p.pos += 2;
+            let _ = p.parse_key_path();
+            p.skip_ws_and_comments(false);
+            if p.bytes[p.pos..].starts_with(b"]]") {
+                p.pos += 2;
+            } else {
+                p.skip_to_eol();
+            }
+            in_aot = true;
+            cur_table.clear();
+        } else if p.bytes[p.pos] == b'[' {
+            p.pos += 1;
+            if let Some(hdr) = p.parse_key_path() {
+                p.skip_ws_and_comments(false);
+                if p.pos < p.bytes.len() && p.bytes[p.pos] == b']' {
+                    p.pos += 1;
+                    in_aot = false;
+                    cur_table = hdr;
+                    out.push((cur_table.clone(), TomlScalar::Other));
+                } else {
+                    p.skip_to_eol();
+                }
+            } else {
+                p.skip_to_eol();
+            }
+        } else if let Some(kpath) = p.parse_key_path() {
+            p.skip_ws_and_comments(false);
+            if p.pos < p.bytes.len() && p.bytes[p.pos] == b'=' {
+                p.pos += 1;
+                if in_aot {
+                    dummy.clear();
+                    p.parse_value(&[], &mut dummy);
+                } else {
+                    let mut full = cur_table.clone();
+                    full.extend(kpath);
+                    p.parse_value(&full, &mut out);
+                }
+            } else {
+                p.skip_to_eol();
+            }
+        } else {
+            p.skip_to_eol();
+        }
+        if p.pos == step_start {
+            p.skip_to_eol();
+        }
+    }
+    out
+}
+
 fn has_unquoted_workspace_section(toml_src: &str) -> bool {
     let norm = strip_toml_comments(toml_src);
     if norm.starts_with("RAW\0") {
         return false;
     }
-    let mut in_ml_basic = false;
-    let mut in_ml_lit = false;
-    for raw_line in norm.lines() {
-        if !in_ml_basic && !in_ml_lit {
-            let l = raw_line.trim();
-            if l.starts_with('[') && l.ends_with(']') && !l.starts_with("[[") {
-                let sec = normalize_toml_dotted_key(&l[1..l.len() - 1]);
-                if sec == "workspace" || sec.starts_with("workspace.") {
-                    return true;
-                }
-            }
-        }
-        advance_toml_multiline_state(raw_line, &mut in_ml_basic, &mut in_ml_lit);
-    }
-    false
+    parse_toml_flat(toml_src)
+        .iter()
+        .any(|(segs, _)| segs.first().map(String::as_str) == Some("workspace"))
 }
 
-fn advance_toml_multiline_state(raw_line: &str, in_ml_basic: &mut bool, in_ml_lit: &mut bool) {
-    let b = raw_line.as_bytes();
-    let mut i = 0usize;
-    while i < b.len() {
-        if *in_ml_basic {
-            if b[i] == b'\\' {
-                i += 2;
-            } else if b[i..].starts_with(b"\"\"\"") {
-                *in_ml_basic = false;
-                i += 3;
-            } else {
-                i += 1;
-            }
-        } else if *in_ml_lit {
-            if b[i..].starts_with(b"'''") {
-                *in_ml_lit = false;
-                i += 3;
-            } else {
-                i += 1;
-            }
-        } else if b[i..].starts_with(b"\"\"\"") {
-            *in_ml_basic = true;
-            i += 3;
-        } else if b[i..].starts_with(b"'''") {
-            *in_ml_lit = true;
-            i += 3;
-        } else if b[i] == b'"' {
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\\' {
-                    i += 2;
-                } else if b[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-        } else if b[i] == b'\'' {
-            i += 1;
-            while i < b.len() && b[i] != b'\'' {
-                i += 1;
-            }
-            i += 1;
-        } else {
-            i += 1;
-        }
-    }
+fn has_patch_or_replace_entries(toml_norm: &str) -> bool {
+    parse_toml_flat(toml_norm)
+        .iter()
+        .any(|(segs, _)| matches!(segs.first().map(String::as_str), Some("patch" | "replace")))
 }
 
 fn parse_package_name(toml_norm: &str) -> Option<String> {
@@ -387,197 +765,273 @@ fn parse_package_version(toml_norm: &str) -> Option<String> {
 }
 
 fn parse_package_field(toml_norm: &str, field: &str) -> Option<String> {
-    let mut in_pkg = false;
-    let mut ml_b = false;
-    let mut ml_l = false;
-    for line in toml_norm.lines() {
-        if !ml_b && !ml_l {
-            let l = line.trim();
-            if l.starts_with('[') && l.ends_with(']') {
-                in_pkg = !l.starts_with("[[")
-                    && normalize_toml_dotted_key(&l[1..l.len() - 1]) == "package";
-            } else if in_pkg {
-                if let Some(v) = extract_toml_str_kv(l, field) {
-                    return Some(v.to_string());
-                }
+    for (segs, val) in parse_toml_flat(toml_norm) {
+        if segs.len() == 2 && segs[0] == "package" && segs[1] == field {
+            if let TomlScalar::Str(s) = val {
+                return Some(s);
             }
-        }
-        advance_toml_multiline_state(line, &mut ml_b, &mut ml_l);
-    }
-    None
-}
-
-fn parse_inline_path_field(rhs: &str) -> Option<String> {
-    let inner = rhs.trim().strip_prefix('{')?.strip_suffix('}')?;
-    for part in inner.split(',') {
-        if let Some(v) = extract_toml_str_kv(part.trim(), "path") {
-            return Some(v.to_string());
         }
     }
     None
 }
 
-fn parse_inline_workspace_true(rhs: &str) -> bool {
-    let Some(inner) = rhs.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
-        return false;
-    };
-    inner.split(',').any(|part| {
-        strip_toml_key_eq(part.trim(), "workspace")
-            .map(|v| v.trim() == "true")
-            .unwrap_or(false)
-    })
+#[derive(Default, Clone, Debug)]
+struct WsDepSpec {
+    paths: BTreeSet<String>,
+    package: Option<String>,
 }
 
-fn parse_workspace_path_deps(ws_norm: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    let mut sec = String::new();
-    let mut ml_b = false;
-    let mut ml_l = false;
-    for line in ws_norm.lines() {
-        if !ml_b && !ml_l {
-            let l = line.trim();
-            if l.starts_with('[') && l.ends_with(']') && !l.starts_with("[[") {
-                sec = normalize_toml_dotted_key(&l[1..l.len() - 1]);
-            } else if sec == "workspace.dependencies" {
-                if let Some((k, rhs)) = l.split_once('=') {
-                    let key = normalize_toml_dotted_key(k);
-                    let rhs = rhs.trim();
-                    if let Some(dep) = key.strip_suffix(".path") {
-                        // 점 표기: `dep.path = "crates/dep"` / `'dep' . path = 'crates/dep'`
-                        if let Some(p) = strip_toml_string_literal(rhs) {
-                            if !dep.is_empty() {
-                                map.insert(dep.to_string(), p.to_string());
-                            }
-                        }
-                    } else if let Some(p) = parse_inline_path_field(rhs) {
-                        map.insert(key, p);
+fn parse_workspace_deps(ws_norm: &str) -> BTreeMap<String, WsDepSpec> {
+    let mut map: BTreeMap<String, WsDepSpec> = BTreeMap::new();
+    for (segs, val) in parse_toml_flat(ws_norm) {
+        if segs.len() >= 3
+            && segs[0] == "workspace"
+            && segs[1] == "dependencies"
+            && !segs[2].is_empty()
+        {
+            let spec = map.entry(segs[2].clone()).or_default();
+            if segs.len() == 4 {
+                if segs[3] == "path" {
+                    if let TomlScalar::Str(p) = val {
+                        spec.paths.insert(p);
                     }
-                }
-            } else if let Some(pkg) = sec.strip_prefix("workspace.dependencies.") {
-                if !pkg.contains('.') {
-                    if let Some(p) = extract_toml_str_kv(l, "path") {
-                        map.insert(pkg.trim().to_string(), p.to_string());
+                } else if segs[3] == "package" {
+                    if let TomlScalar::Str(pkg) = val {
+                        spec.package = Some(pkg);
                     }
                 }
             }
         }
-        advance_toml_multiline_state(line, &mut ml_b, &mut ml_l);
     }
     map
 }
 
-fn is_prod_or_build_dep_section(sec: &str) -> Option<Option<&str>> {
-    if sec.contains("dev-dependencies") {
-        return None;
-    }
-    if sec == "dependencies" || sec == "build-dependencies" {
-        return Some(None);
-    }
-    if let Some(pkg) = sec
-        .strip_prefix("dependencies.")
-        .or_else(|| sec.strip_prefix("build-dependencies."))
-    {
-        if !pkg.contains('.') {
-            return Some(Some(pkg));
-        }
-    }
-    if let Some(rest) = sec.strip_prefix("target.") {
-        if rest.ends_with(".dependencies") || rest.ends_with(".build-dependencies") {
-            return Some(None);
-        }
-        for marker in [".dependencies.", ".build-dependencies."] {
-            if let Some((_, pkg)) = rest.split_once(marker) {
-                if !pkg.contains('.') {
-                    return Some(Some(pkg));
-                }
-            }
-        }
-    }
-    None
+#[derive(Default)]
+struct PatchEntrySpec {
+    paths: BTreeSet<String>,
+    package: Option<String>,
 }
 
-fn parse_crate_direct_local_deps(
-    crate_dir: &Path,
-    toml_norm: &str,
-    ws: Option<(&Path, &BTreeMap<String, String>)>,
-) -> Vec<(String, PathBuf)> {
-    // 의존 키(별칭)를 보존해 `dep01 = { package = "dep", path = ... }` 와
-    // `dep02 = { package = "dep", path = ... }` 처럼 같은 package 이름의 별칭 path deps 가
-    // 서로 덮어쓰이지 않게 한다. 하나의 별칭이 서로 다른 경로를 가리키는 경우까지
-    // 보존하도록 경로 집합으로 모은 뒤 결정적 순서(별칭, 경로)로 펼친다.
-    let mut out: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
-    let mut sec = String::new();
-    let mut sub_ws_true: BTreeSet<String> = BTreeSet::new();
-    let mut ml_b = false;
-    let mut ml_l = false;
-    for line in toml_norm.lines() {
-        if !ml_b && !ml_l {
-            let l = line.trim();
-            if l.starts_with('[') && l.ends_with(']') && !l.starts_with("[[") {
-                sec = normalize_toml_dotted_key(&l[1..l.len() - 1]);
-            } else if let Some(sub_pkg) = is_prod_or_build_dep_section(&sec) {
-                if let Some(pkg) = sub_pkg {
-                    if let Some(p) = extract_toml_str_kv(l, "path") {
-                        out.entry(pkg.to_string())
-                            .or_default()
-                            .insert(crate_dir.join(p));
-                    } else if strip_toml_key_eq(l, "workspace")
-                        .map(|v| v.trim() == "true")
-                        .unwrap_or(false)
-                    {
-                        sub_ws_true.insert(pkg.to_string());
-                    }
-                } else if let Some((k, rhs)) = l.split_once('=') {
-                    let key = normalize_toml_dotted_key(k);
-                    let rhs = rhs.trim();
-                    if let Some(dep) = key.strip_suffix(".workspace") {
-                        if rhs == "true" {
-                            sub_ws_true.insert(dep.to_string());
-                        }
-                    } else if let Some(dep) = key.strip_suffix(".path") {
-                        if let Some(p) = strip_toml_string_literal(rhs) {
-                            if !dep.is_empty() {
-                                out.entry(dep.to_string())
-                                    .or_default()
-                                    .insert(crate_dir.join(p));
-                            }
-                        }
-                    } else if let Some(p) = parse_inline_path_field(rhs) {
-                        out.entry(key).or_default().insert(crate_dir.join(p));
-                    } else if parse_inline_workspace_true(rhs) {
-                        // `dep01 = { workspace = true, package = "dep" }` 도
-                        // 워크스페이스 의존 키는 별칭(`dep01`)으로 상속된다.
-                        sub_ws_true.insert(key);
-                    }
+fn parse_patch_path_deps(base_dir: &Path, toml_norm: &str) -> BTreeMap<String, BTreeSet<PathBuf>> {
+    let mut patch_entries: BTreeMap<(String, String), PatchEntrySpec> = BTreeMap::new();
+    let mut replace_entries: BTreeMap<String, PatchEntrySpec> = BTreeMap::new();
+
+    for (segs, val) in parse_toml_flat(toml_norm) {
+        if segs.len() == 4
+            && segs[0] == "patch"
+            && !segs[1].is_empty()
+            && !segs[2].is_empty()
+        {
+            let ent = patch_entries
+                .entry((segs[1].clone(), segs[2].clone()))
+                .or_default();
+            if segs[3] == "path" {
+                if let TomlScalar::Str(p) = val {
+                    ent.paths.insert(p);
+                }
+            } else if segs[3] == "package" {
+                if let TomlScalar::Str(pkg) = val {
+                    ent.package = Some(pkg);
+                }
+            }
+        } else if segs.len() == 3 && segs[0] == "replace" && !segs[1].is_empty() {
+            let ent = replace_entries.entry(segs[1].clone()).or_default();
+            if segs[2] == "path" {
+                if let TomlScalar::Str(p) = val {
+                    ent.paths.insert(p);
+                }
+            } else if segs[2] == "package" {
+                if let TomlScalar::Str(pkg) = val {
+                    ent.package = Some(pkg);
                 }
             }
         }
-        advance_toml_multiline_state(line, &mut ml_b, &mut ml_l);
     }
-    if let Some((ws_root, ws_map)) = ws {
-        for dep in sub_ws_true {
-            if let Some(rel_p) = ws_map.get(&dep) {
-                out.entry(dep).or_default().insert(ws_root.join(rel_p));
+
+    let mut out: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
+    for ((_source, patch_key), ent) in patch_entries {
+        let target_pkg = ent.package.unwrap_or(patch_key);
+        if target_pkg.is_empty() {
+            continue;
+        }
+        for rel_p in ent.paths {
+            if !rel_p.is_empty() {
+                out.entry(target_pkg.clone())
+                    .or_default()
+                    .insert(base_dir.join(rel_p));
             }
         }
     }
-    out.into_iter()
-        .flat_map(|(alias, paths)| {
-            paths
-                .into_iter()
-                .map(move |p| (alias.clone(), p))
-        })
-        .collect()
+    for (spec_key, ent) in replace_entries {
+        let default_pkg = spec_key
+            .split(':')
+            .next()
+            .unwrap_or(&spec_key)
+            .trim()
+            .to_string();
+        let target_pkg = ent.package.unwrap_or(default_pkg);
+        if target_pkg.is_empty() {
+            continue;
+        }
+        for rel_p in ent.paths {
+            if !rel_p.is_empty() {
+                out.entry(target_pkg.clone())
+                    .or_default()
+                    .insert(base_dir.join(rel_p));
+            }
+        }
+    }
+    out
+}
+
+fn canon_prod_or_build_dep_kind(seg: &str) -> Option<&'static str> {
+    match seg {
+        "dependencies" => Some("dependencies"),
+        "build-dependencies" | "build_dependencies" => Some("build-dependencies"),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct CrateDepSpec {
+    has_decl: bool,
+    direct_paths: BTreeSet<String>,
+    workspace_true: bool,
+    package_rename: Option<String>,
+}
+
+fn parse_crate_direct_local_and_external_deps(
+    crate_dir: &Path,
+    toml_norm: &str,
+    ws: Option<(&Path, &BTreeMap<String, WsDepSpec>)>,
+) -> (Vec<(String, PathBuf)>, BTreeSet<String>) {
+    // 의존 키(별칭)를 보존해 `dep01 = { package = "dep", path = ... }` 와
+    // `dep02 = { package = "dep", path = ... }` 처럼 같은 package 이름의 별칭 path deps 가
+    // 서로 덮어쓰이지 않게 하며, `dev-dependencies` 라는 이름의 일반 의존성도
+    // `[dev-dependencies]` 섹션과 정확히 구분한다.
+    let mut specs: BTreeMap<(Option<String>, &'static str, String), CrateDepSpec> = BTreeMap::new();
+
+    for (segs, val) in parse_toml_flat(toml_norm) {
+        let parsed = if segs.len() >= 2 {
+            canon_prod_or_build_dep_kind(&segs[0]).and_then(|kind| {
+                if !segs[1].is_empty() {
+                    Some((None, kind, &segs[1], &segs[2..]))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        }
+        .or_else(|| {
+            if segs.len() >= 4 && segs[0] == "target" && !segs[1].is_empty() && !segs[3].is_empty()
+            {
+                canon_prod_or_build_dep_kind(&segs[2])
+                    .map(|kind| (Some(segs[1].clone()), kind, &segs[3], &segs[4..]))
+            } else {
+                None
+            }
+        });
+
+        let Some((target_cfg, kind, dep_key, tail)) = parsed else {
+            continue;
+        };
+        let entry = specs
+            .entry((target_cfg, kind, dep_key.clone()))
+            .or_default();
+        if tail.is_empty() {
+            if matches!(val, TomlScalar::Str(_)) {
+                entry.has_decl = true;
+            }
+        } else {
+            entry.has_decl = true;
+            if tail.len() == 1 {
+                match tail[0].as_str() {
+                    "path" => {
+                        if let TomlScalar::Str(p) = val {
+                            entry.direct_paths.insert(p);
+                        }
+                    }
+                    "workspace" => {
+                        if val == TomlScalar::Bool(true) {
+                            entry.workspace_true = true;
+                        }
+                    }
+                    "package" => {
+                        if let TomlScalar::Str(pkg) = val {
+                            entry.package_rename = Some(pkg);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut out: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
+    let mut external_prod_pkgs: BTreeSet<String> = BTreeSet::new();
+
+    for ((_target_cfg, _kind, dep_key), spec) in specs {
+        if !spec.has_decl {
+            continue;
+        }
+        for p in &spec.direct_paths {
+            out.entry(dep_key.clone())
+                .or_default()
+                .insert(crate_dir.join(p));
+        }
+        if spec.workspace_true {
+            if let Some((ws_root, ws_map)) = ws {
+                if let Some(ws_spec) = ws_map.get(&dep_key) {
+                    if !ws_spec.paths.is_empty() {
+                        for rel_p in &ws_spec.paths {
+                            out.entry(dep_key.clone())
+                                .or_default()
+                                .insert(ws_root.join(rel_p));
+                        }
+                    } else {
+                        let actual = spec
+                            .package_rename
+                            .as_deref()
+                            .or(ws_spec.package.as_deref())
+                            .unwrap_or(&dep_key);
+                        external_prod_pkgs.insert(actual.to_string());
+                    }
+                } else {
+                    let actual = spec.package_rename.as_deref().unwrap_or(&dep_key);
+                    external_prod_pkgs.insert(actual.to_string());
+                }
+            } else {
+                let actual = spec.package_rename.as_deref().unwrap_or(&dep_key);
+                external_prod_pkgs.insert(actual.to_string());
+            }
+        } else if spec.direct_paths.is_empty() {
+            let actual = spec.package_rename.as_deref().unwrap_or(&dep_key);
+            external_prod_pkgs.insert(actual.to_string());
+        }
+    }
+
+    let local_list = out
+        .into_iter()
+        .flat_map(|(alias, paths)| paths.into_iter().map(move |p| (alias.clone(), p)))
+        .collect();
+    (local_list, external_prod_pkgs)
 }
 
 fn collect_local_path_deps<F: FnMut(&Path)>(
     root_crate_dir: &Path,
     root_toml_norm: &str,
     ws: Option<(&Path, &str)>,
+    lock_src: Option<&str>,
     emit_rerun: &mut F,
 ) -> Vec<(String, PathBuf, String)> {
-    let ws_parsed = ws.map(|(r, s)| (r, parse_workspace_path_deps(s)));
+    let ws_parsed = ws.map(|(r, s)| (r, parse_workspace_deps(s)));
     let ws_ref = ws_parsed.as_ref().map(|(r, m)| (*r, m));
+
+    let patch_dirs: BTreeMap<String, BTreeSet<PathBuf>> = match ws {
+        Some((ws_root, ws_norm)) => parse_patch_path_deps(ws_root, ws_norm),
+        None => parse_patch_path_deps(root_crate_dir, root_toml_norm),
+    };
 
     let root_canon =
         fs::canonicalize(root_crate_dir).unwrap_or_else(|_| root_crate_dir.to_path_buf());
@@ -585,10 +1039,27 @@ fn collect_local_path_deps<F: FnMut(&Path)>(
     visited_dirs.insert(root_canon.clone());
 
     let mut collected: Vec<(String, Option<String>, PathBuf, String)> = Vec::new();
-    let mut queue: VecDeque<(String, PathBuf)> =
-        parse_crate_direct_local_deps(root_crate_dir, root_toml_norm, ws_ref)
-            .into_iter()
-            .collect();
+    let (direct_locals, root_ext_pkgs) =
+        parse_crate_direct_local_and_external_deps(root_crate_dir, root_toml_norm, ws_ref);
+    let mut queue: VecDeque<(String, PathBuf)> = direct_locals.into_iter().collect();
+
+    let enqueue_patched = |ext_pkgs: &BTreeSet<String>, q: &mut VecDeque<(String, PathBuf)>| {
+        if patch_dirs.is_empty() || ext_pkgs.is_empty() {
+            return;
+        }
+        let candidates = match lock_src {
+            Some(ls) => reachable_lock_pkg_names_from_seeds(ls, ext_pkgs),
+            None => ext_pkgs.clone(),
+        };
+        for pkg in candidates {
+            if let Some(dirs) = patch_dirs.get(&pkg) {
+                for dir in dirs {
+                    q.push_back((pkg.clone(), dir.clone()));
+                }
+            }
+        }
+    };
+    enqueue_patched(&root_ext_pkgs, &mut queue);
 
     while let Some((dep_key, dep_dir)) = queue.pop_front() {
         let canon = fs::canonicalize(&dep_dir).unwrap_or_else(|_| dep_dir.clone());
@@ -602,9 +1073,12 @@ fn collect_local_path_deps<F: FnMut(&Path)>(
         let dep_toml_norm = strip_toml_comments(&dep_toml_src);
         let actual_name = parse_package_name(&dep_toml_norm).unwrap_or_else(|| dep_key.clone());
         let version = parse_package_version(&dep_toml_norm);
-        for next in parse_crate_direct_local_deps(&dep_dir, &dep_toml_norm, ws_ref) {
+        let (next_locals, next_ext_pkgs) =
+            parse_crate_direct_local_and_external_deps(&dep_dir, &dep_toml_norm, ws_ref);
+        for next in next_locals {
             queue.push_back(next);
         }
+        enqueue_patched(&next_ext_pkgs, &mut queue);
         collected.push((actual_name, version, canon, dep_toml_norm));
     }
 
@@ -648,66 +1122,68 @@ fn collect_local_path_deps<F: FnMut(&Path)>(
     }
     result
 }
-/// `Cargo.lock` 에서 `root_pkg` 의 전이적 의존 클로저(`name\tversion\tsource\tchecksum\tdeps`)만 결정적으로 추출한다.
-/// - `dependencies` 항목의 버전·소스 수식어(`"foo 1.0.0"`, `"foo 1.0.0 (source)"`)를 보존하고 BFS 를
-///   패키지 인덱스(`(name, version, source)`) 단위로 수행해 같은 이름의 미사용 다른 버전을 끌어오지 않는다.
-/// - 무관한 형제 크레이트(예: `klaw-gpu`, `klaw-impact`) 전용 의존 변경에는 해시가 흔들리지 않고,
-///   `root_pkg` 가 직·간접으로 링크하는 로컬/외부 의존성 변경에는 즉시 회전한다.
-/// - 만약 `Cargo.lock` 에서 `root_pkg` 엔트리를 찾지 못하면 과소 무효화 방지를 위해
-///   `strip_toml_comments(lock_src)` 전체로 안전 폴백하고, 의존 지정자의 수식어가 어떤 엔트리와도
-///   맞지 않으면 이름 단위 후보로 폴백한다 (`INV-03`).
-#[allow(dead_code)]
-pub fn extract_crate_lock_closure(lock_src: &str, root_pkg: &str) -> String {
-    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-    struct LockDep {
-        name: String,
-        version: Option<String>,
-        source: Option<String>,
-    }
-    impl LockDep {
-        /// `Cargo.lock` `dependencies` 항목 문자열(`"name"`, `"name version"`, `"name version (source)"`)을
-        /// 구조화한다. 버전·소스 수식어를 버리면 같은 이름의 다른 버전 엣지가 충돌한다.
-        fn parse(raw: &str) -> Option<Self> {
-            let s = raw.trim();
-            if s.is_empty() {
-                return None;
-            }
-            let (head, source) = match s.find('(') {
-                Some(pos) => {
-                    let src = s[pos..]
-                        .trim()
-                        .strip_prefix('(')?
-                        .strip_suffix(')')?
-                        .trim();
-                    if src.is_empty() {
-                        return None;
-                    }
-                    (s[..pos].trim(), Some(src.to_string()))
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct LockDep {
+    name: String,
+    version: Option<String>,
+    source: Option<String>,
+}
+
+impl LockDep {
+    /// `Cargo.lock` `dependencies` 항목 문자열(`"name"`, `"name version"`, `"name version (source)"`)을
+    /// 구조화한다. 버전·소스 수식어를 버리면 같은 이름의 다른 버전 엣지가 충돌한다.
+    fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let (head, source) = match s.find('(') {
+            Some(pos) => {
+                let src = s[pos..]
+                    .trim()
+                    .strip_prefix('(')?
+                    .strip_suffix(')')?
+                    .trim();
+                if src.is_empty() {
+                    return None;
                 }
-                None => (s, None),
-            };
-            let mut parts = head.split_whitespace();
-            let name = parts.next()?.to_string();
-            let version = parts.next().map(|v| v.to_string());
-            if parts.next().is_some() {
-                return None;
+                (s[..pos].trim(), Some(src.to_string()))
             }
-            Some(Self {
-                name,
-                version,
-                source,
-            })
+            None => (s, None),
+        };
+        let mut parts = head.split_whitespace();
+        let name = parts.next()?.to_string();
+        let version = parts.next().map(|v| v.to_string());
+        if parts.next().is_some() {
+            return None;
         }
-        fn canonical(&self) -> String {
-            match (&self.version, &self.source) {
-                (Some(v), Some(src)) => format!("{} {} ({})", self.name, v, src),
-                (Some(v), None) => format!("{} {}", self.name, v),
-                (None, Some(src)) => format!("{} ({})", self.name, src),
-                (None, None) => self.name.clone(),
-            }
-        }
+        Some(Self {
+            name,
+            version,
+            source,
+        })
     }
 
+    fn canonical(&self) -> String {
+        match (&self.version, &self.source) {
+            (Some(v), Some(src)) => format!("{} {} ({})", self.name, v, src),
+            (Some(v), None) => format!("{} {}", self.name, v),
+            (None, Some(src)) => format!("{} ({})", self.name, src),
+            (None, None) => self.name.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct LockPkg {
+    name: String,
+    version: String,
+    source: String,
+    checksum: String,
+    deps: Vec<LockDep>,
+}
+
+fn parse_lock_packages(lock_src: &str) -> (String, Vec<LockPkg>, BTreeMap<String, Vec<usize>>) {
     fn push_dep_items(items: &str, deps: &mut Vec<LockDep>) {
         for item in items.split(',') {
             let Some(s) = item
@@ -726,15 +1202,6 @@ pub fn extract_crate_lock_closure(lock_src: &str, root_pkg: &str) -> String {
                 deps.push(dep);
             }
         }
-    }
-
-    #[derive(Default)]
-    struct LockPkg {
-        name: String,
-        version: String,
-        source: String,
-        checksum: String,
-        deps: Vec<LockDep>,
     }
 
     let cleaned = strip_toml_comments(lock_src);
@@ -793,24 +1260,14 @@ pub fn extract_crate_lock_closure(lock_src: &str, root_pkg: &str) -> String {
     for (idx, p) in pkgs.iter().enumerate() {
         by_name.entry(p.name.clone()).or_default().push(idx);
     }
-    let root_indices = match by_name.get(root_pkg) {
-        Some(v) if !v.is_empty() => v.clone(),
-        _ => return format!("FALLBACK_FULL_LOCK\n{cleaned}"),
-    };
-    // 로컬 워크스페이스 멤버(root)는 source 가 비어 있다. 같은 이름의 레지스트리 패키지가 함께 있어도
-    // 로컬 엔트리를 루트 시드로 우선한다.
-    let local_roots: Vec<usize> = root_indices
-        .iter()
-        .copied()
-        .filter(|&idx| pkgs[idx].source.is_empty())
-        .collect();
-    let seeds = if local_roots.is_empty() {
-        root_indices
-    } else {
-        local_roots
-    };
+    (cleaned, pkgs, by_name)
+}
 
-    // BFS 를 이름이 아닌 패키지 인덱스 단위로 수행하고, 의존 지정자의 버전·소스 수식어로 대상을 좁힌다.
+fn walk_lock_bfs(
+    pkgs: &[LockPkg],
+    by_name: &BTreeMap<String, Vec<usize>>,
+    seeds: impl IntoIterator<Item = usize>,
+) -> BTreeSet<usize> {
     let mut visited: BTreeSet<usize> = BTreeSet::new();
     let mut queue: VecDeque<usize> = VecDeque::new();
     for seed in seeds {
@@ -848,6 +1305,59 @@ pub fn extract_crate_lock_closure(lock_src: &str, root_pkg: &str) -> String {
             }
         }
     }
+    visited
+}
+
+fn reachable_lock_pkg_names_from_seeds(
+    lock_src: &str,
+    seed_names: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut out = seed_names.clone();
+    if seed_names.is_empty() {
+        return out;
+    }
+    let (_cleaned, pkgs, by_name) = parse_lock_packages(lock_src);
+    let seed_indices: Vec<usize> = seed_names
+        .iter()
+        .filter_map(|n| by_name.get(n))
+        .flat_map(|v| v.iter().copied())
+        .collect();
+    for idx in walk_lock_bfs(&pkgs, &by_name, seed_indices) {
+        out.insert(pkgs[idx].name.clone());
+    }
+    out
+}
+
+/// `Cargo.lock` 에서 `root_pkg` 의 전이적 의존 클로저(`name\tversion\tsource\tchecksum\tdeps`)만 결정적으로 추출한다.
+/// - `dependencies` 항목의 버전·소스 수식어(`"foo 1.0.0"`, `"foo 1.0.0 (source)"`)를 보존하고 BFS 를
+///   패키지 인덱스(`(name, version, source)`) 단위로 수행해 같은 이름의 미사용 다른 버전을 끌어오지 않는다.
+/// - 무관한 형제 크레이트(예: `klaw-gpu`, `klaw-impact`) 전용 의존 변경에는 해시가 흔들리지 않고,
+///   `root_pkg` 가 직·간접으로 링크하는 로컬/외부 의존성 변경에는 즉시 회전한다.
+/// - 만약 `Cargo.lock` 에서 `root_pkg` 엔트리를 찾지 못하면 과소 무효화 방지를 위해
+///   `strip_toml_comments(lock_src)` 전체로 안전 폴백하고, 의존 지정자의 수식어가 어떤 엔트리와도
+///   맞지 않으면 이름 단위 후보로 폴백한다 (`INV-03`).
+#[allow(dead_code)]
+pub fn extract_crate_lock_closure(lock_src: &str, root_pkg: &str) -> String {
+    let (cleaned, pkgs, by_name) = parse_lock_packages(lock_src);
+    let root_indices = match by_name.get(root_pkg) {
+        Some(v) if !v.is_empty() => v.clone(),
+        _ => return format!("FALLBACK_FULL_LOCK\n{cleaned}"),
+    };
+    // 로컬 워크스페이스 멤버(root)는 source 가 비어 있다. 같은 이름의 레지스트리 패키지가 함께 있어도
+    // 로컬 엔트리를 루트 시드로 우선한다.
+    let local_roots: Vec<usize> = root_indices
+        .iter()
+        .copied()
+        .filter(|&idx| pkgs[idx].source.is_empty())
+        .collect();
+    let seeds = if local_roots.is_empty() {
+        root_indices
+    } else {
+        local_roots
+    };
+
+    // BFS 를 이름이 아닌 패키지 인덱스 단위로 수행하고, 의존 지정자의 버전·소스 수식어로 대상을 좁힌다.
+    let visited = walk_lock_bfs(&pkgs, &by_name, seeds);
 
     let mut rows: Vec<String> = Vec::new();
     for idx in visited {
@@ -883,9 +1393,8 @@ fn extract_toml_str_kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 /// 다중줄 문자열 구분자)을 벗겨낸다.
 fn strip_toml_string_literal(s: &str) -> Option<&str> {
     let s = s.trim();
-    for q in ['"', '\''] {
-        let triple: String = std::iter::repeat(q).take(3).collect();
-        if let Some(inner) = s.strip_prefix(triple.as_str()).and_then(|x| x.strip_suffix(triple.as_str())) {
+    for triple in ["\"\"\"", "'''"] {
+        if let Some(inner) = s.strip_prefix(triple).and_then(|x| x.strip_suffix(triple)) {
             return Some(inner.trim_start_matches('\n').trim_end());
         }
     }
@@ -893,49 +1402,6 @@ fn strip_toml_string_literal(s: &str) -> Option<&str> {
         return Some(inner);
     }
     s.strip_prefix('\'').and_then(|x| x.strip_suffix('\''))
-}
-
-/// TOML 점 표기 키·섹션 헤더를 정준형으로 정규화한다.
-/// 세그먼트 주변 공백(`dep . path`)을 제거하고 인용 키(`'dep'`, `"dep"`)의 따옴표를 벗긴다.
-fn normalize_toml_dotted_key(raw: &str) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let push_part = |parts: &mut Vec<String>, cur: &mut String| {
-        let seg = cur.trim();
-        if !seg.is_empty() {
-            parts.push(seg.to_string());
-        }
-        cur.clear();
-    };
-    let mut chars = raw.trim().chars();
-    while let Some(ch) = chars.next() {
-        match quote {
-            Some(q) => {
-                if q == '"' && ch == '\\' {
-                    cur.push(ch);
-                    if let Some(next) = chars.next() {
-                        cur.push(next);
-                    }
-                } else if ch == q {
-                    quote = None;
-                } else {
-                    cur.push(ch);
-                }
-            }
-            None => {
-                if ch == '"' || ch == '\'' {
-                    quote = Some(ch);
-                } else if ch == '.' {
-                    push_part(&mut parts, &mut cur);
-                } else {
-                    cur.push(ch);
-                }
-            }
-        }
-    }
-    push_part(&mut parts, &mut cur);
-    parts.join(".")
 }
 
 /// TOML/`Cargo.lock` 주석·공백 정규화기 (`#38` Round 2 A-NB1, B-NB2).
