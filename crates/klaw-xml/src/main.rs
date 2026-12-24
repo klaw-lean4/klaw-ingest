@@ -1468,4 +1468,207 @@ pub fn prod_logic() -> u8 { 2 }
 
         let _ = std::fs::remove_dir_all(&ws);
     }
+
+    #[test]
+    fn inv10_toml_literal_and_spaced_dotted_path_variants_rotate() {
+        let ws = std::env::temp_dir().join(format!("klaw_xml_pathvar_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let demo = ws.join("crates/demo");
+        let dep = ws.join("crates/dep");
+        std::fs::create_dir_all(demo.join("src")).unwrap();
+        std::fs::create_dir_all(dep.join("src")).unwrap();
+        std::fs::write(demo.join("src/lib.rs"), "pub fn demo_fn() -> u8 { 1 }\n").unwrap();
+        let dep_base = "pub fn dep_value() -> u8 { 1 }\n";
+        let dep_comment = "// note\npub fn dep_value() -> u8 { 1 }\n";
+        let dep_changed = "pub fn dep_value() -> u8 { 2 }\n";
+        std::fs::write(dep.join("src/lib.rs"), dep_base).unwrap();
+        std::fs::write(
+            dep.join("Cargo.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\n \"dep\",\n]\n\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let plain_ws = "[workspace]\nmembers = [\"crates/*\"]\n";
+        let demo_ws_true =
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dependencies]\ndep.workspace = true\n";
+
+        // 독립 검증 #issuecomment-8036894393 validNB-1 의 과소무효화 변형 7종
+        let variants: [(&str, &str, &str); 7] = [
+            (
+                "workspace dotted literal string: dep.path = 'crates/dep'",
+                "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\ndep.path = 'crates/dep'\n",
+                demo_ws_true,
+            ),
+            (
+                "workspace dotted spaced key: dep . path = \"crates/dep\"",
+                "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\ndep . path = \"crates/dep\"\n",
+                demo_ws_true,
+            ),
+            (
+                "workspace dotted quoted key: 'dep'.path = \"crates/dep\"",
+                "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\n'dep'.path = \"crates/dep\"\n",
+                demo_ws_true,
+            ),
+            (
+                "spaced workspace header + spaced dotted literal: [ workspace . dependencies ] dep . path = 'crates/dep'",
+                "[workspace]\nmembers = [\"crates/*\"]\n[ workspace . dependencies ]\ndep . path = 'crates/dep'\n",
+                demo_ws_true,
+            ),
+            (
+                "direct inline literal path: dep = { path = '../dep' }",
+                plain_ws,
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dependencies]\ndep = { path = '../dep' }\n",
+            ),
+            (
+                "direct sub-table literal path: [dependencies.dep] path = '../dep'",
+                plain_ws,
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dependencies.dep]\npath = '../dep'\n",
+            ),
+            (
+                "direct dotted literal path: dep.path = '../dep'",
+                plain_ws,
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dependencies]\ndep.path = '../dep'\n",
+            ),
+        ];
+
+        for (label, ws_toml, demo_toml) in variants {
+            std::fs::write(ws.join("Cargo.toml"), ws_toml).unwrap();
+            std::fs::write(demo.join("Cargo.toml"), demo_toml).unwrap();
+            std::fs::write(dep.join("src/lib.rs"), dep_base).unwrap();
+            let h0 = buildsig::compute_crate_code_sem_hash(&demo);
+
+            // 음성 대조: 의존 소스 주석 변경은 불변
+            std::fs::write(dep.join("src/lib.rs"), dep_comment).unwrap();
+            assert_eq!(
+                h0,
+                buildsig::compute_crate_code_sem_hash(&demo),
+                "comment-only dep source change must not rotate ({label})"
+            );
+
+            // 양성 대조: 의존 소스 변경은 해시 회전
+            std::fs::write(dep.join("src/lib.rs"), dep_changed).unwrap();
+            assert_ne!(
+                h0,
+                buildsig::compute_crate_code_sem_hash(&demo),
+                "dep source change must rotate code_sem_hash ({label})"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn inv10_lock_closure_source_qualified_edges_controls() {
+        let src_git = "git+https://example.invalid/foo?rev=aaa";
+        let src_reg = "registry+https://github.com/rust-lang/crates.io-index";
+        let lock_base = format!(
+            "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\n \"foo 1.0.0 ({src_git})\",\n]\n\n[[package]]\nname = \"foo\"\nversion = \"1.0.0\"\nsource = \"{src_reg}\"\nchecksum = \"reg\"\ndependencies = [\n \"bar\",\n]\n\n[[package]]\nname = \"foo\"\nversion = \"1.0.0\"\nsource = \"{src_git}\"\nchecksum = \"git\"\ndependencies = [\n \"baz\",\n]\n\n[[package]]\nname = \"bar\"\nversion = \"0.1.0\"\nchecksum = \"bbb\"\n\n[[package]]\nname = \"baz\"\nversion = \"0.1.0\"\nchecksum = \"ccc\"\n"
+        );
+        let c1 = buildsig::extract_crate_lock_closure(&lock_base, "demo");
+        let git_row = format!("foo\t1.0.0\t{src_git}\tgit\tbaz");
+        let reg_row = format!("foo\t1.0.0\t{src_reg}\treg\tbar");
+        assert!(
+            c1.lines().any(|l| l == git_row),
+            "source-qualified git foo row must be in closure: {c1}"
+        );
+        assert!(
+            !c1.lines().any(|l| l == reg_row),
+            "same name+version registry foo must be excluded by source qualifier: {c1}"
+        );
+        assert!(
+            !c1.lines().any(|l| l.starts_with("bar\t0.1.0\t")),
+            "dep of excluded registry foo must not enter closure: {c1}"
+        );
+        assert!(
+            c1.lines().any(|l| l == "baz\t0.1.0\t\tccc\t"),
+            "transitive baz row missing: {c1}"
+        );
+
+        let qual_switch = format!("foo 1.0.0 ({src_git})");
+        let qual_reg = format!("foo 1.0.0 ({src_reg})");
+        let lock_switched = lock_base.replace(&qual_switch, &qual_reg);
+        let c2 = buildsig::extract_crate_lock_closure(&lock_switched, "demo");
+        assert_ne!(
+            c1, c2,
+            "switching source qualifier git -> registry must change closure"
+        );
+        assert!(
+            c2.lines().any(|l| l == reg_row),
+            "registry foo row missing after switch: {c2}"
+        );
+        assert!(
+            c2.lines().any(|l| l == "bar\t0.1.0\t\tbbb\t"),
+            "bar row missing after switch: {c2}"
+        );
+        assert!(
+            !c2.lines().any(|l| l == git_row),
+            "git foo row must leave closure after switch: {c2}"
+        );
+        assert!(
+            !c2.lines().any(|l| l == "baz\t0.1.0\t\tccc\t"),
+            "baz must leave closure after switch: {c2}"
+        );
+
+        // compute 경로 대조: 미사용 소스 엔트리 변경 불변 vs 사용 엔트리 변경 회전 vs 수식어 전환 회전
+        let ws = std::env::temp_dir().join(format!("klaw_xml_locksrc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let cdir = ws.join("crates/demo");
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        std::fs::write(cdir.join("src/lib.rs"), "pub fn f() -> u8 { 1 }\n").unwrap();
+        std::fs::write(
+            cdir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("Cargo.lock"), &lock_base).unwrap();
+        let h0 = buildsig::compute_crate_code_sem_hash(&cdir);
+
+        let unused_edit = lock_base
+            .replace("checksum = \"reg\"", "checksum = \"reg2\"")
+            .replace("checksum = \"bbb\"", "checksum = \"bbb2\"");
+        std::fs::write(ws.join("Cargo.lock"), &unused_edit).unwrap();
+        assert_eq!(
+            h0,
+            buildsig::compute_crate_code_sem_hash(&cdir),
+            "unused registry foo/bar change must not rotate code_sem_hash"
+        );
+
+        let used_edit = lock_base.replace("checksum = \"git\"", "checksum = \"git2\"");
+        std::fs::write(ws.join("Cargo.lock"), &used_edit).unwrap();
+        assert_ne!(
+            h0,
+            buildsig::compute_crate_code_sem_hash(&cdir),
+            "used git-qualified foo change must rotate code_sem_hash"
+        );
+
+        std::fs::write(ws.join("Cargo.lock"), &lock_switched).unwrap();
+        let h_sw = buildsig::compute_crate_code_sem_hash(&cdir);
+        assert_ne!(
+            h0, h_sw,
+            "source qualifier switch must rotate code_sem_hash"
+        );
+
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            lock_switched.replace("checksum = \"bbb\"", "checksum = \"bbb2\""),
+        )
+        .unwrap();
+        assert_ne!(
+            h_sw,
+            buildsig::compute_crate_code_sem_hash(&cdir),
+            "newly used registry foo's bar change must rotate code_sem_hash"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }

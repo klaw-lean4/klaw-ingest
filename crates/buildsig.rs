@@ -317,8 +317,11 @@ fn has_unquoted_workspace_section(toml_src: &str) -> bool {
     for raw_line in norm.lines() {
         if !in_ml_basic && !in_ml_lit {
             let l = raw_line.trim();
-            if l == "[workspace]" || l.starts_with("[workspace.") {
-                return true;
+            if l.starts_with('[') && l.ends_with(']') && !l.starts_with("[[") {
+                let sec = normalize_toml_dotted_key(&l[1..l.len() - 1]);
+                if sec == "workspace" || sec.starts_with("workspace.") {
+                    return true;
+                }
             }
         }
         advance_toml_multiline_state(raw_line, &mut in_ml_basic, &mut in_ml_lit);
@@ -384,7 +387,8 @@ fn parse_package_name(toml_norm: &str) -> Option<String> {
         if !ml_b && !ml_l {
             let l = line.trim();
             if l.starts_with('[') && l.ends_with(']') {
-                in_pkg = l == "[package]";
+                in_pkg = !l.starts_with("[[")
+                    && normalize_toml_dotted_key(&l[1..l.len() - 1]) == "package";
             } else if in_pkg {
                 if let Some(v) = extract_toml_str_kv(l, "name") {
                     return Some(v.to_string());
@@ -436,24 +440,20 @@ fn parse_workspace_path_deps(ws_norm: &str) -> BTreeMap<String, String> {
         if !ml_b && !ml_l {
             let l = line.trim();
             if l.starts_with('[') && l.ends_with(']') && !l.starts_with("[[") {
-                sec = l[1..l.len() - 1].trim().to_string();
+                sec = normalize_toml_dotted_key(&l[1..l.len() - 1]);
             } else if sec == "workspace.dependencies" {
                 if let Some((k, rhs)) = l.split_once('=') {
-                    let key = k.trim();
+                    let key = normalize_toml_dotted_key(k);
                     let rhs = rhs.trim();
                     if let Some(dep) = key.strip_suffix(".path") {
-                        // 점 표기: `dep.path = "crates/dep"` (또는 `"dep".path = "..."`)
-                        let dep = dep.trim().trim_matches('"').trim();
-                        if let Some(p) = rhs
-                            .strip_prefix('"')
-                            .and_then(|s| s.strip_suffix('"'))
-                        {
+                        // 점 표기: `dep.path = "crates/dep"` / `'dep' . path = 'crates/dep'`
+                        if let Some(p) = strip_toml_string_literal(rhs) {
                             if !dep.is_empty() {
                                 map.insert(dep.to_string(), p.to_string());
                             }
                         }
                     } else if let Some(p) = parse_inline_path_field(rhs) {
-                        map.insert(key.to_string(), p);
+                        map.insert(key, p);
                     }
                 }
             } else if let Some(pkg) = sec.strip_prefix("workspace.dependencies.") {
@@ -513,7 +513,7 @@ fn parse_crate_direct_local_deps(
         if !ml_b && !ml_l {
             let l = line.trim();
             if l.starts_with('[') && l.ends_with(']') && !l.starts_with("[[") {
-                sec = l[1..l.len() - 1].trim().to_string();
+                sec = normalize_toml_dotted_key(&l[1..l.len() - 1]);
             } else if let Some(sub_pkg) = is_prod_or_build_dep_section(&sec) {
                 if let Some(pkg) = sub_pkg {
                     if let Some(p) = extract_toml_str_kv(l, "path") {
@@ -525,23 +525,21 @@ fn parse_crate_direct_local_deps(
                         sub_ws_true.insert(pkg.to_string());
                     }
                 } else if let Some((k, rhs)) = l.split_once('=') {
-                    let key = k.trim();
+                    let key = normalize_toml_dotted_key(k);
                     let rhs = rhs.trim();
                     if let Some(dep) = key.strip_suffix(".workspace") {
                         if rhs == "true" {
-                            sub_ws_true.insert(dep.trim().to_string());
+                            sub_ws_true.insert(dep.to_string());
                         }
                     } else if let Some(dep) = key.strip_suffix(".path") {
-                        if let Some(p) = rhs.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                            out.insert(dep.trim().to_string(), crate_dir.join(p));
+                        if let Some(p) = strip_toml_string_literal(rhs) {
+                            out.insert(dep.to_string(), crate_dir.join(p));
                         }
                     } else if let Some(p) = parse_inline_path_field(rhs) {
-                        let pkg_key =
-                            parse_inline_package_rename(rhs).unwrap_or_else(|| key.to_string());
+                        let pkg_key = parse_inline_package_rename(rhs).unwrap_or(key);
                         out.insert(pkg_key, crate_dir.join(p));
                     } else if parse_inline_workspace_true(rhs) {
-                        let pkg_key =
-                            parse_inline_package_rename(rhs).unwrap_or_else(|| key.to_string());
+                        let pkg_key = parse_inline_package_rename(rhs).unwrap_or(key);
                         sub_ws_true.insert(pkg_key);
                     }
                 }
@@ -831,7 +829,59 @@ fn strip_toml_key_eq<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 
 fn extract_toml_str_kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let rest = strip_toml_key_eq(line, key)?;
-    rest.strip_prefix('"')?.strip_suffix('"')
+    strip_toml_string_literal(rest)
+}
+
+/// TOML 문자열 값(`"..."` 기본 문자열, `'...'` 리터럴 문자열)을 벗겨낸다.
+fn strip_toml_string_literal(s: &str) -> Option<&str> {
+    let s = s.trim();
+    if let Some(inner) = s.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+        return Some(inner);
+    }
+    s.strip_prefix('\'').and_then(|x| x.strip_suffix('\''))
+}
+
+/// TOML 점 표기 키·섹션 헤더를 정준형으로 정규화한다.
+/// 세그먼트 주변 공백(`dep . path`)을 제거하고 인용 키(`'dep'`, `"dep"`)의 따옴표를 벗긴다.
+fn normalize_toml_dotted_key(raw: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let push_part = |parts: &mut Vec<String>, cur: &mut String| {
+        let seg = cur.trim();
+        if !seg.is_empty() {
+            parts.push(seg.to_string());
+        }
+        cur.clear();
+    };
+    let mut chars = raw.trim().chars();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if q == '"' && ch == '\\' {
+                    cur.push(ch);
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else if ch == q {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                } else if ch == '.' {
+                    push_part(&mut parts, &mut cur);
+                } else {
+                    cur.push(ch);
+                }
+            }
+        }
+    }
+    push_part(&mut parts, &mut cur);
+    parts.join(".")
 }
 
 /// TOML/`Cargo.lock` 주석·공백 정규화기 (`#38` Round 2 A-NB1, B-NB2).
