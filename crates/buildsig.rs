@@ -88,7 +88,6 @@ pub fn compute_crate_code_sem_hash_emit<F: FnMut(&Path)>(
 
         let local_deps = collect_local_path_deps(
             manifest_dir,
-            &pkg_name,
             &toml_norm,
             Some((&ws_root, &ws_norm)),
             &mut emit_rerun,
@@ -96,7 +95,7 @@ pub fn compute_crate_code_sem_hash_emit<F: FnMut(&Path)>(
         hash_local_deps(local_deps, &mut hasher, &mut emit_rerun);
     } else {
         let local_deps =
-            collect_local_path_deps(manifest_dir, &pkg_name, &toml_norm, None, &mut emit_rerun);
+            collect_local_path_deps(manifest_dir, &toml_norm, None, &mut emit_rerun);
         hash_local_deps(local_deps, &mut hasher, &mut emit_rerun);
     }
 
@@ -109,16 +108,16 @@ fn hash_local_deps<F: FnMut(&Path)>(
     hasher: &mut Sha256State,
     emit_rerun: &mut F,
 ) {
-    for (dep_name, dep_dir, dep_toml_norm) in local_deps {
-        let toml_key = format!("path_dep:{dep_name}/Cargo.toml");
+    for (dep_label, dep_dir, dep_toml_norm) in local_deps {
+        let toml_key = format!("path_dep:{dep_label}/Cargo.toml");
         update_entry(hasher, toml_key.as_bytes(), dep_toml_norm.as_bytes());
         let dep_build = dep_dir.join("build.rs");
         if let Some(dbs_src) = read_optional_regular_utf8_or_panic(&dep_build, emit_rerun, false) {
             let dbs_norm = normalize_rust_tokens(&dbs_src);
-            let b_key = format!("path_dep:{dep_name}/build.rs");
+            let b_key = format!("path_dep:{dep_label}/build.rs");
             update_entry(hasher, b_key.as_bytes(), dbs_norm.as_bytes());
         }
-        let prefix = format!("path_dep:{dep_name}/");
+        let prefix = format!("path_dep:{dep_label}/");
         let has_lib = dep_dir.join("src/lib.rs").is_file();
         hash_crate_rs_tree(&dep_dir, has_lib, &prefix, hasher, emit_rerun);
     }
@@ -380,6 +379,14 @@ fn advance_toml_multiline_state(raw_line: &str, in_ml_basic: &mut bool, in_ml_li
 }
 
 fn parse_package_name(toml_norm: &str) -> Option<String> {
+    parse_package_field(toml_norm, "name")
+}
+
+fn parse_package_version(toml_norm: &str) -> Option<String> {
+    parse_package_field(toml_norm, "version")
+}
+
+fn parse_package_field(toml_norm: &str, field: &str) -> Option<String> {
     let mut in_pkg = false;
     let mut ml_b = false;
     let mut ml_l = false;
@@ -390,7 +397,7 @@ fn parse_package_name(toml_norm: &str) -> Option<String> {
                 in_pkg = !l.starts_with("[[")
                     && normalize_toml_dotted_key(&l[1..l.len() - 1]) == "package";
             } else if in_pkg {
-                if let Some(v) = extract_toml_str_kv(l, "name") {
+                if let Some(v) = extract_toml_str_kv(l, field) {
                     return Some(v.to_string());
                 }
             }
@@ -404,16 +411,6 @@ fn parse_inline_path_field(rhs: &str) -> Option<String> {
     let inner = rhs.trim().strip_prefix('{')?.strip_suffix('}')?;
     for part in inner.split(',') {
         if let Some(v) = extract_toml_str_kv(part.trim(), "path") {
-            return Some(v.to_string());
-        }
-    }
-    None
-}
-
-fn parse_inline_package_rename(rhs: &str) -> Option<String> {
-    let inner = rhs.trim().strip_prefix('{')?.strip_suffix('}')?;
-    for part in inner.split(',') {
-        if let Some(v) = extract_toml_str_kv(part.trim(), "package") {
             return Some(v.to_string());
         }
     }
@@ -504,7 +501,11 @@ fn parse_crate_direct_local_deps(
     toml_norm: &str,
     ws: Option<(&Path, &BTreeMap<String, String>)>,
 ) -> Vec<(String, PathBuf)> {
-    let mut out: BTreeMap<String, PathBuf> = BTreeMap::new();
+    // 의존 키(별칭)를 보존해 `dep01 = { package = "dep", path = ... }` 와
+    // `dep02 = { package = "dep", path = ... }` 처럼 같은 package 이름의 별칭 path deps 가
+    // 서로 덮어쓰이지 않게 한다. 하나의 별칭이 서로 다른 경로를 가리키는 경우까지
+    // 보존하도록 경로 집합으로 모은 뒤 결정적 순서(별칭, 경로)로 펼친다.
+    let mut out: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
     let mut sec = String::new();
     let mut sub_ws_true: BTreeSet<String> = BTreeSet::new();
     let mut ml_b = false;
@@ -517,7 +518,9 @@ fn parse_crate_direct_local_deps(
             } else if let Some(sub_pkg) = is_prod_or_build_dep_section(&sec) {
                 if let Some(pkg) = sub_pkg {
                     if let Some(p) = extract_toml_str_kv(l, "path") {
-                        out.insert(pkg.to_string(), crate_dir.join(p));
+                        out.entry(pkg.to_string())
+                            .or_default()
+                            .insert(crate_dir.join(p));
                     } else if strip_toml_key_eq(l, "workspace")
                         .map(|v| v.trim() == "true")
                         .unwrap_or(false)
@@ -533,14 +536,18 @@ fn parse_crate_direct_local_deps(
                         }
                     } else if let Some(dep) = key.strip_suffix(".path") {
                         if let Some(p) = strip_toml_string_literal(rhs) {
-                            out.insert(dep.to_string(), crate_dir.join(p));
+                            if !dep.is_empty() {
+                                out.entry(dep.to_string())
+                                    .or_default()
+                                    .insert(crate_dir.join(p));
+                            }
                         }
                     } else if let Some(p) = parse_inline_path_field(rhs) {
-                        let pkg_key = parse_inline_package_rename(rhs).unwrap_or(key);
-                        out.insert(pkg_key, crate_dir.join(p));
+                        out.entry(key).or_default().insert(crate_dir.join(p));
                     } else if parse_inline_workspace_true(rhs) {
-                        let pkg_key = parse_inline_package_rename(rhs).unwrap_or(key);
-                        sub_ws_true.insert(pkg_key);
+                        // `dep01 = { workspace = true, package = "dep" }` 도
+                        // 워크스페이스 의존 키는 별칭(`dep01`)으로 상속된다.
+                        sub_ws_true.insert(key);
                     }
                 }
             }
@@ -550,16 +557,21 @@ fn parse_crate_direct_local_deps(
     if let Some((ws_root, ws_map)) = ws {
         for dep in sub_ws_true {
             if let Some(rel_p) = ws_map.get(&dep) {
-                out.entry(dep).or_insert_with(|| ws_root.join(rel_p));
+                out.entry(dep).or_default().insert(ws_root.join(rel_p));
             }
         }
     }
-    out.into_iter().collect()
+    out.into_iter()
+        .flat_map(|(alias, paths)| {
+            paths
+                .into_iter()
+                .map(move |p| (alias.clone(), p))
+        })
+        .collect()
 }
 
 fn collect_local_path_deps<F: FnMut(&Path)>(
     root_crate_dir: &Path,
-    root_pkg_name: &str,
     root_toml_norm: &str,
     ws: Option<(&Path, &str)>,
     emit_rerun: &mut F,
@@ -570,36 +582,71 @@ fn collect_local_path_deps<F: FnMut(&Path)>(
     let root_canon =
         fs::canonicalize(root_crate_dir).unwrap_or_else(|_| root_crate_dir.to_path_buf());
     let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    visited_dirs.insert(root_canon);
+    visited_dirs.insert(root_canon.clone());
 
-    let mut result: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
+    let mut collected: Vec<(String, Option<String>, PathBuf, String)> = Vec::new();
     let mut queue: VecDeque<(String, PathBuf)> =
         parse_crate_direct_local_deps(root_crate_dir, root_toml_norm, ws_ref)
             .into_iter()
             .collect();
 
     while let Some((dep_key, dep_dir)) = queue.pop_front() {
-        if !root_pkg_name.is_empty() && dep_key == root_pkg_name {
+        let canon = fs::canonicalize(&dep_dir).unwrap_or_else(|_| dep_dir.clone());
+        // 같은 경로를 가리키는 별칭·전이 경로는 한 번만 추적한다(경로 중복 제거).
+        // 루트 크레이트 자신도 visited_dirs 에 미리 들어 있어 자기 참조에서 멈춘다.
+        if !visited_dirs.insert(canon.clone()) {
             continue;
         }
         let dep_toml_path = dep_dir.join("Cargo.toml");
         let dep_toml_src = read_regular_utf8_or_panic(&dep_toml_path, emit_rerun);
-        let canon = fs::canonicalize(&dep_dir).unwrap_or_else(|_| dep_dir.clone());
-        if !visited_dirs.insert(canon) {
-            continue;
-        }
         let dep_toml_norm = strip_toml_comments(&dep_toml_src);
         let actual_name = parse_package_name(&dep_toml_norm).unwrap_or_else(|| dep_key.clone());
+        let version = parse_package_version(&dep_toml_norm);
         for next in parse_crate_direct_local_deps(&dep_dir, &dep_toml_norm, ws_ref) {
             queue.push_back(next);
         }
-        result.insert(actual_name, (dep_dir, dep_toml_norm));
+        collected.push((actual_name, version, canon, dep_toml_norm));
     }
 
-    result
+    // 해시 키 라벨: 이름이 같은 별칭 path deps 를 구분하도록 `name@version` 을 쓴다.
+    // 버전이 없거나 같은 라벨이 겹치면 워크스페이스 루트 기준 상대 경로 순으로 `#1`, `#2` 를 붙인다.
+    let rel_base = ws_ref
+        .and_then(|(r, _)| fs::canonicalize(r).ok())
+        .unwrap_or_else(|| root_canon.clone());
+    let mut entries: Vec<(String, String, PathBuf, String)> = collected
         .into_iter()
-        .map(|(name, (dir, norm))| (name, dir, norm))
-        .collect()
+        .map(|(name, version, canon, norm)| {
+            let label = match version.as_deref() {
+                Some(v) if !v.is_empty() => format!("{name}@{v}"),
+                _ => name,
+            };
+            let rel = canon
+                .strip_prefix(&rel_base)
+                .map(rel_posix)
+                .unwrap_or_else(|_| rel_posix(&canon));
+            (label, rel, canon, norm)
+        })
+        .collect();
+    entries.sort_by(|a, b| (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str())));
+
+    let mut result: Vec<(String, PathBuf, String)> = Vec::with_capacity(entries.len());
+    let mut start = 0;
+    while start < entries.len() {
+        let mut end = start + 1;
+        while end < entries.len() && entries[end].0 == entries[start].0 {
+            end += 1;
+        }
+        if end - start == 1 {
+            let (label, _, canon, norm) = entries[start].clone();
+            result.push((label, canon, norm));
+        } else {
+            for (ord, (label, _, canon, norm)) in entries[start..end].iter().enumerate() {
+                result.push((format!("{label}#{}", ord + 1), canon.clone(), norm.clone()));
+            }
+        }
+        start = end;
+    }
+    result
 }
 /// `Cargo.lock` 에서 `root_pkg` 의 전이적 의존 클로저(`name\tversion\tsource\tchecksum\tdeps`)만 결정적으로 추출한다.
 /// - `dependencies` 항목의 버전·소스 수식어(`"foo 1.0.0"`, `"foo 1.0.0 (source)"`)를 보존하고 BFS 를

@@ -1686,4 +1686,206 @@ pub fn prod_logic() -> u8 { 2 }
 
         let _ = std::fs::remove_dir_all(&ws);
     }
+
+    #[test]
+    fn inv10_alias_same_name_path_deps_closure_controls() {
+        // cue #13235 반례: 같은 package `dep` 의 0.1.0/0.2.0 별칭 path deps.
+        // `dep01 = { package = "dep", path = ... }` 와 `dep02 = ...` 가 둘 다 추적되어야 한다.
+        let ws = std::env::temp_dir().join(format!("klaw_xml_alias_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let app = ws.join("crates/app");
+        let old_alias = ws.join("crates/dep01");
+        let new_alias = ws.join("crates/dep02");
+        for dir in [&app, &old_alias, &new_alias] {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+        }
+        std::fs::write(app.join("src/lib.rs"), "pub fn app_fn() -> u8 { 1 }\n").unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/app\"]\nexclude = [\"crates/dep01\", \"crates/dep02\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"dep 0.1.0\",\n \"dep 0.2.0\",\n]\n\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"dep\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            old_alias.join("Cargo.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            new_alias.join("Cargo.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
+        let old_base = "pub fn old_value() -> u8 { 1 }\n";
+        let new_base = "pub fn new_value() -> u8 { 2 }\n";
+        std::fs::write(old_alias.join("src/lib.rs"), old_base).unwrap();
+        std::fs::write(new_alias.join("src/lib.rs"), new_base).unwrap();
+
+        let inline = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep01 = { package = \"dep\", path = \"../dep01\", version = \"0.1.0\" }\ndep02 = { package = \"dep\", path = \"../dep02\", version = \"0.2.0\" }\n";
+        let subtable = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies.dep01]\npackage = \"dep\"\npath = \"../dep01\"\nversion = \"0.1.0\"\n[dependencies.dep02]\npackage = \"dep\"\npath = \"../dep02\"\nversion = \"0.2.0\"\n";
+
+        for (label, app_toml) in [("inline", inline), ("subtable", subtable)] {
+            std::fs::write(app.join("Cargo.toml"), app_toml).unwrap();
+            std::fs::write(old_alias.join("src/lib.rs"), old_base).unwrap();
+            std::fs::write(new_alias.join("src/lib.rs"), new_base).unwrap();
+
+            let mut rr = Vec::new();
+            let h0 = buildsig::compute_crate_code_sem_hash_emit(&app, |p| rr.push(p.to_path_buf()));
+            let has_suffix = |p: &std::path::Path, suffix: &str| {
+                p.to_string_lossy().replace('\\', "/").ends_with(suffix)
+            };
+            for suffix in [
+                "dep01/Cargo.toml",
+                "dep01/src/lib.rs",
+                "dep02/Cargo.toml",
+                "dep02/src/lib.rs",
+            ] {
+                assert!(
+                    rr.iter().any(|p| has_suffix(p, suffix)),
+                    "{label}: missing rerun-if-changed for {suffix}: {rr:?}"
+                );
+            }
+
+            // 음성: old alias 주석 변경·무관 파일/디렉터리 추가는 해시 불변
+            std::fs::write(
+                old_alias.join("src/lib.rs"),
+                "// note\npub fn old_value() -> u8 { 1 }\n",
+            )
+            .unwrap();
+            assert_eq!(
+                h0,
+                buildsig::compute_crate_code_sem_hash(&app),
+                "{label}: comment-only old alias edit must not rotate"
+            );
+            std::fs::write(old_alias.join("src/lib.rs"), old_base).unwrap();
+            std::fs::write(ws.join("unrelated.txt"), "unrelated\n").unwrap();
+            std::fs::create_dir_all(ws.join("crates/unrelated/src")).unwrap();
+            std::fs::write(
+                ws.join("crates/unrelated/src/lib.rs"),
+                "pub fn unrelated() -> u8 { 3 }\n",
+            )
+            .unwrap();
+            assert_eq!(
+                h0,
+                buildsig::compute_crate_code_sem_hash(&app),
+                "{label}: unrelated file/directory must not rotate"
+            );
+            std::fs::remove_file(ws.join("unrelated.txt")).unwrap();
+            std::fs::remove_dir_all(ws.join("crates/unrelated")).unwrap();
+
+            // 양성 1: old alias 소스 변경 → 회전
+            std::fs::write(old_alias.join("src/lib.rs"), "pub fn old_value() -> u8 { 9 }\n")
+                .unwrap();
+            assert_ne!(
+                h0,
+                buildsig::compute_crate_code_sem_hash(&app),
+                "{label}: old alias source change must rotate code_sem_hash"
+            );
+            std::fs::write(old_alias.join("src/lib.rs"), old_base).unwrap();
+            assert_eq!(
+                h0,
+                buildsig::compute_crate_code_sem_hash(&app),
+                "{label}: restoring old alias source must restore hash"
+            );
+
+            // 양성 2: new alias 소스 변경 → 회전
+            std::fs::write(new_alias.join("src/lib.rs"), "pub fn new_value() -> u8 { 7 }\n")
+                .unwrap();
+            assert_ne!(
+                h0,
+                buildsig::compute_crate_code_sem_hash(&app),
+                "{label}: new alias source change must rotate code_sem_hash"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn inv10_workspace_inherited_alias_path_deps_closure_controls() {
+        // `[workspace.dependencies]` 별칭과 멤버의 `.workspace = true` /
+        // `{ workspace = true, package = "dep" }` 상속 경로에서도 같은 이름 별칭 둘 다 추적되어야 한다.
+        let ws = std::env::temp_dir().join(format!("klaw_xml_wsalias_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let app = ws.join("crates/app");
+        let old_alias = ws.join("crates/dep01");
+        let new_alias = ws.join("crates/dep02");
+        for dir in [&app, &old_alias, &new_alias] {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+        }
+        std::fs::write(app.join("src/lib.rs"), "pub fn app_fn() -> u8 { 1 }\n").unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/app\"]\nexclude = [\"crates/dep01\", \"crates/dep02\"]\nresolver = \"2\"\n\n[workspace.dependencies]\ndep01 = { package = \"dep\", path = \"crates/dep01\", version = \"0.1.0\" }\ndep02 = { package = \"dep\", path = \"crates/dep02\", version = \"0.2.0\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"dep 0.1.0\",\n \"dep 0.2.0\",\n]\n\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"dep\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            old_alias.join("Cargo.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            new_alias.join("Cargo.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
+        let old_base = "pub fn old_value() -> u8 { 1 }\n";
+        let new_base = "pub fn new_value() -> u8 { 2 }\n";
+        std::fs::write(old_alias.join("src/lib.rs"), old_base).unwrap();
+        std::fs::write(new_alias.join("src/lib.rs"), new_base).unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep01.workspace = true\ndep02 = { workspace = true, package = \"dep\" }\n",
+        )
+        .unwrap();
+
+        let mut rr = Vec::new();
+        let h0 = buildsig::compute_crate_code_sem_hash_emit(&app, |p| rr.push(p.to_path_buf()));
+        for suffix in [
+            "dep01/Cargo.toml",
+            "dep01/src/lib.rs",
+            "dep02/Cargo.toml",
+            "dep02/src/lib.rs",
+        ] {
+            assert!(
+                rr.iter().any(|p| p
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .ends_with(suffix)),
+                "workspace alias: missing rerun-if-changed for {suffix}: {rr:?}"
+            );
+        }
+
+        std::fs::write(old_alias.join("src/lib.rs"), "pub fn old_value() -> u8 { 9 }\n").unwrap();
+        assert_ne!(
+            h0,
+            buildsig::compute_crate_code_sem_hash(&app),
+            "workspace alias: old alias source change must rotate code_sem_hash"
+        );
+        std::fs::write(old_alias.join("src/lib.rs"), old_base).unwrap();
+        std::fs::write(new_alias.join("src/lib.rs"), "pub fn new_value() -> u8 { 7 }\n").unwrap();
+        assert_ne!(
+            h0,
+            buildsig::compute_crate_code_sem_hash(&app),
+            "workspace alias: new alias source change must rotate code_sem_hash"
+        );
+        std::fs::write(new_alias.join("src/lib.rs"), new_base).unwrap();
+        std::fs::write(ws.join("unrelated.txt"), "unrelated\n").unwrap();
+        assert_eq!(
+            h0,
+            buildsig::compute_crate_code_sem_hash(&app),
+            "workspace alias: unrelated file must not rotate"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }
