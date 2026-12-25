@@ -248,6 +248,7 @@ fn sec_code(name: &str) -> i64 {
         "용어정의" => 15,
         "용어연계" => 16,
         "목록" => 17,
+        "판시사항" => 18,
         _ => 8,
     }
 }
@@ -271,6 +272,7 @@ pub(crate) fn sec_name_of(code_idx: i64) -> &'static str {
         15 => "용어정의",
         16 => "용어연계",
         17 => "목록",
+        18 => "판시사항",
         _ => "부록",
     }
 }
@@ -323,9 +325,9 @@ fn case_spec(kind: &str) -> Option<CaseSpec> {
             no_tags: &["사건번호"],
             date_tags: &["종국일자"],
             org_tag: None,
-            secs: &[(&["결정요지"], "결정요지")],
+            secs: &[(&["판시사항"], "판시사항"), (&["결정요지"], "결정요지")],
             whole: Some("전문"),
-            skip: &["판시사항", "전문", "심판대상조문"],
+            skip: &["전문", "심판대상조문"],
             extra: &["참조조문", "심판대상조문"],
             decc_clean: false,
         }),
@@ -334,9 +336,9 @@ fn case_spec(kind: &str) -> Option<CaseSpec> {
             no_tags: &["사건번호"],
             date_tags: &["선고일자"],
             org_tag: None,
-            secs: &[(&["판결요지"], "판결요지")],
+            secs: &[(&["판시사항"], "판시사항"), (&["판결요지"], "판결요지")],
             whole: Some("판례내용"),
-            skip: &["판시사항", "판례내용"],
+            skip: &["판례내용"],
             extra: &["참조조문"],
             decc_clean: false,
         }),
@@ -1162,10 +1164,9 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
         return None;
     }
     let no = first_any_tag_joined(root, spec.no_tags);
-    let mut arts = Vec::new();
+    let mut arts: Vec<Art> = Vec::new();
     let mut st: BTreeMap<String, i64> = BTreeMap::new();
-    let mut seen_texts: BTreeSet<String> = BTreeSet::new();
-    let mut emitted_sec_codes: BTreeSet<i64> = BTreeSet::new();
+    let mut seen_texts: BTreeMap<String, usize> = BTreeMap::new();
 
     for &(tags, sec_name) in spec.secs {
         let mut chosen_blks = Vec::new();
@@ -1183,24 +1184,30 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
         }
         if !chosen_blks.is_empty() {
             let sig = chosen_blks.join("\n");
-            if seen_texts.insert(sig) {
-                emitted_sec_codes.insert(sec_code(sec_name));
+            if let Some(&idx) = seen_texts.get(&sig) {
+                // 동일 텍스트가 이미 방출된 경우 중복 섹션은 만들지 않되, 판시사항(18)이 먼저
+                // 나와 판결요지·결정요지(2·3) 섹션 코드를 가로채지 않도록 요지 섹션으로 대체한다 (INV-10).
+                if matches!(sec_name, "판결요지" | "결정요지")
+                    && arts[idx].code == Int::Small(18 * SEC)
+                {
+                    arts[idx] = make_section(sec_name, chosen_blks, 0, String::new(), false);
+                }
+            } else {
+                seen_texts.insert(sig, arts.len());
                 arts.push(make_section(sec_name, chosen_blks, 0, String::new(), false));
             }
         }
     }
     if let Some(whole_tag) = spec.whole {
-        if !emitted_sec_codes.contains(&sec_code("주문")) {
-            let full = plain(&tag_text_joined(root, whole_tag));
-            let j = jumun(&full);
-            if !j.is_empty() {
-                let jblks = clean_case_blocks(kind, spec.decc_clean, blocks(&j));
-                if !jblks.is_empty() {
-                    arts.push(make_section("주문", jblks, 0, String::new(), false));
-                }
-            } else if !full.trim().is_empty() {
-                *st.entry("noOrder".to_string()).or_insert(0) += 1;
+        let full = plain(&tag_text_joined(root, whole_tag));
+        let j = jumun(&full);
+        if !j.is_empty() {
+            let jblks = clean_case_blocks(kind, spec.decc_clean, blocks(&j));
+            if !jblks.is_empty() {
+                arts.push(make_section("주문", jblks, 0, String::new(), false));
             }
+        } else if !full.trim().is_empty() {
+            *st.entry("noOrder".to_string()).or_insert(0) += 1;
         }
     }
     for &tag in spec.skip {
@@ -2632,6 +2639,148 @@ mod tests {
         assert_eq!(plain_style("해당하는 것입니다."), "해당하는 것이다.");
         assert_eq!(plain_style("포함됩니다."), "포함된다.");
         assert_eq!(plain_style("인정할 수는 없다."), "인정할 수 없다.");
+    }
+
+
+    #[test]
+    fn test_m2_pansi_section_preserved_prec_detc() {
+        // M2 첫 조각 (ingest#3): 판시사항을 skip 통계로 버리지 않고
+        // 구조화 섹션(sec 18)으로 보존한다. Positive: prec·detc 모두.
+        let dir = std::env::temp_dir().join(format!("klaw_kdocs_m2pansi_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let prec_p = dir.join("prec.xml");
+        std::fs::write(&prec_p, "<PrecService><판례정보일련번호>901</판례정보일련번호><사건번호>2024다901</사건번호><선고일자>20250101</선고일자><판시사항>「민법」 제618조 임대차의 종료 시 보증금 반환 의무</판시사항><판결요지>임대인은 보증금을 반환하여야 한다.</판결요지><판례내용>【주 문】\n상고를 기각한다.\n【이 유】\n본문</판례내용></PrecService>").unwrap();
+        let prec = parse_doc_xml(prec_p.to_str().unwrap(), "prec").unwrap().unwrap();
+        let pansi = prec.articles.iter().find(|a| a.code == Int::Small(18 * SEC)).expect("판시사항 섹션");
+        assert!(pansi.paras[0].text.contains("보증금 반환 의무"));
+        assert!(!prec.doc_stats.as_ref().unwrap().contains_key("skipped:판시사항"));
+        assert_eq!(crate::ast_v1::format_art_code(&Int::Small(18 * SEC)), "판시사항");
+        assert!(prec.articles.iter().any(|a| a.code == Int::Small(2 * SEC)));
+        assert!(prec.articles.iter().any(|a| a.code == Int::Small(SEC)));
+        let detc_p = dir.join("detc.xml");
+        std::fs::write(&detc_p, "<DetcService><헌재결정례일련번호>902</헌재결정례일련번호><사건번호>2024헌마902</사건번호><종국일자>20250101</종국일자><판시사항>기본권 제한의 비례원칙 위반 여부</판시사항><결정요지>국가는 기본권을 보장하여야 한다.</결정요지><전문>【주 문】\n심판청구를 기각한다.\n【이 유】\n본문</전문></DetcService>").unwrap();
+        let detc = parse_doc_xml(detc_p.to_str().unwrap(), "detc").unwrap().unwrap();
+        assert!(detc.articles.iter().any(|a| a.code == Int::Small(18 * SEC) && a.paras[0].text.contains("비례원칙")));
+        assert!(detc.articles.iter().any(|a| a.code == Int::Small(3 * SEC)));
+        assert!(!detc.doc_stats.as_ref().unwrap().contains_key("skipped:판시사항"));
+        // Negative: 빈 판시사항·빈 판결요지는 섹션을 만들지 않고 주문만으로 살아남는다.
+        let empty_p = dir.join("prec_empty.xml");
+        std::fs::write(&empty_p, "<PrecService><판례정보일련번호>903</판례정보일련번호><사건번호>2024다903</사건번호><선고일자>20250101</선고일자><판시사항></판시사항><판결요지></판결요지><판례내용>【주 문】\n상고를 기각한다.\n【이 유】\n본문</판례내용></PrecService>").unwrap();
+        let empty = parse_doc_xml(empty_p.to_str().unwrap(), "prec").unwrap().unwrap();
+        assert!(!empty.articles.iter().any(|a| a.code == Int::Small(18 * SEC)));
+        assert!(!empty.articles.iter().any(|a| a.code == Int::Small(2 * SEC)));
+        assert!(empty.articles.iter().any(|a| a.code == Int::Small(SEC)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_m2_pansi_text_identity_inv10() {
+        // INV-10 양성/음성 대조: 판시사항과 판결요지·결정요지의 정규화 텍스트가
+        // (1) 동일하면 중복 섹션 없이 요지 섹션 코드(2·3)를 보존한다(18로 가로채지 않는다).
+        // (2) 다르면 두 섹션(18 + 2·3)을 모두 보존한다.
+        // (3) 판시사항만 비면 18 섹션 없이 요지 섹션을 보존한다.
+        let dir = std::env::temp_dir().join(format!("klaw_kdocs_m2pansi_inv10_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // (1) 동일 텍스트 — prec: 판결요지(2*SEC) 보존, 18*SEC 미방출, 1회만 방출
+        let same_p = dir.join("prec_same.xml");
+        std::fs::write(&same_p, "<PrecService><판례정보일련번호>911</판례정보일련번호><사건번호>2024다911</사건번호><선고일자>20250101</선고일자><판시사항>임대인은 보증금을 반환하여야 한다.</판시사항><판결요지>임대인은 보증금을 반환하여야 한다.</판결요지><판례내용>【주 문】\n상고를 기각한다.\n【이 유】\n본문</판례내용></PrecService>").unwrap();
+        let prec_same = parse_doc_xml(same_p.to_str().unwrap(), "prec").unwrap().unwrap();
+        let summary = prec_same.articles.iter().find(|a| a.code == Int::Small(2 * SEC)).expect("동일 텍스트여도 판결요지(2*SEC) 보존");
+        assert!(summary.paras[0].text.contains("보증금을 반환"));
+        assert!(!prec_same.articles.iter().any(|a| a.code == Int::Small(18 * SEC)), "동일 텍스트는 판시사항으로 중복 방출하지 않는다");
+        assert_eq!(prec_same.articles.iter().filter(|a| a.paras.iter().any(|p| p.text.contains("보증금을 반환"))).count(), 1);
+
+        // (1) 동일 텍스트 — detc: 결정요지(3*SEC) 보존, 18*SEC 미방출
+        let detc_same_p = dir.join("detc_same.xml");
+        std::fs::write(&detc_same_p, "<DetcService><헌재결정례일련번호>912</헌재결정례일련번호><사건번호>2024헌마912</사건번호><종국일자>20250101</종국일자><판시사항>국가는 기본권을 보장하여야 한다.</판시사항><결정요지>국가는 기본권을 보장하여야 한다.</결정요지><전문>【주 문】\n심판청구를 기각한다.\n【이 유】\n본문</전문></DetcService>").unwrap();
+        let detc_same = parse_doc_xml(detc_same_p.to_str().unwrap(), "detc").unwrap().unwrap();
+        let summary = detc_same.articles.iter().find(|a| a.code == Int::Small(3 * SEC)).expect("동일 텍스트여도 결정요지(3*SEC) 보존");
+        assert!(summary.paras[0].text.contains("기본권을 보장"));
+        assert!(!detc_same.articles.iter().any(|a| a.code == Int::Small(18 * SEC)), "동일 텍스트는 판시사항으로 중복 방출하지 않는다");
+
+        // (2) 다른 텍스트 — 판시사항(18)과 판결요지(2) 모두 보존
+        let diff_p = dir.join("prec_diff.xml");
+        std::fs::write(&diff_p, "<PrecService><판례정보일련번호>913</판례정보일련번호><사건번호>2024다913</사건번호><선고일자>20250101</선고일자><판시사항>「민법」 제618조 임대차의 종료 시 보증금 반환 의무</판시사항><판결요지>임대인은 보증금을 반환하여야 한다.</판결요지><판례내용>【주 문】\n상고를 기각한다.\n【이 유】\n본문</판례내용></PrecService>").unwrap();
+        let prec_diff = parse_doc_xml(diff_p.to_str().unwrap(), "prec").unwrap().unwrap();
+        assert!(prec_diff.articles.iter().any(|a| a.code == Int::Small(18 * SEC) && a.paras[0].text.contains("보증금 반환 의무")));
+        assert!(prec_diff.articles.iter().any(|a| a.code == Int::Small(2 * SEC) && a.paras[0].text.contains("보증금을 반환")));
+
+        // (3) 빈 판시사항 — 18*SEC 없이 판결요지(2*SEC)만 보존
+        let empty_pansi_p = dir.join("prec_empty_pansi.xml");
+        std::fs::write(&empty_pansi_p, "<PrecService><판례정보일련번호>914</판례정보일련번호><사건번호>2024다914</사건번호><선고일자>20250101</선고일자><판시사항>   </판시사항><판결요지>임대인은 보증금을 반환하여야 한다.</판결요지><판례내용>【주 문】\n상고를 기각한다.\n【이 유】\n본문</판례내용></PrecService>").unwrap();
+        let prec_empty_pansi = parse_doc_xml(empty_pansi_p.to_str().unwrap(), "prec").unwrap().unwrap();
+        assert!(!prec_empty_pansi.articles.iter().any(|a| a.code == Int::Small(18 * SEC)));
+        assert!(prec_empty_pansi.articles.iter().any(|a| a.code == Int::Small(2 * SEC) && a.paras[0].text.contains("보증금을 반환")));
+        assert!(!prec_empty_pansi.doc_stats.as_ref().unwrap().contains_key("skipped:판시사항"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_m2_pansi_plain_style_signature_and_emission_order_inv10() {
+        // #43 2/2 validNB-1 해소 (INV-10 양성/음성 대조):
+        // (1) 높임말·평서형 문체 차이만 있는 판시사항↔요지는 plain_style 정규화 서명으로
+        //     중복 제거되어 요지 섹션 코드([2, 1] / [3, 1])만 남는다 (M-A plain_style-off 차단).
+        // (2) 부분만 겹치는 서로 다른 본문은 중복 제거하지 않으며, 방출 순서가 반드시
+        //     판시사항(18) → 요지(2·3) → 주문(1) 순서를 지킨다 (M-B 방출 순서 역전 차단).
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_kdocs_m2pansi_order_style_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let codes_of = |law: &Law| -> Vec<Int> { law.articles.iter().map(|a| a.code.clone()).collect() };
+
+        // (1a) prec 문체 변형 동일 텍스트 -> [2*SEC, SEC]
+        let prec_style_p = dir.join("prec_style.xml");
+        std::fs::write(
+            &prec_style_p,
+            "<PrecService><판례정보일련번호>921</판례정보일련번호><사건번호>2024다921</사건번호><선고일자>20250101</선고일자><판시사항>임대인은 보증금을 반환하여야 합니다.</판시사항><판결요지>임대인은 보증금을 반환하여야 한다.</판결요지><판례내용>【주 문】\n상고를 기각한다.\n【이 유】\n본문</판례내용></PrecService>",
+        )
+        .unwrap();
+        let prec_style = parse_doc_xml(prec_style_p.to_str().unwrap(), "prec").unwrap().unwrap();
+        assert_eq!(codes_of(&prec_style), vec![Int::Small(2 * SEC), Int::Small(SEC)]);
+        assert_eq!(prec_style.articles[0].paras[0].text, "임대인은 보증금을 반환하여야 한다.");
+
+        // (1b) detc 문체 변형 동일 텍스트 -> [3*SEC, SEC]
+        let detc_style_p = dir.join("detc_style.xml");
+        std::fs::write(
+            &detc_style_p,
+            "<DetcService><헌재결정례일련번호>922</헌재결정례일련번호><사건번호>2024헌마922</사건번호><종국일자>20250101</종국일자><판시사항>국가는 기본권을 보장하여야 합니다.</판시사항><결정요지>국가는 기본권을 보장하여야 한다.</결정요지><전문>【주 문】\n심판청구를 기각한다.\n【이 유】\n본문</전문></DetcService>",
+        )
+        .unwrap();
+        let detc_style = parse_doc_xml(detc_style_p.to_str().unwrap(), "detc").unwrap().unwrap();
+        assert_eq!(codes_of(&detc_style), vec![Int::Small(3 * SEC), Int::Small(SEC)]);
+
+        // (2a) prec 부분 중첩 상이 텍스트 -> 방출 순서 [18*SEC, 2*SEC, SEC] + plain_style 정규화 확인
+        let prec_order_p = dir.join("prec_order.xml");
+        std::fs::write(
+            &prec_order_p,
+            "<PrecService><판례정보일련번호>923</판례정보일련번호><사건번호>2024다923</사건번호><선고일자>20250101</선고일자><판시사항>임대인은 보증금을 반환하여야 합니다.</판시사항><판결요지>임대인은 보증금을 반환하여야 하며 지체책임을 부담한다.</판결요지><판례내용>【주 문】\n상고를 기각한다.\n【이 유】\n본문</판례내용></PrecService>",
+        )
+        .unwrap();
+        let prec_order = parse_doc_xml(prec_order_p.to_str().unwrap(), "prec").unwrap().unwrap();
+        assert_eq!(
+            codes_of(&prec_order),
+            vec![Int::Small(18 * SEC), Int::Small(2 * SEC), Int::Small(SEC)]
+        );
+        assert_eq!(prec_order.articles[0].paras[0].text, "임대인은 보증금을 반환하여야 한다.");
+
+        // (2b) detc 부분 중첩 상이 텍스트 -> 방출 순서 [18*SEC, 3*SEC, SEC]
+        let detc_order_p = dir.join("detc_order.xml");
+        std::fs::write(
+            &detc_order_p,
+            "<DetcService><헌재결정례일련번호>924</헌재결정례일련번호><사건번호>2024헌마924</사건번호><종국일자>20250101</종국일자><판시사항>국가는 기본권을 보장하여야 합니다.</판시사항><결정요지>국가는 기본권을 보장하여야 하며 과잉금지원칙을 준수한다.</결정요지><전문>【주 문】\n심판청구를 기각한다.\n【이 유】\n본문</전문></DetcService>",
+        )
+        .unwrap();
+        let detc_order = parse_doc_xml(detc_order_p.to_str().unwrap(), "detc").unwrap().unwrap();
+        assert_eq!(
+            codes_of(&detc_order),
+            vec![Int::Small(18 * SEC), Int::Small(3 * SEC), Int::Small(SEC)]
+        );
+        assert_eq!(detc_order.articles[0].paras[0].text, "국가는 기본권을 보장하여야 한다.");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
