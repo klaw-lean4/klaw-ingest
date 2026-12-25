@@ -2986,6 +2986,10 @@ fn main() {
 }
 
 #[cfg(test)]
+#[path = "../../buildsig.rs"]
+mod buildsig_audit_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3841,5 +3845,230 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    use super::buildsig_audit_test;
+
+    #[test]
+    fn inv10_audit_cache_sig_env_and_sibling_klaw_xml_closure() {
+        let env_h = env!("KLAW_AUDIT_CODE_SEM_HASH");
+        assert!(env_h.starts_with("KLW_CODE_") && env_h.len() == "KLW_CODE_".len() + 32);
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut live_reruns = Vec::new();
+        let computed = buildsig_audit_test::compute_crate_code_sem_hash_emit(&manifest, |p| {
+            live_reruns.push(p.to_path_buf());
+        });
+        assert_eq!(env_h, computed, "KLAW_AUDIT_CODE_SEM_HASH must match buildsig computation");
+        assert!(
+            live_reruns.iter().any(|p| p.ends_with("Cargo.lock")),
+            "klaw-audit must emit rerun-if-changed for root Cargo.lock"
+        );
+        assert!(
+            live_reruns.iter().any(|p| p.ends_with("klaw-xml/src/lib.rs")),
+            "klaw-audit must emit rerun-if-changed for sibling path dep klaw-xml/src/lib.rs"
+        );
+
+        // 임시 미니 워크스페이스에서 형제 로컬 경로 의존성(klaw-xml) 프로덕션/주석/바이너리 글루 대조
+        let ws = std::env::temp_dir().join(format!("klaw_audit_sib_closure_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let xml_dir = ws.join("crates/klaw-xml");
+        let aud_dir = ws.join("crates/klaw-audit");
+        std::fs::create_dir_all(xml_dir.join("src")).unwrap();
+        std::fs::create_dir_all(aud_dir.join("src")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\nklaw-xml = { path = \"crates/klaw-xml\" }\n",
+        ).unwrap();
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            "version = 4\n[[package]]\nname = \"klaw-audit\"\nversion = \"0.1.0\"\ndependencies = [\"klaw-xml\"]\n[[package]]\nname = \"klaw-xml\"\nversion = \"0.1.0\"\n",
+        ).unwrap();
+        std::fs::write(xml_dir.join("Cargo.toml"), "[package]\nname = \"klaw-xml\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(xml_dir.join("src/lib.rs"), "pub fn xml_nesting_depth(_s: &str) -> usize { 1 }\n").unwrap();
+        std::fs::write(xml_dir.join("src/main.rs"), "fn main() { println!(\"cli v1\"); }\n").unwrap();
+        std::fs::write(
+            aud_dir.join("Cargo.toml"),
+            "[package]\nname = \"klaw-audit\"\nversion = \"0.1.0\"\n[dependencies]\nklaw-xml.workspace = true\n",
+        ).unwrap();
+        std::fs::write(aud_dir.join("src/main.rs"), "fn main() { let _ = 1; }\n").unwrap();
+
+        let h0 = buildsig_audit_test::compute_crate_code_sem_hash(&aud_dir);
+        // 음성 1: klaw-xml/src/lib.rs 주석 및 #[cfg(test)] 변경 -> klaw-audit 해시 불변
+        std::fs::write(
+            xml_dir.join("src/lib.rs"),
+            "// comment\n#[cfg(test)] fn t() { assert_eq!(1, 1); }\npub fn xml_nesting_depth(_s: &str) -> usize { 1 }\n",
+        ).unwrap();
+        assert_eq!(h0, buildsig_audit_test::compute_crate_code_sem_hash(&aud_dir));
+        // 음성 2: klaw-xml/src/main.rs (CLI 바이너리 전용) 변경 -> klaw-audit 해시 불변
+        std::fs::write(xml_dir.join("src/main.rs"), "fn main() { println!(\"cli v2\"); }\n").unwrap();
+        assert_eq!(h0, buildsig_audit_test::compute_crate_code_sem_hash(&aud_dir));
+        // 양성: klaw-xml/src/lib.rs 프로덕션 로직 변경 -> klaw-audit 해시 즉시 회전
+        std::fs::write(xml_dir.join("src/lib.rs"), "pub fn xml_nesting_depth(_s: &str) -> usize { 2 }\n").unwrap();
+        assert_ne!(h0, buildsig_audit_test::compute_crate_code_sem_hash(&aud_dir));
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn inv10_audit_wrapper_stdout_rerun_if_changed_m3b() {
+        if std::env::var_os("KLAW_AUDIT_WRAPPER_STDOUT_CHILD").is_some() {
+            let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let h = buildsig_audit_test::compute_crate_code_sem_hash(&manifest);
+            println!("KLAW_AUDIT_WRAPPER_CHILD_HASH={h}");
+            return;
+        }
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::inv10_audit_wrapper_stdout_rerun_if_changed_m3b",
+                "--nocapture",
+            ])
+            .env("KLAW_AUDIT_WRAPPER_STDOUT_CHILD", "1")
+            .output()
+            .expect("spawn child test process");
+        assert!(
+            out.status.success(),
+            "child wrapper probe failed: status={:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("KLAW_AUDIT_WRAPPER_CHILD_HASH=KLW_CODE_"),
+            "child did not run wrapper: {stdout}"
+        );
+        let rerun_lines: Vec<&str> = stdout
+            .lines()
+            .filter(|l| l.starts_with("cargo:rerun-if-changed="))
+            .collect();
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let ws_root = manifest.parent().unwrap().parent().unwrap().to_path_buf();
+        let expected_lock =
+            format!("cargo:rerun-if-changed={}", ws_root.join("Cargo.lock").display());
+        assert!(
+            rerun_lines.iter().any(|l| *l == expected_lock),
+            "wrapper stdout missing root Cargo.lock rerun line: {rerun_lines:?}"
+        );
+        let expected_dep = format!(
+            "cargo:rerun-if-changed={}",
+            ws_root.join("crates/klaw-xml/src/lib.rs").display()
+        );
+        assert!(
+            rerun_lines.iter().any(|l| *l == expected_dep),
+            "wrapper stdout missing sibling klaw-xml/src/lib.rs rerun line: {rerun_lines:?}"
+        );
+        assert!(
+            rerun_lines.len() >= 5,
+            "expected full rerun instruction set on wrapper stdout, got: {rerun_lines:?}"
+        );
+    }
+
+    #[test]
+    fn inv10_audit_blk5_five_path_dep_forms_closure_controls() {
+        let ws = std::env::temp_dir().join(format!("klaw_audit_blk5_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let aud = ws.join("crates/aud");
+        let d_comma = ws.join("crates/dep,comma");
+        let d_patch = ws.join("crates/dep_patch");
+        let d_dot = ws.join("crates/dep_dot");
+        let d_wsdot = ws.join("crates/dep_wsdot");
+        let d_devname = ws.join("crates/dep_devname");
+        let d_unused = ws.join("crates/dep_unused");
+
+        for (dir, pkg_name) in [
+            (&aud, "aud"),
+            (&d_comma, "dep_comma"),
+            (&d_patch, "dep_patch"),
+            (&d_dot, "dep_dot"),
+            (&d_wsdot, "dep_wsdot"),
+            (&d_devname, "dev-dependencies"),
+            (&d_unused, "dep_unused"),
+        ] {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\n"),
+            )
+            .unwrap();
+            std::fs::write(dir.join("src/lib.rs"), "pub fn v() -> u8 { 1 }\n").unwrap();
+        }
+
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            concat!(
+                "[workspace]\n",
+                "members = [\"crates/aud\"]\n",
+                "exclude = [\"crates/dep,comma\", \"crates/dep_patch\", \"crates/dep_dot\", \"crates/dep_wsdot\", \"crates/dep_devname\", \"crates/dep_unused\"]\n",
+                "dependencies.dep_wsdot.path = \"crates/dep_wsdot\"\n",
+                "[patch.crates-io]\n",
+                "dep_patch = { path = \"crates/dep_patch\" }\n",
+                "dep_unused = { path = \"crates/dep_unused\" }\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            concat!(
+                "version = 4\n",
+                "[[package]]\nname = \"aud\"\nversion = \"0.1.0\"\n",
+                "dependencies = [\"dep_comma\", \"dep_patch\", \"dep_dot\", \"dep_wsdot\", \"dev-dependencies\"]\n",
+                "[[package]]\nname = \"dep_comma\"\nversion = \"0.1.0\"\n",
+                "[[package]]\nname = \"dep_patch\"\nversion = \"0.1.0\"\n",
+                "[[package]]\nname = \"dep_dot\"\nversion = \"0.1.0\"\n",
+                "[[package]]\nname = \"dep_wsdot\"\nversion = \"0.1.0\"\n",
+                "[[package]]\nname = \"dev-dependencies\"\nversion = \"0.1.0\"\n",
+                "[[package]]\nname = \"dep_unused\"\nversion = \"0.1.0\"\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            aud.join("Cargo.toml"),
+            concat!(
+                "dependencies.dep_dot.path = \"../dep_dot\"\n",
+                "dependencies.dep_comma = { features = [\"a,b\"], path = \"../dep,comma\" }\n",
+                "dependencies.dep_patch = \"0.1.0\"\n",
+                "dependencies.dep_wsdot.workspace = true\n",
+                "[package]\nname = \"aud\"\nversion = \"0.1.0\"\n",
+                "[dependencies.dev-dependencies]\npath = \"../dep_devname\"\n",
+            ),
+        )
+        .unwrap();
+
+        let h0 = buildsig_audit_test::compute_crate_code_sem_hash(&aud);
+
+        // 미사용 patch 변경은 불변
+        std::fs::write(d_unused.join("src/lib.rs"), "pub fn v() -> u8 { 55 }\n").unwrap();
+        assert_eq!(h0, buildsig_audit_test::compute_crate_code_sem_hash(&aud));
+
+        // 5형태 각각 주석만 변경 시 불변, 프로덕션 변경 시 회전 후 원복 일치
+        for (label, dir) in [
+            ("comma_path", &d_comma),
+            ("patch_crates_io", &d_patch),
+            ("dotted_dep_path", &d_dot),
+            ("workspace_dotted", &d_wsdot),
+            ("dep_named_dev_dependencies", &d_devname),
+        ] {
+            std::fs::write(dir.join("src/lib.rs"), "// c\npub fn v() -> u8 { 1 }\n").unwrap();
+            assert_eq!(
+                h0,
+                buildsig_audit_test::compute_crate_code_sem_hash(&aud),
+                "{label}: comment edit must not rotate"
+            );
+            std::fs::write(dir.join("src/lib.rs"), "pub fn v() -> u8 { 8 }\n").unwrap();
+            assert_ne!(
+                h0,
+                buildsig_audit_test::compute_crate_code_sem_hash(&aud),
+                "{label}: source edit must rotate"
+            );
+            std::fs::write(dir.join("src/lib.rs"), "pub fn v() -> u8 { 1 }\n").unwrap();
+            assert_eq!(
+                h0,
+                buildsig_audit_test::compute_crate_code_sem_hash(&aud),
+                "{label}: restore must match baseline"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }
