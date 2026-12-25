@@ -3442,7 +3442,32 @@ mod tests {
         .unwrap();
         let old_pos = parse_doc_xml(old_pos_p.to_str().unwrap(), "prec").unwrap().unwrap();
         assert_eq!(old_pos.old_version, Some(true));
-        assert!(!rx().old_ver.is_match("사업자는 구 건물 철거\n건축법 제3조를 준수한다."));
+        // re_old_ver 6개 대안(alt1~alt6) 전수 개행 경계 음성 대조 + 블록 경계 end-to-end 검증
+        for neg_nl in [
+            "제1구\n「건축법」 제3조를 준수한다.",            // alt1: 구[ \t]*[「｢]
+            "제1구\n(舊) 표기 정리",                           // alt2: 구[ \t]*\(舊\)
+            "구 (舊)\n건축법 제3조를 준수한다.",               // alt1/alt2: \(舊\)[ \t]*
+            "별표 (구)\n건축법 제3조를 준수한다.",             // alt3: \(구\)[ \t]*
+            "별표 (구) 「\n건축법」 제3조를 준수한다.",        // alt1/alt3: [「｢][ \t]*
+            "제1구\n건축법은 현행 기준이다.",                  // alt4: 구[ \t]+...법[은...]
+            "사업자는 구 건물 철거\n건축법 제3조를 준수한다.", // alt5: 구[ \t]+[... \t]{1,40}?
+            "제1구\n소송촉진 등에 관한 특례법 제3조",          // alt5: 구[ \t]+ 선두 개행
+            "제1구\n법 제3조를 준수한다.",                     // alt6: 구[ \t]*법 제N조
+            "제1구\n시행령 제3조를 준수한다.",                 // alt6: 구[ \t]*시행령 제N조
+        ] {
+            assert!(
+                !rx().old_ver.is_match(neg_nl),
+                "개행 경계 거짓 양성 발생: {neg_nl:?}"
+            );
+        }
+        let old_neg_nl_p = dir.join("prec_old_neg_nl.xml");
+        std::fs::write(
+            &old_neg_nl_p,
+            "<PrecService><판례정보일련번호>1909</판례정보일련번호><사건번호>2025다1909</사건번호><선고일자>20250309</선고일자><판결요지>[1] 사업 구역은 제1구\n[2] 「건축법」 제11조에 따른 현행 허가 대상이다.</판결요지><참조조문>제1구\n건축법 제11조, 시행령 제3조</참조조문></PrecService>",
+        )
+        .unwrap();
+        let old_neg_nl = parse_doc_xml(old_neg_nl_p.to_str().unwrap(), "prec").unwrap().unwrap();
+        assert_eq!(old_neg_nl.old_version, Some(false));
         assert!(rx().old_ver.is_match("구 「소송촉진 등에 관한 특례법」 제3조"));
 
         let _ = std::fs::remove_dir_all(&dir);
