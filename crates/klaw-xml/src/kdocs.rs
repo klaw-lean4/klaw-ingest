@@ -1167,7 +1167,6 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
     let mut arts: Vec<Art> = Vec::new();
     let mut st: BTreeMap<String, i64> = BTreeMap::new();
     let mut seen_texts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut emitted_jumun = false;
 
     for &(tags, sec_name) in spec.secs {
         let mut chosen_blks = Vec::new();
@@ -1195,25 +1194,20 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
                 }
             } else {
                 seen_texts.insert(sig, arts.len());
-                if sec_name == "주문" {
-                    emitted_jumun = true;
-                }
                 arts.push(make_section(sec_name, chosen_blks, 0, String::new(), false));
             }
         }
     }
     if let Some(whole_tag) = spec.whole {
-        if !emitted_jumun {
-            let full = plain(&tag_text_joined(root, whole_tag));
-            let j = jumun(&full);
-            if !j.is_empty() {
-                let jblks = clean_case_blocks(kind, spec.decc_clean, blocks(&j));
-                if !jblks.is_empty() {
-                    arts.push(make_section("주문", jblks, 0, String::new(), false));
-                }
-            } else if !full.trim().is_empty() {
-                *st.entry("noOrder".to_string()).or_insert(0) += 1;
+        let full = plain(&tag_text_joined(root, whole_tag));
+        let j = jumun(&full);
+        if !j.is_empty() {
+            let jblks = clean_case_blocks(kind, spec.decc_clean, blocks(&j));
+            if !jblks.is_empty() {
+                arts.push(make_section("주문", jblks, 0, String::new(), false));
             }
+        } else if !full.trim().is_empty() {
+            *st.entry("noOrder".to_string()).or_insert(0) += 1;
         }
     }
     for &tag in spec.skip {
