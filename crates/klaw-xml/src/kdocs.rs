@@ -248,6 +248,7 @@ fn sec_code(name: &str) -> i64 {
         "용어정의" => 15,
         "용어연계" => 16,
         "목록" => 17,
+        "판시사항" => 18,
         _ => 8,
     }
 }
@@ -271,6 +272,7 @@ pub(crate) fn sec_name_of(code_idx: i64) -> &'static str {
         15 => "용어정의",
         16 => "용어연계",
         17 => "목록",
+        18 => "판시사항",
         _ => "부록",
     }
 }
@@ -323,9 +325,9 @@ fn case_spec(kind: &str) -> Option<CaseSpec> {
             no_tags: &["사건번호"],
             date_tags: &["종국일자"],
             org_tag: None,
-            secs: &[(&["결정요지"], "결정요지")],
+            secs: &[(&["판시사항"], "판시사항"), (&["결정요지"], "결정요지")],
             whole: Some("전문"),
-            skip: &["판시사항", "전문", "심판대상조문"],
+            skip: &["전문", "심판대상조문"],
             extra: &["참조조문", "심판대상조문"],
             decc_clean: false,
         }),
@@ -334,9 +336,9 @@ fn case_spec(kind: &str) -> Option<CaseSpec> {
             no_tags: &["사건번호"],
             date_tags: &["선고일자"],
             org_tag: None,
-            secs: &[(&["판결요지"], "판결요지")],
+            secs: &[(&["판시사항"], "판시사항"), (&["판결요지"], "판결요지")],
             whole: Some("판례내용"),
-            skip: &["판시사항", "판례내용"],
+            skip: &["판례내용"],
             extra: &["참조조문"],
             decc_clean: false,
         }),
@@ -2632,6 +2634,35 @@ mod tests {
         assert_eq!(plain_style("해당하는 것입니다."), "해당하는 것이다.");
         assert_eq!(plain_style("포함됩니다."), "포함된다.");
         assert_eq!(plain_style("인정할 수는 없다."), "인정할 수 없다.");
+    }
+
+
+    #[test]
+    fn test_m2_pansi_section_preserved_prec_detc() {
+        // M2 첫 조각 (ingest#3): 판시사항을 skip 통계로 버리지 않고
+        // 구조화 섹션(sec 18)으로 보존한다. Positive: prec·detc 모두.
+        let dir = std::env::temp_dir().join(format!("klaw_kdocs_m2pansi_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let prec_p = dir.join("prec.xml");
+        std::fs::write(&prec_p, "<PrecService><판례정보일련번호>901</판례정보일련번호><사건번호>2024다901</사건번호><선고일자>20250101</선고일자><판시사항>「민법」 제618조 임대차의 종료 시 보증금 반환 의무</판시사항><판결요지>임대인은 보증금을 반환하여야 한다.</판결요지><판례내용>【주 문】\n상고를 기각한다.\n【이 유】\n본문</판례내용></PrecService>").unwrap();
+        let prec = parse_doc_xml(prec_p.to_str().unwrap(), "prec").unwrap().unwrap();
+        let pansi = prec.articles.iter().find(|a| a.code == Int::Small(18 * SEC)).expect("판시사항 섹션");
+        assert!(pansi.paras[0].text.contains("보증금 반환 의무"));
+        assert!(!prec.doc_stats.as_ref().unwrap().contains_key("skipped:판시사항"));
+        assert!(prec.articles.iter().any(|a| a.code == Int::Small(2 * SEC)));
+        assert!(prec.articles.iter().any(|a| a.code == Int::Small(SEC)));
+        let detc_p = dir.join("detc.xml");
+        std::fs::write(&detc_p, "<DetcService><헌재결정례일련번호>902</헌재결정례일련번호><사건번호>2024헌마902</사건번호><종국일자>20250101</종국일자><판시사항>기본권 제한의 비례원칙 위반 여부</판시사항><결정요지>국가는 기본권을 보장하여야 한다.</결정요지><전문>【주 문】\n심판청구를 기각한다.\n【이 유】\n본문</전문></DetcService>").unwrap();
+        let detc = parse_doc_xml(detc_p.to_str().unwrap(), "detc").unwrap().unwrap();
+        assert!(detc.articles.iter().any(|a| a.code == Int::Small(18 * SEC) && a.paras[0].text.contains("비례원칙")));
+        // Negative: 빈 판시사항·빈 판결요지는 섹션을 만들지 않고 주문만으로 살아남는다.
+        let empty_p = dir.join("prec_empty.xml");
+        std::fs::write(&empty_p, "<PrecService><판례정보일련번호>903</판례정보일련번호><사건번호>2024다903</사건번호><선고일자>20250101</선고일자><판시사항></판시사항><판결요지></판결요지><판례내용>【주 문】\n상고를 기각한다.\n【이 유】\n본문</판례내용></PrecService>").unwrap();
+        let empty = parse_doc_xml(empty_p.to_str().unwrap(), "prec").unwrap().unwrap();
+        assert!(!empty.articles.iter().any(|a| a.code == Int::Small(18 * SEC)));
+        assert!(!empty.articles.iter().any(|a| a.code == Int::Small(2 * SEC)));
+        assert!(empty.articles.iter().any(|a| a.code == Int::Small(SEC)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
