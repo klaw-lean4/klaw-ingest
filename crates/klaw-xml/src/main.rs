@@ -1688,6 +1688,105 @@ pub fn prod_logic() -> u8 { 2 }
     }
 
     #[test]
+    fn inv10_lock_closure_modifier_mismatch_name_fallback_controls() {
+        // 수식어(버전·소스)가 어떤 엔트리와도 맞지 않는 의존 지정자는 과소 무효화 대신 같은 이름
+        // 후보 전체로 폴백한다(INV-10 양성). 수식어가 일치하면 그 엔트리만 포함하고 다른 동명
+        // 버전은 제외한다(INV-10 음성).
+        let src_reg = "registry+https://github.com/rust-lang/crates.io-index";
+        let lock_mismatch = "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\n \"foo 9.9.9\",\n]\n\n[[package]]\nname = \"foo\"\nversion = \"1.0.0\"\nchecksum = \"aaa\"\ndependencies = [\n \"bar\",\n]\n\n[[package]]\nname = \"foo\"\nversion = \"2.0.0\"\nchecksum = \"bbb\"\ndependencies = [\n \"baz\",\n]\n\n[[package]]\nname = \"bar\"\nversion = \"0.1.0\"\nchecksum = \"ccc\"\n\n[[package]]\nname = \"baz\"\nversion = \"0.1.0\"\nchecksum = \"ddd\"\n";
+        let c_mismatch = buildsig::extract_crate_lock_closure(lock_mismatch, "demo");
+        assert!(
+            c_mismatch.lines().any(|l| l == "foo\t1.0.0\t\taaa\tbar"),
+            "version-mismatch fallback must include foo 1.0.0: {c_mismatch}"
+        );
+        assert!(
+            c_mismatch
+                .lines()
+                .any(|l| l == "foo\t2.0.0\t\tbbb\tbaz"),
+            "version-mismatch fallback must include all same-name candidates (foo 2.0.0): {c_mismatch}"
+        );
+        assert!(
+            c_mismatch.lines().any(|l| l == "bar\t0.1.0\t\tccc\t")
+                && c_mismatch.lines().any(|l| l == "baz\t0.1.0\t\tddd\t"),
+            "transitive deps of fallback candidates must enter closure: {c_mismatch}"
+        );
+
+        // 소스 수식어 불일치도 같은 이름 후보 전체로 폴백한다.
+        let dep_src_mismatch = format!("\"foo 1.0.0 ({src_reg})\"");
+        let lock_src_mismatch = lock_mismatch.replace("\"foo 9.9.9\"", &dep_src_mismatch);
+        let c_src_mismatch = buildsig::extract_crate_lock_closure(&lock_src_mismatch, "demo");
+        assert!(
+            c_src_mismatch
+                .lines()
+                .any(|l| l == "foo\t1.0.0\t\taaa\tbar")
+                && c_src_mismatch
+                    .lines()
+                    .any(|l| l == "foo\t2.0.0\t\tbbb\tbaz"),
+            "source-mismatch fallback must include all same-name candidates: {c_src_mismatch}"
+        );
+
+        // 음성 대조: 수식어가 일치하면 그 엔트리만 포함하고 다른 동명 버전은 제외한다.
+        let lock_matched = lock_mismatch.replace("\"foo 9.9.9\"", "\"foo 1.0.0\"");
+        let c_matched = buildsig::extract_crate_lock_closure(&lock_matched, "demo");
+        assert!(
+            c_matched.lines().any(|l| l == "foo\t1.0.0\t\taaa\tbar")
+                && c_matched.lines().any(|l| l == "bar\t0.1.0\t\tccc\t"),
+            "matched modifier must include foo 1.0.0 and bar: {c_matched}"
+        );
+        assert!(
+            !c_matched.lines().any(|l| l.starts_with("foo\t2.0.0\t"))
+                && !c_matched.lines().any(|l| l.starts_with("baz\t0.1.0\t")),
+            "matched modifier must exclude foo 2.0.0 and its dep baz: {c_matched}"
+        );
+
+        // compute 경로 양성/음성 대조: 폴백으로 포함된 동명 후보의 체크섬 변경은 해시를 회전하고,
+        // 수식어가 일치해 제외된 동명 후보의 변경은 해시를 흔들지 않는다.
+        let ws = std::env::temp_dir().join(format!("klaw_xml_lockfallback_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let cdir = ws.join("crates/demo");
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        std::fs::write(cdir.join("src/lib.rs"), "pub fn f() -> u8 { 1 }\n").unwrap();
+        std::fs::write(
+            cdir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+
+        std::fs::write(ws.join("Cargo.lock"), lock_mismatch).unwrap();
+        let h_mismatch = buildsig::compute_crate_code_sem_hash(&cdir);
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            lock_mismatch.replace("checksum = \"bbb\"", "checksum = \"bbb2\""),
+        )
+        .unwrap();
+        assert_ne!(
+            h_mismatch,
+            buildsig::compute_crate_code_sem_hash(&cdir),
+            "fallback-included same-name candidate checksum change must rotate code_sem_hash"
+        );
+
+        std::fs::write(ws.join("Cargo.lock"), &lock_matched).unwrap();
+        let h_matched = buildsig::compute_crate_code_sem_hash(&cdir);
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            lock_matched.replace("checksum = \"bbb\"", "checksum = \"bbb2\""),
+        )
+        .unwrap();
+        assert_eq!(
+            h_matched,
+            buildsig::compute_crate_code_sem_hash(&cdir),
+            "excluded same-name candidate change must not rotate code_sem_hash when modifier matches"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
     fn inv10_alias_same_name_path_deps_closure_controls() {
         // cue #13235 반례: 같은 package `dep` 의 0.1.0/0.2.0 별칭 path deps.
         // `dep01 = { package = "dep", path = ... }` 와 `dep02 = ...` 가 둘 다 추적되어야 한다.

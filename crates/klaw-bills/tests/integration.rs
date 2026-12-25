@@ -14,7 +14,7 @@ use klaw_bills::patcher::{
 use klaw_spec::bill_patch::{LegislativePatch, PartialAmendOp};
 use klaw_spec::{CalendarDate, Conservation, CorpusKind, DocUid, UnitCoord};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -26,23 +26,41 @@ fn fixture_path(name: &str) -> PathBuf {
 
 /// 같은 패키지의 `klaw-bills` 실행 파일 경로. 일부 cargo 환경은 `CARGO_BIN_EXE_klaw-bills`를
 /// 컴파일 시점 `env!`로 주지 않으므로(단독 `--test` 빌드 등), 실행 시점 환경변수를 먼저
-/// 보고 없으면 target 디렉터리에서 찾는다 (`klaw-fetch` 시험과 동일 패턴).
+/// 보고 없으면 target 프로필 디렉터리에서만 찾는다 (`klaw-fetch` 시험과 동일 패턴).
 fn bin_path() -> PathBuf {
     if let Ok(p) = std::env::var("CARGO_BIN_EXE_klaw-bills") {
         return PathBuf::from(p);
     }
-    // 시험 바이너리 위치는 cargo 버전에 따라 target/debug/deps/ 또는
-    // target/debug/build/<pkg>/<hash>/out/ 로 달라지므로, 조상 디렉터리를
-    // 거슬러 올라가며 같은 프로필 디렉터리의 실행 파일을 찾는다.
+    // 시험 바이너리 위치는 cargo 버전에 따라 target/debug/build/<pkg>/<hash>/out/ 또는
+    // target/debug/deps/ 로 달라지므로, 거기서 프로필 디렉터리(target/debug)를 도출해
+    // 그 디렉터리의 실행 파일만 찾는다. 조상 디렉터리로는 올라가지 않는다.
     let exe = std::env::current_exe().expect("current_exe");
     let file = format!("klaw-bills{}", std::env::consts::EXE_SUFFIX);
-    for dir in exe.ancestors().skip(1) {
-        let candidate = dir.join(&file);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    panic!("klaw-bills binary not found above {}", exe.display());
+    find_bin_in_profile_dir(&exe, &file).unwrap_or_else(|| {
+        panic!(
+            "klaw-bills binary not found in profile dir of {}",
+            exe.display()
+        )
+    })
+}
+
+/// 시험 바이너리 경로(`<profile>/deps/<test>` 또는 `<profile>/build/<pkg>/<hash>/out/<test>`)에서
+/// 프로필 디렉터리(`<profile>`)를 도출하고 그 디렉터리의 실행 파일만 후보로 삼는다.
+/// 상위(조상) 디렉터리는 보지 않으므로, 실제 바이너리가 없을 때 조상의 동명 decoy 파일을
+/// 실행하는 일이 없다.
+fn find_bin_in_profile_dir(exe: &Path, file: &str) -> Option<PathBuf> {
+    let profile_dir = exe
+        .ancestors()
+        .skip(1)
+        .find(|anc| {
+            matches!(
+                anc.file_name().and_then(|n| n.to_str()),
+                Some("deps" | "build")
+            )
+        })
+        .and_then(|anc| anc.parent())?;
+    let candidate = profile_dir.join(file);
+    candidate.is_file().then_some(candidate)
 }
 
 fn sample_doc() -> DocUid {
@@ -1358,4 +1376,47 @@ fn effective_date_resumes_main_clause_after_comma_joined_leading_proviso() {
         cross_neg[0].effective_date,
         CalendarDate::new(2026, 11, 1).unwrap()
     );
+}
+
+#[test]
+fn bin_path_profile_dir_lookup_ignores_ancestor_decoy() {
+    let ws = std::env::temp_dir().join(format!("klaw_bills_binpath_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    let deps = ws.join("target/debug/deps");
+    std::fs::create_dir_all(&deps).unwrap();
+    let fake_exe = deps.join(format!("integration-{}", std::process::id()));
+    std::fs::write(&fake_exe, b"").unwrap();
+    let file = format!("klaw-bills{}", std::env::consts::EXE_SUFFIX);
+
+    // 음성 대조: 프로필 디렉터리(target/debug)에 실제 바이너리가 없고 조상 디렉터리(target)에
+    // 동명 decoy 파일이 있어도 후보로 채택하지 않는다(상위 조상 탐색 금지).
+    let decoy = ws.join("target").join(&file);
+    std::fs::write(&decoy, b"decoy").unwrap();
+    assert_eq!(
+        find_bin_in_profile_dir(&fake_exe, &file),
+        None,
+        "ancestor decoy must not be selected: {}",
+        decoy.display()
+    );
+
+    // 양성 대조: 프로필 디렉터리에 실제 바이너리가 있으면 그 경로를 선택한다.
+    let real = ws.join("target/debug").join(&file);
+    std::fs::write(&real, b"bin").unwrap();
+    assert_eq!(
+        find_bin_in_profile_dir(&fake_exe, &file),
+        Some(real.clone())
+    );
+
+    // cargo 가 target/debug/build/<pkg>/<hash>/out/ 에 시험 바이너리를 두는 경우에도 같다:
+    // 프로필 디렉터리(target/debug)만 보고 조상(target)의 decoy 는 보지 않는다.
+    let out = ws.join("target/debug/build/klaw-bills/abc/out");
+    std::fs::create_dir_all(&out).unwrap();
+    let fake_exe2 = out.join(format!("integration-{}", std::process::id()));
+    std::fs::write(&fake_exe2, b"").unwrap();
+    std::fs::remove_file(&real).unwrap();
+    assert_eq!(find_bin_in_profile_dir(&fake_exe2, &file), None);
+    std::fs::write(&real, b"bin").unwrap();
+    assert_eq!(find_bin_in_profile_dir(&fake_exe2, &file), Some(real));
+
+    let _ = std::fs::remove_dir_all(&ws);
 }
