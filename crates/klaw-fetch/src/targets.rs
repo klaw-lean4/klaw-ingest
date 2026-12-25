@@ -1073,6 +1073,10 @@ pub const TARGETS: &[TargetSpec] = &[
     ),
 ];
 
+/// Targets deferred from the default (`--targets` unspecified) fetch set.
+/// Their recipes stay in `TARGETS` so an explicit `--targets` run can still collect them.
+pub const DEFERRED_TARGETS: &[&str] = &["eflaw_current", "eflaw_upcoming", "lstrmRltJo"];
+
 pub fn find_target(name: &str) -> Option<&'static TargetSpec> {
     TARGETS.iter().find(|t| t.dir_name == name)
 }
@@ -1081,6 +1085,24 @@ pub fn find_target(name: &str) -> Option<&'static TargetSpec> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn deferred_targets_keep_recipes_and_registry_invariants() {
+        assert_eq!(
+            DEFERRED_TARGETS,
+            &["eflaw_current", "eflaw_upcoming", "lstrmRltJo"]
+        );
+        for name in DEFERRED_TARGETS {
+            let target = find_target(name).unwrap_or_else(|| panic!("missing recipe for {name}"));
+            assert!(TARGETS.iter().any(|t| t.dir_name == target.dir_name));
+        }
+        assert!(!DEFERRED_TARGETS.contains(&"elaw"));
+        assert_eq!(TARGETS.len(), 93, "deferred targets stay in TARGETS");
+        let ex = TARGETS.iter().filter(|t| t.tier == Tier::Existing).count();
+        let core = TARGETS.iter().filter(|t| t.tier == Tier::Core).count();
+        let bulk = TARGETS.iter().filter(|t| t.tier == Tier::Bulk).count();
+        assert_eq!((ex, core, bulk), (9, 78, 6));
+    }
 
     #[test]
     fn registry_has_93_unique_targets_and_valid_deps() {
