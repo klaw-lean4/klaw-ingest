@@ -101,6 +101,8 @@ KLAW_OC=<인증키> bash scripts/fetch/fetch_all_rs.sh --tier core snap/$(date +
 
 기존 스냅샷 디렉터리 구조(`status.json`, `list/`, `body/`, `catalog.jsonl`, `manifest.jsonl`, `unavailable.jsonl`, `failed.jsonl`)를 그대로 유지합니다.
 
+> 다음 적재로 미룬 `eflaw_current`, `eflaw_upcoming`, `lstrmRltJo` 3종은 `--targets`를 지정하지 않은 기본 수집에서 제외됩니다. 레시피는 남아 있으므로 `--targets eflaw_upcoming`처럼 명시하면 그대로 수집합니다.
+
 ## 릴리스의 입력과 맞춰 보기
 
 릴리스마다 그 결과를 만든 스냅샷의 목록이 있습니다. 요약은 저장소 `data/snapshots/<날짜>.json`과 릴리스 자산 `snapshot-<날짜>.json`, 파일별 목록은 릴리스 자산 `snapshot-files-<날짜>.jsonl.gz`입니다.
