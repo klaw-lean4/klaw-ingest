@@ -1787,10 +1787,22 @@ mod tests {
         assert_eq!(format_art_code(&Int::Small(9_900_000_000)), "제9900000조");
         assert_eq!(format_art_code(&Int::Small(19_000_000_000)), "제19000000조");
 
-        // 조약(trty) 부속서 번호가 100 이상(>= SEC)이어도 일반 섹션(1=주문)에 가로채이지 않는다.
+        // 조약(trty): 본문(< 1_000_000)은 조문 좌표를 유지하고, 부속서 번호가 100 이상(>= SEC)이어도 일반 섹션(1=주문)에 가로채이지 않는다.
+        assert_eq!(
+            format_art_code_for_doc(&Int::Small(999_000), Some("trty")),
+            "제999조"
+        );
+        assert_eq!(
+            format_art_code_for_doc(&Int::Small(1_001_000), Some("trty")),
+            "부속서1:제1조"
+        );
         assert_eq!(
             format_art_code_for_doc(&Int::Small(100_001_000), Some("trty")),
             "부속서100:제1조"
+        );
+        assert_eq!(
+            format_art_code_for_doc(&Int::Small(2_100_000_001), Some("prec")),
+            "제2100000조의1"
         );
 
         // 엔드투엔드 AST 방출·검증 대조: 진짜 부록(8*SEC)과 미매핑 21*SEC가 공존할 때 "부록#2" 충돌 없이 분리된다.
