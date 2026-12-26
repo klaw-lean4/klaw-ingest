@@ -1771,6 +1771,80 @@ mod tests {
             validate_body_xml(identity_only.as_bytes(), prec_spec, &item, "7001", false),
             XmlVerdict::ApiError(_)
         ));
+
+        // INV-10 공백 전용 음성 대조 (validNB-1): 추가된 9개 DOMAIN_TAGS 가 공백만(ASCII/유니코드 공백
+        // Text, CData, GeneralRef 문자 참조, 빈 태그, 자가 종료, 중첩 공백 자식) 담은 경우 비공백 도메인
+        // 본문으로 오인하지 않고 ApiError 로 거부해야 하며, 비공백 CData/GeneralRef/중첩 본문은 수용해야 한다.
+        for tag in [
+            "이유",
+            "요지",
+            "개요",
+            "시정권고사항",
+            "쟁점",
+            "판단요지",
+            "주문요지",
+            "판정사항",
+            "내용",
+        ] {
+            for (case_label, fragment) in [
+                ("ascii_ws_text", format!("<{tag}> \n\t\r </{tag}>")),
+                (
+                    "unicode_ws_text",
+                    format!("<{tag}>\u{3000}\u{00A0} </{tag}>"),
+                ),
+                (
+                    "ws_cdata",
+                    format!("<{tag}><![CDATA[  \n\t\r\u{3000} ]]></{tag}>"),
+                ),
+                (
+                    "ws_general_ref",
+                    format!("<{tag}>&#32;&#10;&#9;&#x0D;&#x3000;</{tag}>"),
+                ),
+                ("empty_pair", format!("<{tag}></{tag}>")),
+                ("self_closing", format!("<{tag}/>")),
+                (
+                    "nested_ws_children",
+                    format!(
+                        "<{tag}><p> \n\t </p><p><![CDATA[  \t ]]></p><p>&#32;&#x09;</p></{tag}>"
+                    ),
+                ),
+            ] {
+                let body = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례일련번호>7001</판례일련번호>{fragment}</PrecService>"#
+                );
+                let verdict = validate_body_xml(body.as_bytes(), prec_spec, &item, "7001", false);
+                match &verdict {
+                    XmlVerdict::ApiError(msg) => assert!(
+                        msg.contains("without non-empty domain content elements"),
+                        "<{tag}> ({case_label}) 예상 외 ApiError 메시지: {msg}"
+                    ),
+                    other => panic!(
+                        "<{tag}> ({case_label}) 공백 전용 섹션은 ApiError 여야 함: {other:?}"
+                    ),
+                }
+            }
+
+            for (pos_label, pos_fragment) in [
+                (
+                    "non_ws_cdata",
+                    format!("<{tag}><![CDATA[ 비공백 CDATA 도메인 본문 ]]></{tag}>"),
+                ),
+                ("non_ws_general_ref", format!("<{tag}>&#xAC00;</{tag}>")),
+                (
+                    "non_ws_nested",
+                    format!("<{tag}><p> 비공백 중첩 본문 </p></{tag}>"),
+                ),
+            ] {
+                let body = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례일련번호>7001</판례일련번호>{pos_fragment}</PrecService>"#
+                );
+                assert_eq!(
+                    validate_body_xml(body.as_bytes(), prec_spec, &item, "7001", false),
+                    XmlVerdict::Valid,
+                    "<{tag}> ({pos_label}) 비공백 본문은 Valid 여야 함"
+                );
+            }
+        }
     }
 
     #[test]
