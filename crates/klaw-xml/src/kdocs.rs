@@ -255,30 +255,35 @@ fn sec_code(name: &str) -> i64 {
     }
 }
 
-pub(crate) fn sec_name_of(code_idx: i64) -> &'static str {
+pub(crate) fn try_sec_name_of(code_idx: i64) -> Option<&'static str> {
     match code_idx {
-        1 => "주문",
-        2 => "판결요지",
-        3 => "결정요지",
-        4 => "재결요지",
-        5 => "회답",
-        6 => "별표",
-        7 => "서식",
-        8 => "부록",
-        9 => "구조문",
-        10 => "신조문",
-        11 => "삼단비교",
-        12 => "위임정보",
-        13 => "관련법령",
-        14 => "체계도",
-        15 => "용어정의",
-        16 => "용어연계",
-        17 => "목록",
-        18 => "판시사항",
-        19 => "이유",
-        20 => "전문",
-        _ => "부록",
+        1 => Some("주문"),
+        2 => Some("판결요지"),
+        3 => Some("결정요지"),
+        4 => Some("재결요지"),
+        5 => Some("회답"),
+        6 => Some("별표"),
+        7 => Some("서식"),
+        8 => Some("부록"),
+        9 => Some("구조문"),
+        10 => Some("신조문"),
+        11 => Some("삼단비교"),
+        12 => Some("위임정보"),
+        13 => Some("관련법령"),
+        14 => Some("체계도"),
+        15 => Some("용어정의"),
+        16 => Some("용어연계"),
+        17 => Some("목록"),
+        18 => Some("판시사항"),
+        19 => Some("이유"),
+        20 => Some("전문"),
+        _ => None,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn sec_name_of(code_idx: i64) -> &'static str {
+    try_sec_name_of(code_idx).unwrap_or("부록")
 }
 
 fn sec_is_no_sem(sec_name: &str) -> bool {

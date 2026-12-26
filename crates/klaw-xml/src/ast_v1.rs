@@ -322,20 +322,21 @@ pub fn format_art_code_for_doc(code: &Int, doc_kind: Option<&str>) -> String {
             if *v <= 0 {
                 return "제0조".to_string();
             }
-            if *v >= kdocs::SEC {
-                let sec = *v / kdocs::SEC;
-                let ord = *v % kdocs::SEC;
-                let sec_name = kdocs::sec_name_of(sec);
-                return if ord == 0 {
-                    sec_name.to_string()
-                } else {
-                    format!("{sec_name}:{ord}")
-                };
-            }
             if doc_kind == Some("trty") && *v >= 1_000_000 {
                 let sec = *v / 1_000_000;
                 let rem = *v % 1_000_000;
                 return format!("부속서{sec}:{}", format_jo_small(rem));
+            }
+            if *v >= kdocs::SEC {
+                let sec = *v / kdocs::SEC;
+                if let Some(sec_name) = kdocs::try_sec_name_of(sec) {
+                    let ord = *v % kdocs::SEC;
+                    return if ord == 0 {
+                        sec_name.to_string()
+                    } else {
+                        format!("{sec_name}:{ord}")
+                    };
+                }
             }
             format_jo_small(*v)
         }
@@ -1737,6 +1738,130 @@ mod tests {
         assert!(parse_calendar_date_flexible("2026-01-01T09:00:00+14:59").is_err());
         let err = parse_calendar_date_flexible("not-a-date").unwrap_err();
         assert!(err.contains("ISO timestamp"));
+    }
+
+    #[test]
+    fn m2_sec19_20_and_unmapped_ge21_fallback_parity_inv10() {
+        const CANON_SECS: [(i64, &str); 20] = [
+            (1, "주문"),
+            (2, "판결요지"),
+            (3, "결정요지"),
+            (4, "재결요지"),
+            (5, "회답"),
+            (6, "별표"),
+            (7, "서식"),
+            (8, "부록"),
+            (9, "구조문"),
+            (10, "신조문"),
+            (11, "삼단비교"),
+            (12, "위임정보"),
+            (13, "관련법령"),
+            (14, "체계도"),
+            (15, "용어정의"),
+            (16, "용어연계"),
+            (17, "목록"),
+            (18, "판시사항"),
+            (19, "이유"),
+            (20, "전문"),
+        ];
+
+        // 양성 대조(INV-10): 1..=20 전수 섹션(이유·전문 포함)과 하위 순번 상한 보존
+        for (k, expected) in CANON_SECS {
+            assert_eq!(kdocs::try_sec_name_of(k), Some(expected));
+            let base = k * kdocs::SEC;
+            assert_eq!(format_art_code(&Int::Small(base)), expected);
+            assert_eq!(format_art_code(&Int::Small(base + 1)), format!("{expected}:1"));
+            assert_eq!(
+                format_art_code(&Int::Small(base + 99_999_999)),
+                format!("{expected}:99999999")
+            );
+        }
+
+        // 음성 대조(INV-10): 미매핑 섹션(<=0, >=21, 99, 190-접두)은 "부록"으로 오분류되지 않고 조문 폴백으로 떨어진다.
+        for unmapped in [i64::MIN, -1, 0, 21, 22, 99, 190, i64::MAX] {
+            assert_eq!(kdocs::try_sec_name_of(unmapped), None, "sec={unmapped}");
+        }
+        assert_eq!(format_art_code(&Int::Small(99_999_000)), "제99999조");
+        assert_eq!(format_art_code(&Int::Small(2_100_000_000)), "제2100000조");
+        assert_eq!(format_art_code(&Int::Small(2_100_000_002)), "제2100000조의2");
+        assert_eq!(format_art_code(&Int::Small(9_900_000_000)), "제9900000조");
+        assert_eq!(format_art_code(&Int::Small(19_000_000_000)), "제19000000조");
+
+        // 조약(trty): 본문(< 1_000_000)은 조문 좌표를 유지하고, 부속서 번호가 100 이상(>= SEC)이어도 일반 섹션(1=주문)에 가로채이지 않는다.
+        assert_eq!(
+            format_art_code_for_doc(&Int::Small(999_000), Some("trty")),
+            "제999조"
+        );
+        assert_eq!(
+            format_art_code_for_doc(&Int::Small(1_001_000), Some("trty")),
+            "부속서1:제1조"
+        );
+        assert_eq!(
+            format_art_code_for_doc(&Int::Small(100_001_000), Some("trty")),
+            "부속서100:제1조"
+        );
+        assert_eq!(
+            format_art_code_for_doc(&Int::Small(2_100_000_001), Some("prec")),
+            "제2100000조의1"
+        );
+
+        // 엔드투엔드 AST 방출·검증 대조: 진짜 부록(8*SEC)과 미매핑 21*SEC가 공존할 때 "부록#2" 충돌 없이 분리된다.
+        let mut case_law = sample_law();
+        case_law.doc = Some("prec".to_string());
+        case_law.level = Some(kdocs::CASE_LEVEL);
+        case_law.addendum = String::new();
+        let mk_sec_art = |code: i64, text: &str, no_sem: bool| crate::Art {
+            code: Int::Small(code),
+            title: String::new(),
+            text: String::new(),
+            deleted: false,
+            paras: vec![crate::Para {
+                no: Int::Small(1),
+                text: text.to_string(),
+                items: vec![],
+                deleted: false,
+            }],
+            effective: Some(String::new()),
+            note_date: None,
+            note_detc: vec![],
+            fine_text: None,
+            no_sem,
+            own_name: None,
+        };
+        case_law.articles = vec![
+            mk_sec_art(8 * kdocs::SEC, "별첨 부록 문단.", false),
+            mk_sec_art(19 * kdocs::SEC, "상고이유 판단 문단.", true),
+            mk_sec_art(20 * kdocs::SEC, "전문 보존 문단.", true),
+            mk_sec_art(21 * kdocs::SEC, "미매핑 상위 코드 폴백 문단.", false),
+        ];
+        let ast = law_to_ast_v1(&case_law, None).unwrap();
+        let coords: Vec<(&str, bool)> = ast
+            .units
+            .iter()
+            .map(|u| (u.coord.1.as_str(), u.envelope.norm_semantic_enabled))
+            .collect();
+        assert_eq!(
+            coords,
+            vec![
+                ("부록", true),
+                ("이유", false),
+                ("전문", false),
+                ("제2100000조", true),
+            ]
+        );
+        let mut wire = Vec::new();
+        write_ast_v1_writer(
+            &mut wire,
+            &ast.units,
+            &Conservation {
+                input: 1,
+                ok: 1,
+                failed: 0,
+                skipped: 0,
+            },
+        )
+        .unwrap();
+        assert!(verify_ast_v1_reader(BufReader::new(wire.as_slice())).is_ok());
     }
 
 }
