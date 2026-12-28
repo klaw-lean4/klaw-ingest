@@ -273,7 +273,7 @@ async fn main() -> Result<()> {
             for s in list {
                 match scrape_prec_one(&client, &cfg, &s, None, &limiter).await {
                     Ok(rec) => {
-                        ok_cnt += 1;
+                        let ok = count_scrape_status(&rec.status, &mut ok_cnt, &mut failed);
                         println!(
                             "== serial {} {} | content {} | gist {} | refs {}",
                             s,
@@ -284,6 +284,9 @@ async fn main() -> Result<()> {
                         );
                         let t: String = rec.title.chars().take(80).collect();
                         println!("   title: {t}");
+                        if !ok {
+                            eprintln!("== serial {s} ERROR status={} {}", rec.status, rec.msg);
+                        }
                     }
                     Err(e) => {
                         failed += 1;
@@ -291,7 +294,10 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            finish_scrape(ok_cnt, failed)
+            if let Err(code) = finish_scrape(ok_cnt, failed)? {
+                std::process::exit(code);
+            }
+            Ok(())
         }
         Cmd::ScrapeCgm {
             dcm_ids,
@@ -316,7 +322,7 @@ async fn main() -> Result<()> {
             for dcm_id in list {
                 match scrape_cgm_expc_one(&client, &cfg, &dcm_id, &dcm_id, &meta, &limiter).await {
                     Ok(rec) => {
-                        ok_cnt += 1;
+                        let ok = count_scrape_status(&rec.status, &mut ok_cnt, &mut failed);
                         println!(
                             "== dcm_id {} {} | reply {} | reason {} | gist {}",
                             dcm_id,
@@ -327,6 +333,12 @@ async fn main() -> Result<()> {
                         );
                         let t: String = rec.title.chars().take(80).collect();
                         println!("   title: {t}");
+                        if !ok {
+                            eprintln!(
+                                "== dcm_id {dcm_id} ERROR status={} {}",
+                                rec.status, rec.msg
+                            );
+                        }
                     }
                     Err(e) => {
                         failed += 1;
@@ -334,7 +346,10 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            finish_scrape(ok_cnt, failed)
+            if let Err(code) = finish_scrape(ok_cnt, failed)? {
+                std::process::exit(code);
+            }
+            Ok(())
         }
         Cmd::Batch {
             catalog,
@@ -652,13 +667,28 @@ async fn join_batch_handles(handles: Vec<tokio::task::JoinHandle<()>>, fail_cnt:
     }
 }
 
-/// 단건 수집 실패를 성공 종료(0)로 보고하지 않는다 (#767).
-fn finish_scrape(ok: usize, failed: usize) -> Result<()> {
+/// 단건 수집 레코드의 상태를 계수한다 (#14). `Ok(rec)` 로 돌아와도 `status` 가 `OK` 가
+/// 아니면(`API_FAIL`·`EMPTY_CONTENT`·`NO_DCM_ID`·`IDENTITY_MISMATCH`) 실패다. 상태를
+/// 보지 않고 성공으로 세면 전건 실패 수집이 `ok=N failed=0`·exit 0 으로 침묵 통과한다(INV-03).
+/// `OK` 이면 `true`, 그 밖이면 `false` 를 돌려준다.
+fn count_scrape_status(status: &str, ok_cnt: &mut usize, failed: &mut usize) -> bool {
+    if status == STATUS_OK {
+        *ok_cnt += 1;
+        true
+    } else {
+        *failed += 1;
+        false
+    }
+}
+
+/// 단건 수집 종료 판정 (#767, #14). 실패가 하나라도 있으면 Err(1) 로 비정상 종료 코드를
+/// 돌려주고, 모두 `OK` 일 때만 Ok(()) 로 0 종료한다.
+fn finish_scrape(ok: usize, failed: usize) -> Result<std::result::Result<(), i32>> {
     log_line(&format!("DONE ok={ok} failed={failed}"));
     if failed > 0 {
-        std::process::exit(1);
+        return Ok(Err(1));
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 fn finalize_batch_done(done_path: &Path, stopped: bool, failed: usize) -> Result<std::result::Result<(), i32>> {
@@ -870,6 +900,57 @@ mod tests {
         assert!(check_rps("--rps", f64::NAN).is_err());
         assert!(check_rps("--rps", 0.0).is_err());
         assert!(check_rps("--rps", 3.0).is_ok());
+    }
+
+    #[test]
+    fn non_ok_scrape_statuses_count_as_failures_and_exit_nonzero() {
+        // 음성 대조(INV-10): Err 가 아닌 비-OK 상태만으로도 실패로 계수되고 exit != 0 이어야 한다.
+        for status in [
+            nts::STATUS_API_FAIL,
+            STATUS_EMPTY,
+            STATUS_NO_DCM_ID,
+            nts::STATUS_IDENTITY_MISMATCH,
+            "UNKNOWN",
+        ] {
+            let mut ok = 0usize;
+            let mut failed = 0usize;
+            assert!(
+                !count_scrape_status(status, &mut ok, &mut failed),
+                "{status} must not count as success"
+            );
+            assert_eq!((ok, failed), (0, 1), "{status}");
+            assert_eq!(finish_scrape(ok, failed).unwrap(), Err(1), "{status}");
+        }
+
+        // 100% 실패 수집: ok=0 failed=N, 비정상 종료.
+        let mut ok = 0usize;
+        let mut failed = 0usize;
+        for status in [nts::STATUS_API_FAIL, STATUS_EMPTY, STATUS_NO_DCM_ID] {
+            count_scrape_status(status, &mut ok, &mut failed);
+        }
+        assert_eq!((ok, failed), (0, 3));
+        assert_eq!(finish_scrape(ok, failed).unwrap(), Err(1));
+
+        // 혼합: OK 1건 + 실패 3건 => ok=1 failed=3, 비정상 종료.
+        let mut ok = 0usize;
+        let mut failed = 0usize;
+        for status in [STATUS_OK, nts::STATUS_API_FAIL, STATUS_EMPTY, STATUS_NO_DCM_ID] {
+            count_scrape_status(status, &mut ok, &mut failed);
+        }
+        assert_eq!((ok, failed), (1, 3));
+        assert_eq!(finish_scrape(ok, failed).unwrap(), Err(1));
+    }
+
+    #[test]
+    fn ok_scrape_statuses_count_as_success_and_exit_zero() {
+        // 양성 대조(INV-10): OK 만 있으면 모두 성공으로 계수되고 exit 0.
+        let mut ok = 0usize;
+        let mut failed = 0usize;
+        for _ in 0..3 {
+            assert!(count_scrape_status(STATUS_OK, &mut ok, &mut failed));
+        }
+        assert_eq!((ok, failed), (3, 0));
+        assert_eq!(finish_scrape(ok, failed).unwrap(), Ok(()));
     }
 
     #[test]
