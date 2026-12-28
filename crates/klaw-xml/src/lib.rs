@@ -484,6 +484,30 @@ fn artnum(no: &str, branch: &str) -> R<Int> {
     Ok(mul1000_add(&n, &b))
 }
 
+/// 별표번호·가지번호가 인용 코드로 확정 가능한가 (#15).
+/// 숫자 아닌 번호를 코드 0으로 접거나 가지번호 1000 이상을 다음 본번과 겹치게 두면
+/// 실제 별표가 목록에 없는 것으로 단정되므로, 확정 불가 단위는 `annex_unsure` 로 전달한다.
+pub(crate) fn annex_number_valid(no: &str, branch: &str) -> bool {
+    if !isdigit(no) || no.chars().all(|c| decimal_value(c) == Some(0)) {
+        return false;
+    }
+    if branch.is_empty() {
+        return true;
+    }
+    if !isdigit(branch) {
+        return false;
+    }
+    let mut v: i64 = 0;
+    for c in branch.chars() {
+        let Some(d) = decimal_value(c) else { return false };
+        v = v.saturating_mul(10).saturating_add(d as i64);
+        if v >= 1000 {
+            return false;
+        }
+    }
+    true
+}
+
 fn para_from_text(no: Int, text: &str) -> R<Para> {
     let parts = item_split(text);
     let head = parts[0];
@@ -1881,7 +1905,11 @@ fn parse_law_bytes_inner(
             law.addendum_date = d;
         }
     }
-    law.annex_known = find(root, "별표").is_some();
+    // 별표단위는 자손까지 수집하므로, 래퍼가 직계 자식이 아니거나 래퍼 없이 단위만 있어도
+    // 목록을 아는 것이다. 직계 자식만 보면 수집된 목록이 있는데도 소비자 별표 인용
+    // 검사가 통째로 빠진다 (#15). 래퍼도 단위도 없으면 목록 자체를 모른다.
+    law.annex_known =
+        find_desc(root, "별표").is_some() || iter_tag(root, "별표단위").next().is_some();
     let has_ordin_info = find(root, "자치법규기본정보").is_some() || find_desc(root, "자치법규기본정보").is_some();
     for u in iter_tag(root, "별표단위") {
         let kd = match txt(u, "별표구분").as_str() {
@@ -1889,12 +1917,17 @@ fn parse_law_bytes_inner(
             "별지" | "서식" => 2,
             _ => 0,
         };
-        if kd == 0 {
+        let title_raw = txt(u, "별표제목");
+        let parsed_title = if has_ordin_info { parse_annex_title(&title_raw) } else { Vec::new() };
+        if !(has_ordin_info && !parsed_title.is_empty())
+            && (kd == 0 || !annex_number_valid(&txt(u, "별표번호"), &txt(u, "별표가지번호")))
+        {
+            // 구분·번호를 확정 못 해 버려지는 단위. unsure 없이 버리면 본문 별표 인용이
+            // 목록에 없는 것으로 A등급 단정된다 (#15).
+            law.annex_unsure = true;
             continue;
         }
         let code = artnum(&txt(u, "별표번호"), &txt(u, "별표가지번호"))?;
-        let title_raw = txt(u, "별표제목");
-        let parsed_title = if has_ordin_info { parse_annex_title(&title_raw) } else { Vec::new() };
         if has_ordin_info && !parsed_title.is_empty() {
             let text = if make_skel {
                 String::new()

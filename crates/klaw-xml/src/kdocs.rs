@@ -4,7 +4,7 @@
 //! `ksem/kdocs.py`의 결정적 규칙을 Rust로 이식한 것으로, 판정은 하지 않고
 //! 유형마다 읽는 칸과 원문 구조만 변환한다.
 
-use crate::{artnum, strip, Art, Int, Item, Law, Para, Sub};
+use crate::{annex_number_valid, artnum, strip, Annex, Art, Int, Item, Law, Para, Sub};
 use regex::Regex;
 use roxmltree::{Document, Node};
 use sha2::{Digest, Sha256};
@@ -1341,6 +1341,10 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
     let display_no = if no.is_empty() { &did } else { &no };
 
     let mut law = base_doc_law(path, sha, kind);
+    // 사건 문서는 자기 별표 목록이 없지만 본문 별표 인용 검사는 돌아야 한다.
+    // known=false 면 소비자 검사가 통째로 빠지고, unsure 가 없으면 A등급으로 단정된다 (#15).
+    law.annex_known = true;
+    law.annex_unsure = true;
     law.id = format!("{}{}", kind.to_uppercase(), did);
     law.name = format!("{kname} {display_no}");
     law.kind = kname.to_string();
@@ -1730,6 +1734,8 @@ fn parse_annex(doc: &str, root: Node, path: &str, sha: String) -> Option<Law> {
     let mut arts = Vec::new();
     let mut st: BTreeMap<String, i64> = BTreeMap::new();
     let mut used_codes: BTreeSet<i64> = BTreeSet::new();
+    let mut annexes: Vec<Annex> = Vec::new();
+    let mut annex_unsure = false;
     for (idx, (u, t)) in units.into_iter().zip(texts.drain(..)).enumerate() {
         let sec = match child_text(u, "별표구분").as_str() {
             "별표" => "별표",
@@ -1755,6 +1761,21 @@ fn parse_annex(doc: &str, root: Node, path: &str, sha: String) -> Option<Law> {
             }
         }
         let title = child_text(u, "별표제목");
+        // 별표 문서 자체가 별표 목록이다. 목록을 싣지 않고 known=false 로 두면
+        // 본문 별표 인용 검사가 통째로 빠진다. 구분·번호를 확정 못 한 단위는
+        // unsure 로 전달해 없는 별표 A등급 단정을 막는다 (#15).
+        let annex_kind = match sec {
+            "별표" => 1,
+            "서식" => 2,
+            _ => 0,
+        };
+        if annex_kind == 0 || !annex_number_valid(&bno, &bsub) {
+            annex_unsure = true;
+        } else if let Ok(code) = artnum(&bno, &bsub) {
+            annexes.push(Annex { kind: annex_kind, code, title: title.clone(), text: String::new() });
+        } else {
+            annex_unsure = true;
+        }
         arts.push(make_section(sec, bs, num, title, true));
     }
 
@@ -1770,6 +1791,9 @@ fn parse_annex(doc: &str, root: Node, path: &str, sha: String) -> Option<Law> {
     }
     law.org = org;
     law.articles = arts;
+    law.annex_known = true;
+    law.annex_unsure = annex_unsure;
+    law.annexes = annexes;
     law.doc_date = Some(eff);
     law.old_version = Some(false);
     law.own_name = Some(name.clone());

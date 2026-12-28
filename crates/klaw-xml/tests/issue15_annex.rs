@@ -1,0 +1,194 @@
+//! 이슈 #15 (`#842` context·annex 계약) 재현 시험.
+//! `annex_known` 소실로 별표 인용 검사가 통째로 빠지고, 버려진 별표 단위가
+//! `annex_unsure` 없이 사라져 없는 별표가 A등급으로 단정되는 경계를 고정한다.
+
+use std::path::PathBuf;
+
+fn law_xml(annex: &str) -> String {
+    format!(
+        "<법령><기본정보><법령ID>15</법령ID><법령명_한글>시험법</법령명_한글><법종구분>법률</법종구분><시행일자>20260101</시행일자></기본정보>\
+         <조문><조문단위><조문번호>1</조문번호><조문여부>조문</조문여부><조문제목>목적</조문제목>\
+         <조문내용>제1조(목적) 기준은 별표 1과 같다.</조문내용></조문단위></조문>{annex}</법령>"
+    )
+}
+
+fn unit(kind: &str, no: &str, branch: &str) -> String {
+    format!(
+        "<별표단위><별표구분>{kind}</별표구분><별표번호>{no}</별표번호><별표가지번호>{branch}</별표가지번호>\
+         <별표제목>기준표</별표제목><별표내용>기준을 준수하여야 한다.</별표내용></별표단위>"
+    )
+}
+
+fn parse_law(annex: &str) -> klaw_xml::Law {
+    klaw_xml::parse_law_bytes("15.xml", law_xml(annex).as_bytes(), false, None, false).unwrap()
+}
+
+fn parse_doc(tag: &str, kind: &str, xml: &str) -> klaw_xml::Law {
+    let dir: PathBuf =
+        std::env::temp_dir().join(format!("klaw-xml-15-annex-{}-{}", tag, std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join(format!("{kind}.xml"));
+    std::fs::write(&p, xml).unwrap();
+    let law = klaw_xml::kdocs::parse_doc_xml(p.to_str().unwrap(), kind)
+        .unwrap()
+        .expect("문서가 파싱돼야 한다");
+    let _ = std::fs::remove_dir_all(&dir);
+    law
+}
+
+// ---------------------------------------------------------------- 양성 대조
+
+#[test]
+fn nested_annex_wrapper_still_marks_annex_known() {
+    // 별표 래퍼가 직계 자식이 아니어도 별표단위는 자손에서 수집된다.
+    // 수집된 목록이 있는데 annex_known=false 면 소비자 별표 인용 검사가 통째로 빠진다.
+    let law = parse_law(&format!(
+        "<부록><별표>{}</별표></부록>",
+        unit("별표", "0001", "00")
+    ));
+    assert_eq!(law.annexes.len(), 1);
+    assert!(law.annex_known, "중첩 래퍼의 별표 목록도 알려진 목록이다");
+    assert!(!law.annex_unsure);
+}
+
+#[test]
+fn annex_units_without_wrapper_mark_annex_known() {
+    let law = parse_law(&unit("별표", "0001", "00"));
+    assert_eq!(law.annexes.len(), 1);
+    assert!(law.annex_known);
+    assert!(!law.annex_unsure);
+}
+
+#[test]
+fn direct_wrapper_annex_stays_known_and_sure() {
+    let law = parse_law(&format!("<별표>{}</별표>", unit("서식", "0002", "01")));
+    assert!(law.annex_known);
+    assert!(!law.annex_unsure);
+    assert_eq!(law.annexes.len(), 1);
+    assert_eq!(law.annexes[0].kind, 2);
+}
+
+#[test]
+fn annex_doc_populates_inventory_and_known() {
+    let xml = format!(
+        "<법령><기본정보><법령ID>606</법령ID><법령명_한글>테스트법 시행규칙</법령명_한글><법종구분>부령</법종구분><시행일자>20230101</시행일자></기본정보><별표>{}</별표></법령>",
+        unit("별표", "0001", "00")
+    );
+    let law = parse_doc("licbyl-ok", "licbyl", &xml);
+    assert!(law.annex_known, "별표 문서 자체가 별표 목록을 안다");
+    assert!(!law.annex_unsure);
+    assert_eq!(law.annexes.len(), 1);
+    assert_eq!(law.annexes[0].kind, 1);
+}
+
+#[test]
+fn case_doc_annex_citations_are_scannable_but_unsure() {
+    // 사건 문서는 자기 별표 목록이 없지만 본문 별표 인용 검사는 돌아야 한다.
+    // 목록을 모르므로 A등급 단정은 막도록 unsure 로 표시한다.
+    let xml = "<PrecService><판례정보일련번호>202</판례정보일련번호><사건번호>2021다1234</사건번호><선고일자>20220501</선고일자>\
+               <판결요지>별표 1의 기준을 적용하여야 합니다.</판결요지><판례내용>【주 문】\n상고를 기각한다.</판례내용></PrecService>";
+    let law = parse_doc("prec", "prec", xml);
+    assert!(
+        law.annex_known,
+        "사건 문서 별표 인용 검사가 빠져서는 안 된다"
+    );
+    assert!(law.annex_unsure, "자기 목록이 없으므로 A등급 단정 금지");
+}
+
+// ---------------------------------------------------------------- 음성 대조
+
+#[test]
+fn unknown_annex_kind_marks_unsure_not_silent_drop() {
+    // 구분이 별표·별지·서식 밖이면 단위가 버려진다. unsure 없이 버리면
+    // 본문의 별표 1 인용이 목록에 없는 것으로 A등급 단정된다.
+    let law = parse_law(&format!("<별표>{}</별표>", unit("부록", "0001", "00")));
+    assert!(law.annex_known);
+    assert!(
+        law.annex_unsure,
+        "버려진 별표 단위는 unsure 로 전달돼야 한다"
+    );
+}
+
+#[test]
+fn non_numeric_annex_number_marks_unsure() {
+    let law = parse_law(&format!("<별표>{}</별표>", unit("별표", "가", "00")));
+    assert!(law.annex_known);
+    assert!(
+        law.annex_unsure,
+        "숫자 아닌 별표번호는 코드 0으로 접어 단정하면 안 된다"
+    );
+    assert!(
+        law.annexes.is_empty(),
+        "코드 0 별표가 목록에 들어가면 안 된다"
+    );
+}
+
+#[test]
+fn non_numeric_annex_branch_marks_unsure() {
+    let law = parse_law(&format!("<별표>{}</별표>", unit("별표", "0001", "가")));
+    assert!(law.annex_unsure);
+}
+
+#[test]
+fn annex_doc_unknown_kind_marks_unsure() {
+    let xml = format!(
+        "<법령><기본정보><법령ID>607</법령ID><법령명_한글>테스트법 시행규칙</법령명_한글><법종구분>부령</법종구분><시행일자>20230101</시행일자></기본정보><별표>{}</별표></법령>",
+        unit("부록", "0001", "00")
+    );
+    let law = parse_doc("licbyl-bad", "licbyl", &xml);
+    assert!(law.annex_known);
+    assert!(law.annex_unsure);
+}
+
+#[test]
+fn law_without_annex_wrapper_stays_unknown() {
+    // 별표 래퍼도 단위도 없으면 목록 자체를 모른다. 알려진 빈 목록으로 단정하지 않는다.
+    let law = parse_law("");
+    assert!(!law.annex_known);
+    assert!(law.annexes.is_empty());
+}
+
+#[test]
+fn annex_branch_1000_and_zero_number_mark_unsure() {
+    // 가지번호 1000은 별표 2의 코드와 겹치고, 번호 0은 인용 코드가 아니다.
+    for (no, branch) in [("0001", "1000"), ("0000", "00"), ("", "00")] {
+        let law = parse_law(&format!("<별표>{}</별표>", unit("별표", no, branch)));
+        assert!(law.annex_known, "{no}/{branch}");
+        assert!(law.annex_unsure, "{no}/{branch}");
+        assert!(law.annexes.is_empty(), "{no}/{branch}");
+    }
+}
+
+#[test]
+fn empty_annex_wrapper_is_known_empty_list() {
+    // 래퍼가 비어 있으면 별표가 없다는 것을 안다. 모르는 것과 구분된다.
+    let law = parse_law("<별표></별표>");
+    assert!(law.annex_known);
+    assert!(!law.annex_unsure);
+    assert!(law.annexes.is_empty());
+}
+
+#[test]
+fn ordin_title_rescues_unclassified_unit() {
+    // 자치법규는 제목에서 종류·번호를 확정할 수 있으면 필드 구분이 비어도 목록에 싣는다.
+    let xml = "<법령><자치법규기본정보><자치법규ID>900002</자치법규ID><자치법규명>시험조례</자치법규명><시행일자>20250101</시행일자></자치법규기본정보>\
+               <별표><별표단위><별표구분></별표구분><별표번호></별표번호><별표가지번호></별표가지번호>\
+               <별표제목>별표 1 기준</별표제목><별표내용>기준을 준수하여야 한다.</별표내용></별표단위></별표></법령>";
+    let law = klaw_xml::parse_law_bytes("900002.xml", xml.as_bytes(), false, None, false).unwrap();
+    assert!(law.annex_known);
+    assert!(!law.annex_unsure);
+    assert_eq!(law.annexes.len(), 1);
+    assert_eq!(law.annexes[0].kind, 1);
+}
+
+#[test]
+fn annex_doc_non_numeric_number_marks_unsure() {
+    let xml = format!(
+        "<법령><기본정보><법령ID>608</법령ID><법령명_한글>테스트법 시행규칙</법령명_한글><법종구분>부령</법종구분><시행일자>20230101</시행일자></기본정보><별표>{}</별표></법령>",
+        unit("별표", "가", "00")
+    );
+    let law = parse_doc("licbyl-nonnumeric", "licbyl", &xml);
+    assert!(law.annex_known);
+    assert!(law.annex_unsure);
+    assert!(law.annexes.is_empty());
+}
