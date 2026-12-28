@@ -335,6 +335,7 @@ pub struct Art {
     /// 항(paras)까지 의미 분석에서 제외한다 (klaw-verify#103, INV-05).
     /// `no_sem`은 조 본문(제목 자리)만 제외하므로 별표·서식·부록은 항을 분석하고,
     /// 판결 이유·전문만 이 표시로 항 전체를 제외해 반대의견이 규범으로 새지 않게 한다.
+    /// 소비자는 키가 없는 구 JSONL에서 no_sem+19..20*SEC 구간을 같은 뜻으로 읽는다.
     #[serde(skip_serializing_if = "is_false")]
     pub no_sem_paras: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
