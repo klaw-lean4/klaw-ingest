@@ -311,3 +311,109 @@ fn ordinbyl_cross_reference_title_does_not_steal_form_number() {
     assert_eq!(law.annexes.len(), 1);
     assert_eq!(law.annexes[0].kind, 1, "별지 제2호서식으로 확정하면 안 된다");
 }
+
+#[test]
+fn annex_title_related_paren_boundaries() {
+    // 후행 개정연혁 태그 뒤의 관련 괄호도 절단한다.
+    assert!(klaw_xml::parse_annex_title("수수료의 기준(제10조 및 별지 제1호서식 관련) <개정 2024. 1. 1.>").is_empty());
+    assert!(klaw_xml::parse_annex_title("수수료의 기준(제10조 및 별지 제1호서식 관련) [전문개정 2024. 1. 1.]").is_empty());
+    // 중첩 괄호는 균형 잡힌 바깥 여는 괄호에서 절단한다.
+    assert!(klaw_xml::parse_annex_title("수수료의 기준(제10조 및 별지 제1호서식(갑) 관련)").is_empty());
+    assert!(klaw_xml::parse_annex_title("수수료의 기준(별지 제1호서식 및 제10조(단서) 관련)").is_empty());
+    // 선두 대괄호 헤더 자체는 관련 문구가 있어도 지우지 않는다.
+    assert_eq!(klaw_xml::parse_annex_title("[별표 1 - 제3조 관련]").len(), 1);
+    // 선두 헤더 + 후미 관련 괄호 + 개정 태그.
+    assert_eq!(
+        klaw_xml::parse_annex_title("[별표 1] 수수료의 기준(제10조 및 별지 제2호서식 관련) <개정 2024. 1. 1.>").len(),
+        1
+    );
+}
+
+#[test]
+fn annex_title_bracket_kind_boundaries() {
+    // 음성: 관련 부기 안 부등호가 소괄호 균형을 깨면 안 된다 (BLK-1a).
+    assert!(klaw_xml::parse_annex_title("수수료의 기준(온도 > 30℃, 제10조 및 별지 제1호서식 관련)").is_empty());
+    assert!(klaw_xml::parse_annex_title("수수료의 기준(별지 제1호서식, pH < 5 관련)").is_empty());
+    // 음성: 거북등괄호 부기·개정 태그도 절단한다 (BLK-1b).
+    assert!(klaw_xml::parse_annex_title("수수료의 기준〔제10조 및 별지 제1호서식 관련〕").is_empty());
+    assert!(klaw_xml::parse_annex_title("수수료의 기준(제10조 및 별지 제1호서식 관련) 〔개정 2024. 1. 1.〕").is_empty());
+    // 양성: 선행 공백이 있어도 선두 헤더는 남는다 (BLK-1c).
+    assert_eq!(klaw_xml::parse_annex_title(" [별표 1 - 제3조 관련]").len(), 1);
+    assert_eq!(klaw_xml::parse_annex_title(" [별표 1 <개정 2024. 1. 1.>]").len(), 1);
+    assert_eq!(klaw_xml::parse_annex_title("\n[별표 1] 수수료의 기준").len(), 1);
+    // 양성/음성 쌍: 외곽 대괄호가 헤더+관련 부기를 감싸면 부기 안
+    // 교차참조만 버리고 헤더 번호는 남긴다 (합당 NB-1).
+    let outer = klaw_xml::parse_annex_title("[별표 1(제3조 및 별지 제2호서식 관련)]");
+    assert_eq!(outer.len(), 1, "{outer:?}");
+    assert_eq!(outer[0].0, 1);
+    // 부기 없는 외곽 헤더는 그대로 보존한다.
+    assert_eq!(klaw_xml::parse_annex_title("[별표 1 수수료의 기준]").len(), 1);
+    assert_eq!(klaw_xml::parse_annex_title("[별표 1(수수료 기준)]").len(), 1);
+    // 음성: 이중 외곽 괄호도 재귀적으로 벗겨 부기 안 교차참조를 버린다.
+    for title in [
+        "[[별표 1(별지 제2호서식 관련)]]",
+        "〔[별표 1(별지 제2호서식 관련)]〕",
+        "[[[별표 1(별지 제2호서식 관련)]]]",
+    ] {
+        let parsed = klaw_xml::parse_annex_title(title);
+        assert_eq!(parsed.len(), 1, "{title}: {parsed:?}");
+        assert_eq!(parsed[0].0, 1, "{title}: {parsed:?}");
+    }
+    assert!(klaw_xml::parse_annex_title("[[수수료 기준(별지 제2호서식 관련)]]").is_empty());
+    // 양성: 부기 없는 이중 외곽 선두 헤더는 보존한다 (INV-10 대조).
+    for title in [
+        "[[별표 1 - 제3조 관련]]",
+        "〔[별표 1 - 제3조 관련]〕",
+        "[[별표 1 수수료의 기준]]",
+    ] {
+        let parsed = klaw_xml::parse_annex_title(title);
+        assert_eq!(parsed.len(), 1, "{title}: {parsed:?}");
+        assert_eq!(parsed[0].0, 1, "{title}: {parsed:?}");
+    }
+
+    // 음성: 관련 부기 뒤에 제목 접미가 붙어도 교차참조를 버린다 (합당 NB-1).
+    for title in [
+        "[별표 1(별지 제2호서식 관련)] 수수료 기준",
+        "[[별표 1(별지 제2호서식 관련) 수수료 기준]]",
+        "별표 1(별지 제2호서식 관련) 수수료 기준",
+        "별표 1 <개정 2024. 1. 1.> 수수료 기준",
+    ] {
+        let parsed = klaw_xml::parse_annex_title(title);
+        assert_eq!(parsed.len(), 1, "{title}: {parsed:?}");
+        assert_eq!(parsed[0].0, 1, "{title}: {parsed:?}");
+    }
+    // 양성: 접미 안 실제 별표 번호와 선두 헤더는 보존한다 (INV-10 대조).
+    let both = klaw_xml::parse_annex_title("[별표 1] 및 별표 2 수수료 기준");
+    assert_eq!(both.len(), 2, "{both:?}");
+    let both = klaw_xml::parse_annex_title("별표 1(수수료 기준) 및 별표 2");
+    assert_eq!(both.len(), 2, "{both:?}");
+    let kept = klaw_xml::parse_annex_title("[별표 1 - 제3조 관련] 수수료 기준");
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].0, 1, "{kept:?}");
+
+    // 양성: 제목 뒤 비선두 헤더 구간(대시 구분·중첩 부기)도 보존한다 (합당 NB-1).
+    let kept = klaw_xml::parse_annex_title("수수료의 기준[별표 1 - 제3조 관련]");
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].0, 1, "{kept:?}");
+    let kept = klaw_xml::parse_annex_title("수수료의 기준[별표 1(별지 제2호서식 관련)]");
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].0, 1, "{kept:?}");
+    // 음성: 같은 자리의 순수 관련 부기는 교차참조 번호를 버린다 (합당 NB-1).
+    assert!(klaw_xml::parse_annex_title("수수료의 기준[별지 제2호서식 관련]").is_empty());
+
+    // 음성: 선두 관련 괄호도 헤더 판정을 통과할 때만 보존한다 (합당 NB-2).
+    // 대시 뒤가 다른 별표·별지·서식 교차참조면 헤더가 아니라 부기다.
+    for title in [
+        "(별지 제2호서식 관련)",
+        "[별지 제2호서식 관련]",
+        "(제10조 및 별지 제2호서식 관련)",
+        "(별표 2 관련)",
+        "수수료의 기준(별표 1 - 별지 제2호서식 관련)",
+        "(별표 1 - 별지 제2호서식 관련)",
+        "수수료의 기준(별지 제2호서식 - 관련)",
+        "(별지 제2호서식 - 관련)",
+    ] {
+        let parsed = klaw_xml::parse_annex_title(title);
+        assert!(parsed.is_empty(), "{title}: {parsed:?}");
+    }
+}
