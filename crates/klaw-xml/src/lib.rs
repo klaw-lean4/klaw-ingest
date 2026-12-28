@@ -1500,18 +1500,15 @@ pub fn parse_annex_title(title: &str) -> Vec<(i64, Int)> {
         fn related_or_revision(seg: &str) -> bool {
             seg.contains("관련") || ["개정", "신설", "삭제"].iter().any(|k| seg.contains(k))
         }
-        // 구간 자체가 별표/별지 헤더라 지우면 안 되는가. 선두 구간(앞이
-        // 공백·여는 괄호뿐)은 항상 보존하고, 그 외에는 헤더 번호 뒤에
-        // 중첩 구간이나 " - " 구분이 있는 경우만 헤더로 본다. "(별지
-        // 제2호서식 관련)"처럼 참조만 담은 구간은 교차참조 부기다.
-        fn is_header_segment(t: &str, open_idx: usize, inner: &str) -> bool {
-            if t[..open_idx]
-                .chars()
-                .all(|c| c.is_whitespace() || close_of(c).is_some())
-            {
-                return true;
-            }
-            let inner = inner.trim_start();
+        // 구간 자체가 별표/별지 헤더라 지우면 안 되는가. 선두·비선두를
+        // 가리지 않고 내용이 헤더(별표/별지/서식 + 번호, 그리고 중첩된
+        // 관련 부기나 조문 참조 대시)일 때만 보존한다. "(별지 제2호서식
+        // 관련)"·"(별표 1 - 별지 제2호서식 관련)"처럼 참조만 담은 관련
+        // 구간은 선두에 있어도 교차참조 부기로 제거한다 (적대 재리뷰 NB-2).
+        fn is_header_segment(inner: &str) -> bool {
+            // 이중·삼중 외곽 구간은 안쪽 여는 괄호를 벗긴 뒤 헤더 본문을 본다.
+            let inner = inner
+                .trim_start_matches(|c: char| c.is_whitespace() || close_of(c).is_some());
             for kind in ["별표", "별지", "서식"] {
                 if let Some(rest) = inner.strip_prefix(kind) {
                     let rest = rest.trim_start();
@@ -1536,8 +1533,18 @@ pub fn parse_annex_title(title: &str) -> Vec<(i64, Int)> {
                         }
                         false
                     });
+                    // " - " 뒤가 조문 참조(제N조…)이고 다른 별표·별지·서식을
+                    // 교차참조하지 않을 때만 헤더 근거다. "별표 1 - 별지 제2호서식
+                    // 관련"·"별지 제2호서식 - 관련"은 헤더가 아니라 관련 부기다.
+                    let dash_article_ref = inner.split_once(" - ").is_some_and(|(_, tail)| {
+                        let tail = tail.trim_start();
+                        tail.strip_prefix('제')
+                            .and_then(|rest| rest.chars().next())
+                            .is_some_and(|c| c.is_ascii_digit())
+                            && !["별표", "별지", "서식"].iter().any(|k| tail.contains(k))
+                    });
                     if rest.starts_with(|c: char| c.is_ascii_digit())
-                        && (has_related_nested || inner.contains(" - "))
+                        && (has_related_nested || dash_article_ref)
                     {
                         return true;
                     }
@@ -1570,7 +1577,7 @@ pub fn parse_annex_title(title: &str) -> Vec<(i64, Int)> {
                     continue;
                 }
                 let inner = &seg[c.len_utf8()..seg.len() - close.len_utf8()];
-                if is_header_segment(t, i, inner) {
+                if is_header_segment(inner) {
                     continue;
                 }
                 return Some((i, end));
