@@ -488,7 +488,7 @@ fn artnum(no: &str, branch: &str) -> R<Int> {
 /// 숫자 아닌 번호를 코드 0으로 접거나 가지번호 1000 이상을 다음 본번과 겹치게 두면
 /// 실제 별표가 목록에 없는 것으로 단정되므로, 확정 불가 단위는 `annex_unsure` 로 전달한다.
 pub(crate) fn annex_number_valid(no: &str, branch: &str) -> bool {
-    if !isdigit(no) || no.chars().all(|c| decimal_value(c) == Some(0)) {
+    if !isdigit(no) {
         return false;
     }
     if branch.is_empty() {
@@ -505,7 +505,14 @@ pub(crate) fn annex_number_valid(no: &str, branch: &str) -> bool {
             return false;
         }
     }
-    true
+    // 번호 0에 양수 가지번호가 붙으면 인용 코드가 아니다. 가지 0인 0000/00은
+    // 법제처 표준 단일 무번호 [별표] 인코딩이라 확정 가능하다 (적대 리뷰 BLK-1).
+    !(annex_number_is_zero(no) && v > 0)
+}
+
+/// 별표번호 칸이 숫자 0만으로 이루어졌는가 (표준 무번호 별표 후보).
+pub(crate) fn annex_number_is_zero(no: &str) -> bool {
+    isdigit(no) && no.chars().all(|c| decimal_value(c) == Some(0))
 }
 
 fn para_from_text(no: Int, text: &str) -> R<Para> {
@@ -1920,7 +1927,11 @@ fn parse_law_bytes_inner(
         let title_raw = txt(u, "별표제목");
         let parsed_title = if has_ordin_info { parse_annex_title(&title_raw) } else { Vec::new() };
         if !(has_ordin_info && !parsed_title.is_empty())
-            && (kd == 0 || !annex_number_valid(&txt(u, "별표번호"), &txt(u, "별표가지번호")))
+            && (kd == 0
+                || !annex_number_valid(&txt(u, "별표번호"), &txt(u, "별표가지번호"))
+                // 0000인데 제목이 번호 있는 별표를 가리키면 표준 무번호가 아니다.
+                || (annex_number_is_zero(&txt(u, "별표번호"))
+                    && !parse_annex_title(&title_raw).is_empty()))
         {
             // 구분·번호를 확정 못 해 버려지는 단위. unsure 없이 버리면 본문 별표 인용이
             // 목록에 없는 것으로 A등급 단정된다 (#15).
@@ -1956,6 +1967,15 @@ fn parse_law_bytes_inner(
             let text = if body.contains("과태료") || title_raw.contains("과징금") { body } else { String::new() };
             law.annexes.push(Annex { kind: kd, code, title: title_raw, text });
         }
+    }
+    if law.annex_known
+        && iter_tag(root, "별표단위").next().is_none()
+        && iter_tag(root, "별표").any(|w| {
+            w.children().next().is_some() || !strip(&w.full_text()).is_empty()
+        })
+    {
+        // 래퍼 안에 단위 없이 본문·타 요소만 있으면 빈 목록으로 단정할 수 없다.
+        law.annex_unsure = true;
     }
     law.expiry = if make_skel {
         expiry::Expiry::empty()

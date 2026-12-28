@@ -4,7 +4,10 @@
 //! `ksem/kdocs.py`의 결정적 규칙을 Rust로 이식한 것으로, 판정은 하지 않고
 //! 유형마다 읽는 칸과 원문 구조만 변환한다.
 
-use crate::{annex_number_valid, artnum, strip, Annex, Art, Int, Item, Law, Para, Sub};
+use crate::{
+    annex_number_is_zero, annex_number_valid, artnum, parse_annex_title, strip, Annex, Art, Int,
+    Item, Law, Para, Sub,
+};
 use regex::Regex;
 use roxmltree::{Document, Node};
 use sha2::{Digest, Sha256};
@@ -1576,6 +1579,8 @@ fn parse_trty(root: Node, path: &str, sha: String) -> Option<Law> {
     let rat_key = if ratified.is_empty() { "unknown" } else { ratified.as_str() };
     st.insert(format!("ratified:{rat_key}"), 1);
 
+    // 조약은 부속서 체계를 쓰므로 한국 법령식 별표·별지 인용 검사 대상이 아니다.
+    // annex_known=false 유지가 의도된 계약이다 (적대 리뷰 NB-2).
     let mut law = base_doc_law(path, sha, "trty");
     law.id = format!("TRTY{tid}");
     law.name = if name.is_empty() { format!("조약 {no}") } else { name };
@@ -1769,7 +1774,36 @@ fn parse_annex(doc: &str, root: Node, path: &str, sha: String) -> Option<Law> {
             "서식" => 2,
             _ => 0,
         };
-        if annex_kind == 0 || !annex_number_valid(&bno, &bsub) {
+        if doc == "ordinbyl" {
+            // 자치법규는 제목이 종류·번호·범위의 정본이다. 구분 칸(서식)과
+            // 일련번호만 믿으면 [별표 1]이 서식 1이 돼 거짓 A등급이 된다.
+            let parsed_title = parse_annex_title(&title);
+            if !parsed_title.is_empty() {
+                for (idx, (pkd, pcode)) in parsed_title.into_iter().enumerate() {
+                    annexes.push(Annex {
+                        kind: pkd,
+                        code: pcode,
+                        title: if idx == 0 { title.clone() } else { String::new() },
+                        text: String::new(),
+                    });
+                }
+            } else {
+                annex_unsure = true;
+                if annex_kind != 0 && annex_number_valid(&bno, &bsub) {
+                    if let Ok(code) = artnum(&bno, &bsub) {
+                        annexes.push(Annex {
+                            kind: annex_kind,
+                            code,
+                            title: title.clone(),
+                            text: String::new(),
+                        });
+                    }
+                }
+            }
+        } else if annex_kind == 0
+            || !annex_number_valid(&bno, &bsub)
+            || (annex_number_is_zero(&bno) && !parse_annex_title(&title).is_empty())
+        {
             annex_unsure = true;
         } else if let Ok(code) = artnum(&bno, &bsub) {
             annexes.push(Annex { kind: annex_kind, code, title: title.clone(), text: String::new() });

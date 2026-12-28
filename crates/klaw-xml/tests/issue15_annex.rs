@@ -151,7 +151,7 @@ fn law_without_annex_wrapper_stays_unknown() {
 #[test]
 fn annex_branch_1000_and_zero_number_mark_unsure() {
     // 가지번호 1000은 별표 2의 코드와 겹치고, 번호 0은 인용 코드가 아니다.
-    for (no, branch) in [("0001", "1000"), ("0000", "00"), ("", "00")] {
+    for (no, branch) in [("0001", "1000"), ("", "00")] {
         let law = parse_law(&format!("<별표>{}</별표>", unit("별표", no, branch)));
         assert!(law.annex_known, "{no}/{branch}");
         assert!(law.annex_unsure, "{no}/{branch}");
@@ -191,4 +191,82 @@ fn annex_doc_non_numeric_number_marks_unsure() {
     assert!(law.annex_known);
     assert!(law.annex_unsure);
     assert!(law.annexes.is_empty());
+}
+
+#[test]
+fn single_unnumbered_annex_0000_is_preserved_not_unsure() {
+    // 법제처 표준: 단일 무번호 [별표]는 별표번호 0000/가지 00으로 기록된다.
+    // 버리면 과징금·과태료 별표 본문이 하위 테이블 검증에서 소실된다.
+    let xml = format!(
+        "<별표>{}</별표>",
+        "<별표단위><별표구분>별표</별표구분><별표번호>0000</별표번호><별표가지번호>00</별표가지번호>\
+         <별표제목>[별표] 과징금의 부과기준(제12조제1항 관련)</별표제목>\
+         <별표내용>과징금 기준을 준수하여야 한다.</별표내용></별표단위>"
+    );
+    let law = parse_law(&xml);
+    assert!(law.annex_known);
+    assert!(!law.annex_unsure, "표준 단일 무번호 별표는 unsure가 아니다");
+    assert_eq!(law.annexes.len(), 1);
+    assert_eq!(law.annexes[0].kind, 1);
+    assert!(law.annexes[0].title.contains("과징금"));
+}
+
+#[test]
+fn unnumbered_annex_with_positive_branch_or_numbered_title_is_unsure() {
+    for (branch, title) in [("01", "[별표] 기준"), ("00", "별표 1 기준")] {
+        let xml = format!(
+            "<별표><별표단위><별표구분>별표</별표구분><별표번호>0000</별표번호><별표가지번호>{branch}</별표가지번호>\
+             <별표제목>{title}</별표제목><별표내용>기준을 준수하여야 한다.</별표내용></별표단위></별표>"
+        );
+        let law = parse_law(&xml);
+        assert!(law.annex_unsure, "{branch}/{title}");
+        assert!(law.annexes.is_empty(), "{branch}/{title}");
+    }
+}
+
+#[test]
+fn ordinbyl_title_kind_and_range_are_restored() {
+    // 자치법규 별표 문서는 구분 칸이 서식이어도 제목 [별표 1]이 정본이고,
+    // 한 단위가 범위(별지 제1~11호 서식)를 담을 수 있다.
+    let xml = "<LawService><자치법규기본정보><자치법규ID>20</자치법규ID><자치법규명>시험조례</자치법규명><자치법규종류>조례</자치법규종류><시행일자>20240101</시행일자><지자체기관명>시험시</지자체기관명></자치법규기본정보>\
+               <별표><별표단위><별표구분>서식</별표구분><별표번호>0001</별표번호><별표가지번호>00</별표가지번호>\
+               <별표제목>[별표 1] 입장료 감경</별표제목><별표내용>감경 기준을 준수하여야 한다.</별표내용></별표단위>\
+               <별표단위><별표구분>서식</별표구분><별표번호>0002</별표번호><별표가지번호>00</별표가지번호>\
+               <별표제목>별지 제1~3호 서식</별표제목><별표내용>신청서를 제출하여야 한다.</별표내용></별표단위></별표></LawService>";
+    let law = parse_doc("ordinbyl-title", "ordinbyl", xml);
+    assert!(law.annex_known);
+    assert!(!law.annex_unsure);
+    let kinds: Vec<i64> = law.annexes.iter().map(|a| a.kind).collect();
+    assert_eq!(kinds, vec![1, 2, 2, 2], "별표 1 + 별지 1~3호");
+}
+
+#[test]
+fn ordinbyl_bare_title_marks_unsure() {
+    let xml = "<LawService><자치법규기본정보><자치법규ID>21</자치법규ID><자치법규명>시험조례</자치법규명><자치법규종류>조례</자치법규종류><시행일자>20240101</시행일자><지자체기관명>시험시</지자체기관명></자치법규기본정보>\
+               <별표><별표단위><별표구분>별표</별표구분><별표번호>0001</별표번호><별표가지번호>00</별표가지번호>\
+               <별표제목>[별표] 이용지원 대상자 및 할인기준</별표제목><별표내용>기준을 준수하여야 한다.</별표내용></별표단위></별표></LawService>";
+    let law = parse_doc("ordinbyl-bare", "ordinbyl", xml);
+    assert!(law.annex_known);
+    assert!(law.annex_unsure, "무번호 자치법규 별표 제목은 unsure");
+}
+
+#[test]
+fn annex_wrapper_with_text_but_no_units_marks_unsure() {
+    let law = parse_law("<별표><별표내용>별표 1 기준표</별표내용></별표>");
+    assert!(law.annex_known);
+    assert!(law.annex_unsure);
+    assert!(law.annexes.is_empty());
+}
+
+#[test]
+fn annex_doc_unnumbered_0000_is_preserved() {
+    let xml = format!(
+        "<법령><기본정보><법령ID>609</법령ID><법령명_한글>테스트법 시행령</법령명_한글><법종구분>대통령령</법종구분><시행일자>20230101</시행일자></기본정보><별표>{}</별표></법령>",
+        "<별표단위><별표구분>별표</별표구분><별표번호>0000</별표번호><별표가지번호>00</별표가지번호>\
+         <별표제목>[별표] 과태료의 부과기준</별표제목><별표내용>과태료 기준을 준수하여야 한다.</별표내용></별표단위>"
+    );
+    let law = parse_doc("licbyl-unnumbered", "licbyl", &xml);
+    assert!(law.annex_known);
+    assert!(!law.annex_unsure);
+    assert_eq!(law.annexes.len(), 1);
 }
