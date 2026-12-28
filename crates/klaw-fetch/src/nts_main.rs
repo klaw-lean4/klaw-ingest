@@ -135,8 +135,10 @@ fn check_rps(flag: &str, rps: f64) -> Result<()> {
 /// NTS 엔드포인트 URL 경계 검사 (#14).
 /// 쿼리·조각·자격 증명이 붙은 주소는 요청 조립을 깨거나 민감 정보를 노출하므로 거부하고,
 /// 평문 `http://` 는 루프백(`localhost`, `127.0.0.0/8`, `::1`) 시험 서버에만 허용한다.
+/// 파싱 실패 오류 메시지에도 원문 URL을 싣지 않아 userinfo(비밀번호 등)가 평문으로 노출되지 않게 한다.
 fn validate_nts_endpoint_url(flag: &str, raw: &str) -> Result<String> {
-    let parsed = url::Url::parse(raw).map_err(|e| anyhow!("{flag} '{raw}' is not a URL: {e}"))?;
+    let parsed = url::Url::parse(raw)
+        .map_err(|e| anyhow!("{flag} is not a valid URL (raw input omitted): {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(anyhow!("{flag} must not carry credentials (userinfo)"));
     }
@@ -1162,19 +1164,55 @@ mod tests {
             );
         }
 
-        // 음성 대조(INV-10): 외부 평문 http·쿼리·조각·자격 증명·기타 스킴은 모두 거부한다.
+        // 음성 대조(INV-10): 외부 평문 http·localhost 접두/접미 사칭·쿼리·조각·
+        // 사용자명/비밀번호 단독 userinfo·기타 스킴은 모두 거부하며,
+        // 파싱 실패 오류 메시지에 원문 비밀번호가 평문으로 노출되지 않아야 한다.
         for bad_url in [
             "http://example.test/action.do",
+            "http://localhost.evil.test/action.do",
+            "http://evil-localhost/action.do",
+            "http://127.0.0.1.evil.test/action.do",
             "https://taxlaw.nts.go.kr/action.do?x=1",
+            "https://taxlaw.nts.go.kr/action.do?",
             "https://taxlaw.nts.go.kr/action.do#frag",
-            "https://user:pass@taxlaw.nts.go.kr/action.do",
+            "https://user:secret_pw@taxlaw.nts.go.kr/action.do",
+            "https://user@taxlaw.nts.go.kr/action.do",
+            "https://:only_pass_token@taxlaw.nts.go.kr/action.do",
             "ftp://taxlaw.nts.go.kr/action.do",
             "not a url",
+            "",
         ] {
+            let err = validate_nts_endpoint_url("--nts-action-url", bad_url)
+                .expect_err(&format!("{bad_url} must be rejected"))
+                .to_string();
+            assert!(!err.contains("secret_pw"), "err leaked secret_pw: {err}");
             assert!(
-                validate_nts_endpoint_url("--nts-action-url", bad_url).is_err(),
-                "{bad_url} must be rejected"
+                !err.contains("only_pass_token"),
+                "err leaked only_pass_token: {err}"
             );
+        }
+
+        // 파싱 실패 경로(잘못된 포트 + userinfo 동반)에서도 원문 자격 증명이 오류 문자열에 남지 않는다.
+        for malformed_with_secret in [
+            "https://user:leak_canary_alpha@host:99999/action.do",
+            "https://:leak_canary_beta@host:99999/action.do",
+            "http://admin:leak_canary_gamma@[::1:bad/action.do",
+        ] {
+            let err = validate_nts_endpoint_url("--nts-action-url", malformed_with_secret)
+                .expect_err("malformed URL must fail")
+                .to_string();
+            for canary in [
+                "leak_canary_alpha",
+                "leak_canary_beta",
+                "leak_canary_gamma",
+                "admin:",
+                "user:",
+            ] {
+                assert!(
+                    !err.contains(canary),
+                    "parse failure error leaked '{canary}': {err}"
+                );
+            }
         }
     }
 }

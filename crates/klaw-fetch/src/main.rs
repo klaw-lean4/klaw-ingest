@@ -210,9 +210,10 @@ fn order_targets(specs: Vec<&'static TargetSpec>) -> Vec<&'static TargetSpec> {
 }
 
 /// `--base-url` 은 API 루트여야 한다. 쿼리·조각·자격 증명이 붙으면 URL 조립이 어긋나고,
-/// 평문 http 는 인증키를 그대로 흘린다 (#767).
+/// 평문 http 는 인증키를 그대로 흘린다 (#767). 파싱 실패 시에도 원문을 싣지 않아 userinfo 노출을 막는다.
 fn validate_base_url(raw: &str) -> Result<String> {
-    let parsed = Url::parse(raw).map_err(|e| anyhow!("--base-url '{raw}' is not a URL: {e}"))?;
+    let parsed = Url::parse(raw)
+        .map_err(|e| anyhow!("--base-url is not a valid URL (raw input omitted): {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(anyhow!(
             "--base-url must not carry credentials (userinfo); pass the key with --oc-file or KLAW_OC"
@@ -545,7 +546,10 @@ mod tests {
         assert!(validate_base_url("https://www.law.go.kr/DRF?x=1").is_err());
         assert!(validate_base_url("https://www.law.go.kr/DRF#frag").is_err());
         assert!(validate_base_url("https://user:pw@example.test/DRF").is_err());
+        assert!(validate_base_url("https://:only_pw@example.test/DRF").is_err());
         assert!(validate_base_url("http://example.test/DRF").is_err());
+        assert!(validate_base_url("http://localhost.evil.test/DRF").is_err());
+        assert!(validate_base_url("http://evil-localhost/DRF").is_err());
         assert!(validate_base_url("http://127.0.0.1:8080/DRF").is_ok());
         assert!(validate_base_url("http://127.0.0.2:8080/DRF").is_ok());
         assert!(validate_base_url("http://[::1]:8080/DRF").is_ok());
@@ -554,6 +558,13 @@ mod tests {
         assert!(validate_base_url("http://10.0.0.1/DRF").is_err());
         assert!(validate_base_url("ftp://example.test/DRF").is_err());
         assert!(validate_base_url("not a url").is_err());
+        let bad_err = validate_base_url("https://user:base_canary_pw@host:99999/DRF")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !bad_err.contains("base_canary_pw") && !bad_err.contains("user:"),
+            "base_url parse error leaked credentials: {bad_err}"
+        );
     }
 
     #[test]
