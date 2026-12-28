@@ -267,34 +267,30 @@ async fn main() -> Result<()> {
             } else {
                 serials
             };
-            let limiter = RateLimiter::new(rps);
-            let mut ok_cnt = 0usize;
-            let mut failed = 0usize;
-            for s in list {
-                match scrape_prec_one(&client, &cfg, &s, None, &limiter).await {
-                    Ok(rec) => {
-                        let ok = count_scrape_status(&rec.status, &mut ok_cnt, &mut failed);
-                        println!(
-                            "== serial {} {} | content {} | gist {} | refs {}",
-                            s,
-                            rec.status,
+            let limiter = Arc::new(RateLimiter::new(rps));
+            let fetch_client = client.clone();
+            let fetch_cfg = cfg.clone();
+            let outcome = run_scrape_loop("serial", list, move |s| {
+                let client = fetch_client.clone();
+                let cfg = fetch_cfg.clone();
+                let limiter = limiter.clone();
+                async move {
+                    let rec = scrape_prec_one(&client, &cfg, &s, None, &limiter).await?;
+                    Ok(ScrapeRecordView {
+                        summary: format!(
+                            "content {} | gist {} | refs {}",
                             rec.content.len(),
                             rec.gist.len(),
                             rec.refs.len()
-                        );
-                        let t: String = rec.title.chars().take(80).collect();
-                        println!("   title: {t}");
-                        if !ok {
-                            eprintln!("== serial {s} ERROR status={} {}", rec.status, rec.msg);
-                        }
-                    }
-                    Err(e) => {
-                        failed += 1;
-                        eprintln!("== serial {s} ERROR {e}");
-                    }
+                        ),
+                        status: rec.status,
+                        msg: rec.msg,
+                        title: rec.title,
+                    })
                 }
-            }
-            if let Err(code) = finish_scrape(ok_cnt, failed)? {
+            })
+            .await?;
+            if let Err(code) = outcome.result {
                 std::process::exit(code);
             }
             Ok(())
@@ -311,42 +307,37 @@ async fn main() -> Result<()> {
             } else {
                 dcm_ids
             };
-            let limiter = RateLimiter::new(rps);
+            let limiter = Arc::new(RateLimiter::new(rps));
             let meta = CgmMeta {
                 org_code,
                 org_name,
                 ..Default::default()
             };
-            let mut ok_cnt = 0usize;
-            let mut failed = 0usize;
-            for dcm_id in list {
-                match scrape_cgm_expc_one(&client, &cfg, &dcm_id, &dcm_id, &meta, &limiter).await {
-                    Ok(rec) => {
-                        let ok = count_scrape_status(&rec.status, &mut ok_cnt, &mut failed);
-                        println!(
-                            "== dcm_id {} {} | reply {} | reason {} | gist {}",
-                            dcm_id,
-                            rec.status,
+            let fetch_client = client.clone();
+            let fetch_cfg = cfg.clone();
+            let outcome = run_scrape_loop("dcm_id", list, move |dcm_id| {
+                let client = fetch_client.clone();
+                let cfg = fetch_cfg.clone();
+                let limiter = limiter.clone();
+                let meta = meta.clone();
+                async move {
+                    let rec = scrape_cgm_expc_one(&client, &cfg, &dcm_id, &dcm_id, &meta, &limiter)
+                        .await?;
+                    Ok(ScrapeRecordView {
+                        summary: format!(
+                            "reply {} | reason {} | gist {}",
                             rec.reply.len(),
                             rec.reason.len(),
                             rec.gist.len()
-                        );
-                        let t: String = rec.title.chars().take(80).collect();
-                        println!("   title: {t}");
-                        if !ok {
-                            eprintln!(
-                                "== dcm_id {dcm_id} ERROR status={} {}",
-                                rec.status, rec.msg
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        failed += 1;
-                        eprintln!("== dcm_id {dcm_id} ERROR {e}");
-                    }
+                        ),
+                        status: rec.status,
+                        msg: rec.msg,
+                        title: rec.title,
+                    })
                 }
-            }
-            if let Err(code) = finish_scrape(ok_cnt, failed)? {
+            })
+            .await?;
+            if let Err(code) = outcome.result {
                 std::process::exit(code);
             }
             Ok(())
@@ -691,6 +682,61 @@ fn finish_scrape(ok: usize, failed: usize) -> Result<std::result::Result<(), i32
     Ok(Ok(()))
 }
 
+/// 단건 수집 레코드의 표시·계수에 필요한 부분만 추린 뷰. `scrape`/`scrape-cgm` 두
+/// 서브커맨드가 같은 루프(`run_scrape_loop`)를 공유하게 해, 계수 배선이 한곳에만 있게 한다.
+struct ScrapeRecordView {
+    status: String,
+    msg: String,
+    summary: String,
+    title: String,
+}
+
+/// `run_scrape_loop` 결과: 계수와 종료 판정(`Err(code)` 면 그 코드로 종료).
+struct ScrapeOutcome {
+    ok_cnt: usize,
+    failed: usize,
+    result: std::result::Result<(), i32>,
+}
+
+/// 단건 수집 루프 본체 (#14). 레코드 상태 계수·오류 로그·종료 판정을 여기서만 수행하므로,
+/// 호출 지점에서 무조건 성공으로 세는 회귀(원래 버그)는 이 루프를 거치는 테스트로 막힌다.
+/// `fetch` 가 `Err` 를 돌려줘도(네트워크 오류 등) 실패로 계수한다.
+async fn run_scrape_loop<F, Fut>(
+    id_label: &str,
+    ids: Vec<String>,
+    mut fetch: F,
+) -> Result<ScrapeOutcome>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<ScrapeRecordView>>,
+{
+    let mut ok_cnt = 0usize;
+    let mut failed = 0usize;
+    for id in ids {
+        match fetch(id.clone()).await {
+            Ok(rec) => {
+                let ok = count_scrape_status(&rec.status, &mut ok_cnt, &mut failed);
+                println!("== {id_label} {id} {} | {}", rec.status, rec.summary);
+                let t: String = rec.title.chars().take(80).collect();
+                println!("   title: {t}");
+                if !ok {
+                    eprintln!("== {id_label} {id} ERROR status={} {}", rec.status, rec.msg);
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                eprintln!("== {id_label} {id} ERROR {e}");
+            }
+        }
+    }
+    let result = finish_scrape(ok_cnt, failed)?;
+    Ok(ScrapeOutcome {
+        ok_cnt,
+        failed,
+        result,
+    })
+}
+
 fn finalize_batch_done(done_path: &Path, stopped: bool, failed: usize) -> Result<std::result::Result<(), i32>> {
     if stopped {
         return Ok(Err(2));
@@ -951,6 +997,75 @@ mod tests {
         }
         assert_eq!((ok, failed), (3, 0));
         assert_eq!(finish_scrape(ok, failed).unwrap(), Ok(()));
+    }
+
+    fn fake_view(status: &str) -> ScrapeRecordView {
+        ScrapeRecordView {
+            status: status.to_string(),
+            msg: "fake".to_string(),
+            summary: "content 0".to_string(),
+            title: "fake title".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn scrape_loop_wiring_counts_non_ok_records_as_failures() {
+        // 음성 대조(INV-10, 배선 가드): 헬퍼가 아니라 두 서브커맨드가 위임하는 루프 자체를
+        // 거친다. 루프가 상태를 보지 않고 무조건 성공으로 세면(원래 #14 버그) 여기서 깨진다.
+        for id_label in ["serial", "dcm_id"] {
+            for status in [
+                nts::STATUS_API_FAIL,
+                STATUS_EMPTY,
+                STATUS_NO_DCM_ID,
+                nts::STATUS_IDENTITY_MISMATCH,
+                "UNKNOWN",
+            ] {
+                let outcome = run_scrape_loop(id_label, vec!["1".to_string()], |_id| async move {
+                    Ok(fake_view(status))
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    (outcome.ok_cnt, outcome.failed),
+                    (0, 1),
+                    "{id_label} {status}"
+                );
+                assert_eq!(outcome.result, Err(1), "{id_label} {status}");
+            }
+        }
+
+        // 혼합 + fetch Err: OK 1건만 성공, 비-OK 와 Err 는 모두 실패로 계수되고 비정상 종료.
+        let outcome = run_scrape_loop(
+            "serial",
+            vec!["ok".to_string(), "bad".to_string(), "err".to_string()],
+            |id| async move {
+                match id.as_str() {
+                    "ok" => Ok(fake_view(STATUS_OK)),
+                    "bad" => Ok(fake_view(nts::STATUS_API_FAIL)),
+                    _ => Err(anyhow!("fake network error")),
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!((outcome.ok_cnt, outcome.failed), (1, 2));
+        assert_eq!(outcome.result, Err(1));
+    }
+
+    #[tokio::test]
+    async fn scrape_loop_wiring_counts_ok_records_as_success() {
+        // 양성 대조(INV-10): 루프를 거친 전건 OK 는 모두 성공으로 계수되고 정상 종료한다.
+        for id_label in ["serial", "dcm_id"] {
+            let outcome = run_scrape_loop(
+                id_label,
+                vec!["1".to_string(), "2".to_string(), "3".to_string()],
+                |_id| async move { Ok(fake_view(STATUS_OK)) },
+            )
+            .await
+            .unwrap();
+            assert_eq!((outcome.ok_cnt, outcome.failed), (3, 0), "{id_label}");
+            assert_eq!(outcome.result, Ok(()), "{id_label}");
+        }
     }
 
     #[test]
