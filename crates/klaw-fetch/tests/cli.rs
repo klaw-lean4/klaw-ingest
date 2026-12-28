@@ -680,6 +680,42 @@ fn nts_cli_scrape_and_scrape_cgm_exit_nonzero_on_non_ok_and_zero_on_ok() {
     assert_ne!(bad_query_code, 0);
     assert!(bad_query_err.contains("query"), "stderr: {bad_query_err}");
 
+    for spoof_host in [
+        "http://localhost.evil.test/action.do",
+        "http://evil-localhost/action.do",
+    ] {
+        let (spoof_code, _, spoof_err) =
+            run_nts(&["--nts-action-url", spoof_host, "scrape", "101"]);
+        assert_ne!(spoof_code, 0, "{spoof_host} must be rejected");
+        assert!(spoof_err.contains("loopback"), "stderr: {spoof_err}");
+    }
+
+    let (pw_only_code, _, pw_only_err) = run_nts(&[
+        "--nts-action-url",
+        "https://:cli_pw_only_canary@taxlaw.nts.go.kr/action.do",
+        "scrape",
+        "101",
+    ]);
+    assert_ne!(pw_only_code, 0);
+    assert!(
+        pw_only_err.contains("credentials") && !pw_only_err.contains("cli_pw_only_canary"),
+        "stderr: {pw_only_err}"
+    );
+
+    let (malformed_cred_code, mal_out, malformed_cred_err) = run_nts(&[
+        "--nts-action-url",
+        "https://user:cli_parse_fail_canary@host:99999/action.do",
+        "scrape",
+        "101",
+    ]);
+    assert_ne!(malformed_cred_code, 0);
+    assert!(
+        !malformed_cred_err.contains("cli_parse_fail_canary")
+            && !malformed_cred_err.contains("user:")
+            && !mal_out.contains("cli_parse_fail_canary"),
+        "credential leaked on parse error: stderr={malformed_cred_err} stdout={mal_out}"
+    );
+
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = std::net::TcpStream::connect(
         action_url
