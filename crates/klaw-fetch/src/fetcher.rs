@@ -2313,9 +2313,31 @@ mod tests {
                     break;
                 };
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    // 본문(ntstDcmId)이 헤더와 다른 패킷으로 올 수 있어 Content-Length 만큼 읽는다.
+                    let mut raw: Vec<u8> = Vec::new();
+                    let mut chunk = vec![0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&raw);
+                        if let Some(head_end) = text.find("\r\n\r\n") {
+                            let want: usize = text[..head_end]
+                                .lines()
+                                .find_map(|line| {
+                                    line.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if raw.len() >= head_end + 4 + want {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw);
                     let first_line = req.lines().next().unwrap_or("");
                     let resp = if fail_all {
                         "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
@@ -2324,11 +2346,37 @@ mod tests {
                             "HTTP/1.1 302 Found\r\nLocation: http://{addr}/qt/USEQTA002P.do?ntstDcmId=990001\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         )
                     } else if first_line.starts_with("POST /action.do") {
+                        // 요청 본문의 ntstDcmId 를 응답 신원으로 되돌려준다 (#14 대조).
+                        // URL 인코딩된 따옴표(%22)의 숫자를 건너뛰고 5자리 이상 숫자열만 본다.
+                        let decoded = req.replace("%22", "\"");
+                        let echo_id: String = decoded
+                            .split("ntstDcmId")
+                            .nth(1)
+                            .map(|rest| {
+                                let mut best = String::new();
+                                let mut cur = String::new();
+                                for c in rest.chars() {
+                                    if c.is_ascii_digit() {
+                                        cur.push(c);
+                                    } else {
+                                        if cur.len() >= 5 && best.is_empty() {
+                                            best = cur.clone();
+                                        }
+                                        cur.clear();
+                                    }
+                                }
+                                if cur.len() >= 5 && best.is_empty() {
+                                    best = cur;
+                                }
+                                best
+                            })
+                            .unwrap_or_default();
                         let body = serde_json::json!({
                             "status": "SUCCESS",
                             "data": {
                                 "ASIQTB002PR01": {
                                     "dcmDVO": {
+                                        "ntstDcmId": echo_id,
                                         "ntstDcmTtl": "모의 국세 판례/해석 제목",
                                         "ntstDcmDscmCntn": "대법원-2025-두-1234",
                                         "ntstDcmRgtDt": "2025.05.10",

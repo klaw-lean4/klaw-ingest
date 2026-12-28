@@ -29,6 +29,7 @@ pub const STATUS_OK: &str = "OK";
 pub const STATUS_EMPTY: &str = "EMPTY_CONTENT";
 pub const STATUS_NO_DCM_ID: &str = "NO_DCM_ID";
 pub const STATUS_API_FAIL: &str = "API_FAIL";
+pub const STATUS_IDENTITY_MISMATCH: &str = "IDENTITY_MISMATCH";
 
 #[derive(Debug, Clone)]
 pub struct NtsEndpointConfig {
@@ -297,7 +298,15 @@ pub fn build_prec_xml(rec: &PrecRecord) -> String {
     push_tag(&mut parts, "선고일자", &rec.date, false);
     push_tag(&mut parts, "선고", "선고", false);
     push_tag(&mut parts, "법원명", &rec.court, false);
-    let court_code = if rec.court == "대법원" { "400201" } else { "400202" };
+    // 법원을 모르면 종류코드를 지어내지 않는다 (#14): 대법원만 400201,
+    // 이름에 "법원"이 있는 하급심만 400202, 그 외(빈 값·헌법재판소 등)는 빈 코드.
+    let court_code = if rec.court == "대법원" {
+        "400201"
+    } else if rec.court.contains("법원") {
+        "400202"
+    } else {
+        ""
+    };
     push_tag(&mut parts, "법원종류코드", court_code, false);
     push_tag(&mut parts, "사건종류명", &rec.evt_kind, true);
     push_tag(&mut parts, "사건종류코드", &rec.evt_kind_code, false);
@@ -665,6 +674,32 @@ fn extract_refs(action_obj: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// 응답 신원(`dcmDVO.ntstDcmId`)을 숫자 문자열로 정규화한다. 선행 0 차이는
+/// 같은 식별자로 보되, 빈 값·비숫자·불리언·실수는 신원 없음으로 접는다 (#14).
+fn normalized_dcm_id(value: &Value) -> Option<String> {
+    let raw = match value {
+        Value::String(text) => text.trim().to_string(),
+        Value::Number(num) => num.as_u64()?.to_string(),
+        _ => return None,
+    };
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let stripped = raw.trim_start_matches('0');
+    Some(if stripped.is_empty() { "0" } else { stripped }.to_string())
+}
+
+/// 응답이 요청한 `dcm_id` 의 문서인지 대조한다. 신원 부재·불일치는 모두 거짓이라
+/// 타 사건 본문이 요청 serial 로 저장되는 침묵 오염을 막는다 (#14, INV-04).
+fn identity_matches(dvo: &Value, requested_dcm_id: &str) -> bool {
+    let Some(expected) = normalized_dcm_id(&Value::String(requested_dcm_id.to_string())) else {
+        return false;
+    };
+    dvo.get("ntstDcmId")
+        .and_then(normalized_dcm_id)
+        .is_some_and(|actual| actual == expected)
+}
+
 pub fn parse_prec_response(
     serial: &str,
     dcm_id: String,
@@ -702,6 +737,26 @@ pub fn parse_prec_response(
         .cloned()
         .unwrap_or(Value::Null);
     let dvo = a.get("dcmDVO").cloned().unwrap_or(Value::Null);
+    if !identity_matches(&dvo, &dcm_id) {
+        return PrecRecord {
+            serial: serial.to_string(),
+            status: STATUS_IDENTITY_MISMATCH.to_string(),
+            msg: format!("nts identity mismatch: expected ntstDcmId {dcm_id}"),
+            ntst_dcm_id: dcm_id,
+            title: String::new(),
+            case_no: String::new(),
+            date: String::new(),
+            court: String::new(),
+            r#type: String::new(),
+            evt_kind: String::new(),
+            evt_kind_code: String::new(),
+            gist: String::new(),
+            refs: String::new(),
+            ref_precs: String::new(),
+            content: String::new(),
+            xml: String::new(),
+        };
+    }
     let content = extract_html_content(&a);
     let case_no = dvo
         .get("ntstDcmDscmCntn")
@@ -826,6 +881,28 @@ pub fn parse_cgm_expc_response(
         .cloned()
         .unwrap_or(Value::Null);
     let dvo = a.get("dcmDVO").cloned().unwrap_or(Value::Null);
+    if !identity_matches(&dvo, &dcm_id) {
+        return CgmExpcRecord {
+            serial: serial.to_string(),
+            status: STATUS_IDENTITY_MISMATCH.to_string(),
+            msg: format!("nts identity mismatch: expected ntstDcmId {dcm_id}"),
+            ntst_dcm_id: dcm_id,
+            title: String::new(),
+            doc_no: String::new(),
+            date: String::new(),
+            org_code: String::new(),
+            org_name: String::new(),
+            inq_code: String::new(),
+            inq_name: String::new(),
+            reg_dt: String::new(),
+            gist: String::new(),
+            reply: String::new(),
+            reason: String::new(),
+            refs: String::new(),
+            data_date: String::new(),
+            xml: String::new(),
+        };
+    }
     let html_content = extract_html_content(&a);
     let gist = dvo
         .get("ntstDcmGistCntn")
@@ -1128,6 +1205,7 @@ mod tests {
             "data": {
                 "ASIQTB002PR01": {
                     "dcmDVO": {
+                        "ntstDcmId": "010000000000053861",
                         "ntstDcmTtl": "연부연납이자율 적용여부",
                         "ntstDcmDscmCntn": "제도46014-11132",
                         "ntstDcmRgtDt": "2001.05.16",
@@ -1226,6 +1304,152 @@ mod tests {
         assert_eq!(map["100"].kind_name, "A&B");
         assert!(!map.contains_key("200"));
         assert!(!map.contains_key("300"));
+    }
+
+
+    fn prec_payload(dvo: Value) -> Value {
+        json!({
+            "status": "SUCCESS",
+            "data": {
+                "ASIQTB002PR01": {
+                    "dcmDVO": dvo,
+                    "dcmHwpEditorDVOList": [
+                        {"dcmFleTy": "html", "dcmFleByte": "<p>타 사건 본문</p>"}
+                    ]
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn parse_prec_response_requires_matching_identity() {
+        // Positive: 응답 신원이 요청 dcm_id 와 일치하면 OK.
+        let ok = prec_payload(json!({
+            "ntstDcmId": "990001",
+            "ntstDcmTtl": "제목",
+            "ntstDcmDscmCntn": "대법원-2025-두-1234",
+            "ntstDcmRgtDt": "2025.05.10"
+        }));
+        let rec = parse_prec_response("1002", "990001".into(), &ok, None);
+        assert_eq!(rec.status, STATUS_OK);
+        assert!(rec.xml.contains("<판례정보일련번호>1002</판례정보일련번호>"));
+
+        // Positive: 숫자형 신원과 선행 0 차이는 같은 식별자로 인정한다.
+        for id_value in [json!(990001), json!("0990001"), json!(" 990001 ")] {
+            let payload = prec_payload(json!({
+                "ntstDcmId": id_value,
+                "ntstDcmDscmCntn": "대법원-2025-두-1234"
+            }));
+            let rec = parse_prec_response("1002", "990001".into(), &payload, None);
+            assert_eq!(rec.status, STATUS_OK, "identity {id_value} must match");
+        }
+
+        // Negative: 본문이 비어도 신원 불일치가 EMPTY 로 가려지지 않는다.
+        let empty_other = json!({
+            "status": "SUCCESS",
+            "data": {"ASIQTB002PR01": {"dcmDVO": {"ntstDcmId": "990002"}}}
+        });
+        let rec = parse_prec_response("1002", "990001".into(), &empty_other, None);
+        assert_eq!(rec.status, STATUS_IDENTITY_MISMATCH);
+        assert!(rec.xml.is_empty());
+
+        // Negative: dcmDVO 부재 + 본문 존재여도 OK 아님, XML 생성 금지 (#14).
+        let no_dvo = json!({
+            "status": "SUCCESS",
+            "data": {"ASIQTB002PR01": {
+                "dcmHwpEditorDVOList": [{"dcmFleTy": "html", "dcmFleByte": "<p>본문</p>"}]
+            }}
+        });
+        let rec = parse_prec_response("1002", "990001".into(), &no_dvo, None);
+        assert_eq!(rec.status, STATUS_IDENTITY_MISMATCH, "missing identity must not be OK");
+        assert!(rec.xml.is_empty(), "missing identity must not produce XML");
+
+        // Negative: 다른 사건 신원 + 본문이면 OK 아님.
+        let other = prec_payload(json!({
+            "ntstDcmId": "990002",
+            "ntstDcmTtl": "타 사건",
+            "ntstDcmDscmCntn": "대법원-2025-두-9999",
+            "ntstDcmRgtDt": "2025.05.10"
+        }));
+        let rec = parse_prec_response("1002", "990001".into(), &other, None);
+        assert_eq!(rec.status, STATUS_IDENTITY_MISMATCH, "mismatched identity must not be OK");
+        assert!(rec.xml.is_empty());
+
+        // Negative: 신원 필드가 빈 문자열/비숫자면 OK 아님.
+        for bad_id in [json!(""), json!("  "), json!("990001x"), json!(null), json!(true)] {
+            let payload = prec_payload(json!({
+                "ntstDcmId": bad_id,
+                "ntstDcmDscmCntn": "대법원-2025-두-1234"
+            }));
+            let rec = parse_prec_response("1002", "990001".into(), &payload, None);
+            assert_eq!(rec.status, STATUS_IDENTITY_MISMATCH, "bad identity {bad_id} must not be OK");
+            assert!(rec.xml.is_empty());
+        }
+    }
+
+    #[test]
+    fn parse_cgm_expc_response_requires_matching_identity() {
+        let meta = CgmMeta {
+            name: "카탈로그 제목".into(),
+            kind: "질의-1".into(),
+            eff: "20250510".into(),
+            ..Default::default()
+        };
+        let body = json!([{"dcmFleTy": "html", "dcmFleByte": "<p>본문</p>"}]);
+        // Negative: dcmDVO 부재여도 카탈로그 메타+본문으로 OK 되면 안 된다 (#14).
+        let no_dvo = json!({
+            "status": "SUCCESS",
+            "data": {"ASIQTB002PR01": {"dcmHwpEditorDVOList": body}}
+        });
+        let rec = parse_cgm_expc_response("2001", "010000000000053861".into(), &no_dvo, &meta);
+        assert_eq!(rec.status, STATUS_IDENTITY_MISMATCH, "missing identity must not be OK");
+        assert!(rec.xml.is_empty());
+
+        // Negative: 다른 사건 신원.
+        let other = json!({
+            "status": "SUCCESS",
+            "data": {"ASIQTB002PR01": {
+                "dcmDVO": {"ntstDcmId": "010000000000053862", "ntstDcmGistCntn": "질의"},
+                "dcmHwpEditorDVOList": body
+            }}
+        });
+        let rec = parse_cgm_expc_response("2001", "010000000000053861".into(), &other, &meta);
+        assert_eq!(rec.status, STATUS_IDENTITY_MISMATCH, "mismatched identity must not be OK");
+        assert!(rec.xml.is_empty());
+    }
+
+    #[test]
+    fn build_prec_xml_does_not_fabricate_court_code() {
+        let base = PrecRecord {
+            serial: "1".into(),
+            status: STATUS_OK.into(),
+            msg: String::new(),
+            ntst_dcm_id: "990001".into(),
+            title: "제목".into(),
+            case_no: String::new(),
+            date: "20250101".into(),
+            court: String::new(),
+            r#type: String::new(),
+            evt_kind: String::new(),
+            evt_kind_code: String::new(),
+            gist: String::new(),
+            refs: String::new(),
+            ref_precs: String::new(),
+            content: "본문".into(),
+            xml: String::new(),
+        };
+        // Negative: 법원 미상/헌법재판소를 하급심 코드로 지어내지 않는다.
+        for court in ["", "헌법재판소"] {
+            let rec = PrecRecord { court: court.into(), ..base.clone() };
+            let xml = build_prec_xml(&rec);
+            assert!(!xml.contains("400202"), "court {court:?} must not fabricate 400202: {xml}");
+            assert!(!xml.contains("400201"), "court {court:?} must not fabricate 400201: {xml}");
+        }
+        // Positive: 하급심 법원은 400202, 대법원은 400201.
+        let lower = PrecRecord { court: "서울고등법원".into(), ..base.clone() };
+        assert!(build_prec_xml(&lower).contains("<법원종류코드>400202</법원종류코드>"));
+        let supreme = PrecRecord { court: "대법원".into(), ..base };
+        assert!(build_prec_xml(&supreme).contains("<법원종류코드>400201</법원종류코드>"));
     }
 
     #[tokio::test]
