@@ -34,6 +34,14 @@ use tokio::sync::Semaphore;
 #[derive(Debug, Parser)]
 #[command(name = "klaw-fetch-nts", about = "국세법령정보시스템 판례·법령해석 본문 수집기 (Rust)")]
 struct Cli {
+    /// taxlaw.nts.go.kr action.do URL (http:// 는 루프백 시험 서버에만 허용)
+    #[arg(long, global = true, default_value = nts::DEFAULT_ACTION_URL)]
+    nts_action_url: String,
+
+    /// law.go.kr precInfoP.do URL for prec -> ntstDcmId redirect lookup (http:// 는 루프백만 허용)
+    #[arg(long, global = true, default_value = nts::DEFAULT_LAW_PREC_URL)]
+    nts_law_prec_url: String,
+
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -122,6 +130,37 @@ fn check_rps(flag: &str, rps: f64) -> Result<()> {
         return Err(anyhow!("{flag} must be a finite number > 0, got {rps}"));
     }
     Ok(())
+}
+
+/// NTS 엔드포인트 URL 경계 검사 (#14).
+/// 쿼리·조각·자격 증명이 붙은 주소는 요청 조립을 깨거나 민감 정보를 노출하므로 거부하고,
+/// 평문 `http://` 는 루프백(`localhost`, `127.0.0.0/8`, `::1`) 시험 서버에만 허용한다.
+fn validate_nts_endpoint_url(flag: &str, raw: &str) -> Result<String> {
+    let parsed = url::Url::parse(raw).map_err(|e| anyhow!("{flag} '{raw}' is not a URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(anyhow!("{flag} must not carry credentials (userinfo)"));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(anyhow!("{flag} must not carry a query or fragment"));
+    }
+    match parsed.scheme() {
+        "https" => {}
+        "http" => {
+            let loopback = match parsed.host() {
+                Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+            if !loopback {
+                return Err(anyhow!(
+                    "{flag} http:// is allowed only for loopback test servers; use https"
+                ));
+            }
+        }
+        other => return Err(anyhow!("unsupported {flag} scheme '{other}': use https")),
+    }
+    Ok(raw.to_string())
 }
 
 /// catalog 의 serial 을 staging 하위 파일 경로로 조립한다. `../../evil` 같은 값은 거부한다 (#767).
@@ -256,8 +295,11 @@ fn load_cgm_items(
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let cfg = NtsEndpointConfig {
+        action_url: validate_nts_endpoint_url("--nts-action-url", &cli.nts_action_url)?,
+        law_prec_url: validate_nts_endpoint_url("--nts-law-prec-url", &cli.nts_law_prec_url)?,
+    };
     let client = Arc::new(make_nts_client()?);
-    let cfg = NtsEndpointConfig::default();
 
     match cli.cmd {
         Cmd::Scrape { serials, rps } => {
@@ -290,9 +332,7 @@ async fn main() -> Result<()> {
                 }
             })
             .await?;
-            if let Err(code) = outcome.result {
-                std::process::exit(code);
-            }
+            exit_on_scrape_failure(&outcome);
             Ok(())
         }
         Cmd::ScrapeCgm {
@@ -337,9 +377,7 @@ async fn main() -> Result<()> {
                 }
             })
             .await?;
-            if let Err(code) = outcome.result {
-                std::process::exit(code);
-            }
+            exit_on_scrape_failure(&outcome);
             Ok(())
         }
         Cmd::Batch {
@@ -692,14 +730,18 @@ struct ScrapeRecordView {
 }
 
 /// `run_scrape_loop` 결과: 계수와 종료 판정(`Err(code)` 면 그 코드로 종료).
+/// 루프가 이 구조체의 `ok_cnt`·`failed` 를 직접 갱신한 뒤 `finish_scrape` 로 넘겨
+/// `DONE` 로그와 종료 판정을 확정한다.
 struct ScrapeOutcome {
-    // 운영 경로에서는 finish_scrape 의 DONE 로그로 이미 나가고,
-    // 여기서는 배선 회귀 시험이 계수 자체를 단언하려고 읽는다.
-    #[cfg_attr(not(test), allow(dead_code))]
     ok_cnt: usize,
-    #[cfg_attr(not(test), allow(dead_code))]
     failed: usize,
     result: std::result::Result<(), i32>,
+}
+
+fn exit_on_scrape_failure(outcome: &ScrapeOutcome) {
+    if let Err(code) = outcome.result {
+        std::process::exit(code);
+    }
 }
 
 /// 단건 수집 루프 본체 (#14). 레코드 상태 계수·오류 로그·종료 판정을 여기서만 수행하므로,
@@ -714,12 +756,16 @@ where
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = Result<ScrapeRecordView>>,
 {
-    let mut ok_cnt = 0usize;
-    let mut failed = 0usize;
+    let mut outcome = ScrapeOutcome {
+        ok_cnt: 0,
+        failed: 0,
+        result: Ok(()),
+    };
     for id in ids {
         match fetch(id.clone()).await {
             Ok(rec) => {
-                let ok = count_scrape_status(&rec.status, &mut ok_cnt, &mut failed);
+                let ok =
+                    count_scrape_status(&rec.status, &mut outcome.ok_cnt, &mut outcome.failed);
                 println!("== {id_label} {id} {} | {}", rec.status, rec.summary);
                 let t: String = rec.title.chars().take(80).collect();
                 println!("   title: {t}");
@@ -728,17 +774,13 @@ where
                 }
             }
             Err(e) => {
-                failed += 1;
+                outcome.failed += 1;
                 eprintln!("== {id_label} {id} ERROR {e}");
             }
         }
     }
-    let result = finish_scrape(ok_cnt, failed)?;
-    Ok(ScrapeOutcome {
-        ok_cnt,
-        failed,
-        result,
-    })
+    outcome.result = finish_scrape(outcome.ok_cnt, outcome.failed)?;
+    Ok(outcome)
 }
 
 fn finalize_batch_done(done_path: &Path, stopped: bool, failed: usize) -> Result<std::result::Result<(), i32>> {
@@ -1102,5 +1144,37 @@ mod tests {
         ];
         join_batch_handles(handles, &fail_cnt).await;
         assert_eq!(fail_cnt.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn validate_nts_endpoint_url_enforces_https_or_loopback_without_query_or_userinfo() {
+        // 양성 대조(INV-10): 기본 https 와 루프백 http(IPv4·IPv6·localhost)는 통과한다.
+        for ok_url in [
+            nts::DEFAULT_ACTION_URL,
+            nts::DEFAULT_LAW_PREC_URL,
+            "http://127.0.0.1:18080/action.do",
+            "http://[::1]:18080/precInfoP.do",
+            "http://localhost:18080/action.do",
+        ] {
+            assert_eq!(
+                validate_nts_endpoint_url("--nts-action-url", ok_url).unwrap(),
+                ok_url
+            );
+        }
+
+        // 음성 대조(INV-10): 외부 평문 http·쿼리·조각·자격 증명·기타 스킴은 모두 거부한다.
+        for bad_url in [
+            "http://example.test/action.do",
+            "https://taxlaw.nts.go.kr/action.do?x=1",
+            "https://taxlaw.nts.go.kr/action.do#frag",
+            "https://user:pass@taxlaw.nts.go.kr/action.do",
+            "ftp://taxlaw.nts.go.kr/action.do",
+            "not a url",
+        ] {
+            assert!(
+                validate_nts_endpoint_url("--nts-action-url", bad_url).is_err(),
+                "{bad_url} must be rejected"
+            );
+        }
     }
 }

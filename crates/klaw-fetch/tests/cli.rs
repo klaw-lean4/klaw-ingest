@@ -16,13 +16,43 @@ fn bin_path() -> std::path::PathBuf {
         .parent()
         .and_then(|deps| deps.parent())
         .expect("target dir")
-        .join("klaw-fetch");
+        .join(format!("klaw-fetch{}", std::env::consts::EXE_SUFFIX));
     assert!(
         candidate.exists(),
         "klaw-fetch binary not found at {}",
         candidate.display()
     );
     candidate
+}
+
+fn nts_bin_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("CARGO_BIN_EXE_klaw-fetch-nts") {
+        return std::path::PathBuf::from(p);
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    let candidate = exe
+        .parent()
+        .and_then(|deps| deps.parent())
+        .expect("target dir")
+        .join(format!("klaw-fetch-nts{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        candidate.exists(),
+        "klaw-fetch-nts binary not found at {}",
+        candidate.display()
+    );
+    candidate
+}
+
+fn run_nts(args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(nts_bin_path())
+        .args(args)
+        .output()
+        .expect("run klaw-fetch-nts");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
 }
 
 fn run(args: &[&str]) -> (i32, String, String) {
@@ -267,4 +297,394 @@ fn cli_exits_130_and_records_interrupted_phase_on_sigint() {
     assert_eq!(st["law"]["phase"], "interrupted", "{st_raw}");
     assert!(!snap_dir.join("law/catalog.jsonl").exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 로컬 루프백 HTTP 서버로 `klaw-fetch-nts` 자식 프로세스의 실제 종료 코드를 검증한다 (#14).
+/// 요청 본문(`Content-Length`)까지 모두 읽고 응답해야 커널 TCP RST 경합이 생기지 않는다.
+fn spawn_mock_nts_server() -> (
+    String,
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock nts server");
+    let addr = listener.local_addr().expect("local_addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
+
+    let handle = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut buf = Vec::with_capacity(2048);
+            let mut chunk = [0u8; 1024];
+            let mut header_end = None;
+            while header_end.is_none() {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                    }
+                }
+            }
+            let Some(hend) = header_end else {
+                continue;
+            };
+            let head_str = String::from_utf8_lossy(&buf[..hend]).into_owned();
+            let content_len = head_str
+                .lines()
+                .find_map(|ln| {
+                    let (k, v) = ln.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while buf.len() < hend + content_len {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let first_line = head_str.lines().next().unwrap_or("");
+            let body_str = String::from_utf8_lossy(&buf[hend..]).into_owned();
+
+            let (ctype, resp_body) = if first_line.starts_with("GET /precInfoP.do") {
+                if first_line.contains("precSeq=101") {
+                    ("text/html; charset=UTF-8", "<html><body>ntstDcmId=9101</body></html>".to_string())
+                } else if first_line.contains("precSeq=102") {
+                    ("text/html; charset=UTF-8", "<html><body>ntstDcmId=9102</body></html>".to_string())
+                } else if first_line.contains("precSeq=103") {
+                    ("text/html; charset=UTF-8", "<html><body>ntstDcmId=9103</body></html>".to_string())
+                } else if first_line.contains("precSeq=104") {
+                    ("text/html; charset=UTF-8", "<html><body>ntstDcmId=9104</body></html>".to_string())
+                } else if first_line.contains("precSeq=105") {
+                    ("text/html; charset=UTF-8", "<html><body>ntstDcmId=9105</body></html>".to_string())
+                } else {
+                    // NO_DCM_ID (정상 HTML 이지만 ntstDcmId 링크가 없는 경우)
+                    ("text/html; charset=UTF-8", "<html><body>no nts document link</body></html>".to_string())
+                }
+            } else {
+                // POST /action.do: URL 인코딩된 paramData 에서 ntstDcmId 숫자열을 찾는다.
+                let decoded = body_str
+                    .replace("%22", "\"")
+                    .replace("%3A", ":")
+                    .replace("%2C", ",")
+                    .replace("%7B", "{")
+                    .replace("%7D", "}")
+                    .replace('+', " ");
+                let json_payload = if decoded.contains("\"ntstDcmId\":\"9101\"")
+                    || decoded.contains("\"ntstDcmId\": \"9101\"")
+                {
+                    serde_json::json!({
+                        "status": "SUCCESS",
+                        "data": {
+                            "ASIQTB002PR01": {
+                                "dcmDVO": {
+                                    "ntstDcmId": "9101",
+                                    "ntstDcmTtl": "정상 판례 101",
+                                    "ntstDcmDscmCntn": "대법원-2026두101",
+                                    "ntstDcmClCd": "09",
+                                    "ntstDcmRgtDt": "20260101",
+                                    "ntstDcmGistCntn": "판결 요지"
+                                },
+                                "dcmHwpEditorDVOList": [
+                                    {"dcmFleTy": "html", "dcmFleByte": "<p>판례 본문 텍스트입니다.</p>"}
+                                ]
+                            }
+                        }
+                    })
+                } else if decoded.contains("\"ntstDcmId\":\"9105\"")
+                    || decoded.contains("\"ntstDcmId\": \"9105\"")
+                {
+                    serde_json::json!({
+                        "status": "SUCCESS",
+                        "data": {
+                            "ASIQTB002PR01": {
+                                "dcmDVO": {
+                                    "ntstDcmId": "9105",
+                                    "ntstDcmTtl": "정상 판례 105",
+                                    "ntstDcmDscmCntn": "대법원-2026두105",
+                                    "ntstDcmClCd": "09",
+                                    "ntstDcmRgtDt": "20260102",
+                                    "ntstDcmGistCntn": "판결 요지 2"
+                                },
+                                "dcmHwpEditorDVOList": [
+                                    {"dcmFleTy": "html", "dcmFleByte": "<p>두 번째 판례 본문입니다.</p>"}
+                                ]
+                            }
+                        }
+                    })
+                } else if decoded.contains("\"ntstDcmId\":\"9103\"")
+                    || decoded.contains("\"ntstDcmId\": \"9103\"")
+                {
+                    // EMPTY_CONTENT (SUCCESS 이지만 본문 비어 있음)
+                    serde_json::json!({
+                        "status": "SUCCESS",
+                        "data": {
+                            "ASIQTB002PR01": {
+                                "dcmDVO": {
+                                    "ntstDcmId": "9103",
+                                    "ntstDcmTtl": "빈 본문 문서"
+                                },
+                                "dcmHwpEditorDVOList": []
+                            }
+                        }
+                    })
+                } else if decoded.contains("\"ntstDcmId\":\"9104\"")
+                    || decoded.contains("\"ntstDcmId\": \"9104\"")
+                {
+                    // IDENTITY_MISMATCH (요청 ID 와 응답 ntstDcmId 불일치)
+                    serde_json::json!({
+                        "status": "SUCCESS",
+                        "data": {
+                            "ASIQTB002PR01": {
+                                "dcmDVO": {
+                                    "ntstDcmId": "9999",
+                                    "ntstDcmTtl": "신원 불일치 문서",
+                                    "ntstDcmRplyCntn": "다른 문서 본문"
+                                },
+                                "dcmHwpEditorDVOList": [
+                                    {"dcmFleTy": "html", "dcmFleByte": "<p>다른 문서</p>"}
+                                ]
+                            }
+                        }
+                    })
+                } else if decoded.contains("\"ntstDcmId\":\"010000000000053861\"")
+                    || decoded.contains("\"ntstDcmId\": \"010000000000053861\"")
+                {
+                    serde_json::json!({
+                        "status": "SUCCESS",
+                        "data": {
+                            "ASIQTB002PR01": {
+                                "dcmDVO": {
+                                    "ntstDcmId": "010000000000053861",
+                                    "ntstDcmTtl": "정상 법령해석",
+                                    "ntstDcmRplyCntn": "법령해석 회신 본문"
+                                }
+                            }
+                        }
+                    })
+                } else if decoded.contains("\"ntstDcmId\":\"010000000000053862\"")
+                    || decoded.contains("\"ntstDcmId\": \"010000000000053862\"")
+                {
+                    serde_json::json!({
+                        "status": "SUCCESS",
+                        "data": {
+                            "ASIQTB002PR01": {
+                                "dcmDVO": {
+                                    "ntstDcmId": "010000000000053862",
+                                    "ntstDcmTtl": "정상 법령해석 2",
+                                    "ntstDcmRplyCntn": "법령해석 회신 본문 2"
+                                }
+                            }
+                        }
+                    })
+                } else {
+                    // API_FAIL (예: 9102 또는 cgm 9202)
+                    serde_json::json!({
+                        "status": "FAIL",
+                        "message": "upstream failure"
+                    })
+                };
+                ("application/json; charset=UTF-8", json_payload.to_string())
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    (
+        format!("http://{addr}/action.do"),
+        format!("http://{addr}/precInfoP.do"),
+        stop,
+        handle,
+    )
+}
+
+#[test]
+fn nts_cli_scrape_and_scrape_cgm_exit_nonzero_on_non_ok_and_zero_on_ok() {
+    let (action_url, prec_url, stop, handle) = spawn_mock_nts_server();
+
+    // 1. 음성 대조(INV-10, `scrape`): 비-OK 상태(`API_FAIL`, `EMPTY_CONTENT`,
+    //    `IDENTITY_MISMATCH`, `NO_DCM_ID`) 단건 및 혼합 수집은 실제 프로세스가 exit 1 로 종료한다.
+    for (serial, expected_status) in [
+        ("102", "API_FAIL"),
+        ("103", "EMPTY_CONTENT"),
+        ("104", "IDENTITY_MISMATCH"),
+        ("199", "NO_DCM_ID"),
+    ] {
+        let (code, stdout, stderr) = run_nts(&[
+            "--nts-action-url",
+            &action_url,
+            "--nts-law-prec-url",
+            &prec_url,
+            "scrape",
+            "--rps",
+            "1000",
+            serial,
+        ]);
+        assert_eq!(
+            code, 1,
+            "scrape {serial} ({expected_status}) must exit 1 (stdout: {stdout}, stderr: {stderr})"
+        );
+        assert!(
+            stdout.contains(&format!("== serial {serial} {expected_status}")),
+            "stdout missing status {expected_status}: {stdout}"
+        );
+        assert!(
+            stdout.contains("DONE ok=0 failed=1"),
+            "stdout missing DONE ok=0 failed=1: {stdout}"
+        );
+        assert!(
+            stderr.contains(&format!("ERROR status={expected_status}")),
+            "stderr missing ERROR status={expected_status}: {stderr}"
+        );
+    }
+
+    // `scrape` 혼합(OK 1건 + API_FAIL 1건) => DONE ok=1 failed=1, exit 1.
+    let (code_mix, stdout_mix, stderr_mix) = run_nts(&[
+        "--nts-action-url",
+        &action_url,
+        "--nts-law-prec-url",
+        &prec_url,
+        "scrape",
+        "--rps",
+        "1000",
+        "101",
+        "102",
+    ]);
+    assert_eq!(code_mix, 1, "mixed scrape must exit 1 (stderr: {stderr_mix})");
+    assert!(stdout_mix.contains("DONE ok=1 failed=1"), "stdout: {stdout_mix}");
+
+    // 2. 양성 대조(INV-10, `scrape`): 전건 `OK` 이면 실제 프로세스가 exit 0 으로 종료한다.
+    let (code_ok, stdout_ok, stderr_ok) = run_nts(&[
+        "--nts-action-url",
+        &action_url,
+        "--nts-law-prec-url",
+        &prec_url,
+        "scrape",
+        "--rps",
+        "1000",
+        "101",
+        "105",
+    ]);
+    assert_eq!(code_ok, 0, "all-OK scrape must exit 0 (stderr: {stderr_ok})");
+    assert!(stdout_ok.contains("DONE ok=2 failed=0"), "stdout: {stdout_ok}");
+    assert!(stderr_ok.is_empty(), "unexpected stderr on all-OK scrape: {stderr_ok}");
+
+    // 3. 음성 대조(INV-10, `scrape-cgm`): 비-OK 상태(`API_FAIL`, `EMPTY_CONTENT`,
+    //    `IDENTITY_MISMATCH`) 단건 및 혼합 수집도 실제 프로세스가 exit 1 로 종료한다.
+    for (dcm_id, expected_status) in [
+        ("9202", "API_FAIL"),
+        ("9103", "EMPTY_CONTENT"),
+        ("9104", "IDENTITY_MISMATCH"),
+    ] {
+        let (code, stdout, stderr) = run_nts(&[
+            "--nts-action-url",
+            &action_url,
+            "--nts-law-prec-url",
+            &prec_url,
+            "scrape-cgm",
+            "--rps",
+            "1000",
+            dcm_id,
+        ]);
+        assert_eq!(
+            code, 1,
+            "scrape-cgm {dcm_id} ({expected_status}) must exit 1 (stdout: {stdout}, stderr: {stderr})"
+        );
+        assert!(
+            stdout.contains("DONE ok=0 failed=1"),
+            "stdout missing DONE ok=0 failed=1: {stdout}"
+        );
+        assert!(
+            stderr.contains(&format!("ERROR status={expected_status}")),
+            "stderr missing ERROR status={expected_status}: {stderr}"
+        );
+    }
+
+    let (code_cgm_mix, stdout_cgm_mix, _) = run_nts(&[
+        "--nts-action-url",
+        &action_url,
+        "--nts-law-prec-url",
+        &prec_url,
+        "scrape-cgm",
+        "--rps",
+        "1000",
+        "010000000000053861",
+        "9202",
+    ]);
+    assert_eq!(code_cgm_mix, 1, "mixed scrape-cgm must exit 1");
+    assert!(
+        stdout_cgm_mix.contains("DONE ok=1 failed=1"),
+        "stdout: {stdout_cgm_mix}"
+    );
+
+    // 4. 양성 대조(INV-10, `scrape-cgm`): 전건 `OK` 이면 실제 프로세스가 exit 0 으로 종료한다.
+    let (code_cgm_ok, stdout_cgm_ok, stderr_cgm_ok) = run_nts(&[
+        "--nts-action-url",
+        &action_url,
+        "--nts-law-prec-url",
+        &prec_url,
+        "scrape-cgm",
+        "--rps",
+        "1000",
+        "010000000000053861",
+        "010000000000053862",
+    ]);
+    assert_eq!(
+        code_cgm_ok, 0,
+        "all-OK scrape-cgm must exit 0 (stderr: {stderr_cgm_ok})"
+    );
+    assert!(
+        stdout_cgm_ok.contains("DONE ok=2 failed=0"),
+        "stdout: {stdout_cgm_ok}"
+    );
+    assert!(
+        stderr_cgm_ok.is_empty(),
+        "unexpected stderr on all-OK scrape-cgm: {stderr_cgm_ok}"
+    );
+
+    // 5. 엔드포인트 URL 경계 거부(음성 대조): 외부 평문 http 와 쿼리 포함 URL 은 요청 전에 거부된다.
+    let (bad_http_code, _, bad_http_err) = run_nts(&[
+        "--nts-action-url",
+        "http://example.test/action.do",
+        "scrape",
+        "101",
+    ]);
+    assert_ne!(bad_http_code, 0);
+    assert!(bad_http_err.contains("loopback"), "stderr: {bad_http_err}");
+
+    let (bad_query_code, _, bad_query_err) = run_nts(&[
+        "--nts-law-prec-url",
+        "https://www.law.go.kr/LSW/precInfoP.do?x=1",
+        "scrape",
+        "101",
+    ]);
+    assert_ne!(bad_query_code, 0);
+    assert!(bad_query_err.contains("query"), "stderr: {bad_query_err}");
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(
+        action_url
+            .trim_start_matches("http://")
+            .trim_end_matches("/action.do"),
+    );
+    let _ = handle.join();
 }

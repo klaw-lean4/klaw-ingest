@@ -45,7 +45,7 @@ KLAW_OC=<인증키> target/release/klaw-fetch \
 - `--nts-staging <dir>` / `--nts-limit <n>`: 기존 스테이징 XML 하드링크 재사용 및 라이브 NTS 요청 수 상한(잘린 몫이 있으면 `incomplete` 로 끝납니다)
 - `--rps`·`--nts-rps` 는 유한한 양수, `--workers`·`--nts-workers` 는 `1..=512` 만 받고, 없는 `--reuse-from`·`--nts-staging` 경로와 `--targets` 의 중복 항목은 실행 전에 걸러집니다.
 
-단독 국세법령정보시스템 CLI(`klaw-fetch-nts`)도 판례(`batch`, `scrape`)와 법령해석(`batch-cgm`, `scrape-cgm`)을 지원합니다.
+단독 국세법령정보시스템 CLI(`klaw-fetch-nts`)도 판례(`batch`, `scrape`)와 법령해석(`batch-cgm`, `scrape-cgm`)을 지원하며, 시험용 엔드포인트 재지정 옵션(`--nts-action-url`, `--nts-law-prec-url`; `http://`는 루프백 전용, 쿼리·조각·자격 증명 거부)을 제공합니다.
 
 ## 환경변수
 
