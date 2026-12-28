@@ -51,6 +51,9 @@ impl<'d, 'a> El<'d, 'a> {
     fn n(&self) -> &'d N<'a> {
         &self.dom.nodes[self.i as usize]
     }
+    pub fn is_elem(&self) -> bool {
+        self.n().kind == Kind::Elem
+    }
     pub fn is_tag(&self, tag: &str) -> bool {
         let n = self.n();
         n.kind == Kind::Elem && !n.ns && self.dom.names[n.name as usize] == tag
