@@ -1277,6 +1277,7 @@ mod tests {
                         paras: vec![(Int::Small(1), "1천만원 이하".to_string())],
                     }),
                     no_sem: false,
+                    no_sem_paras: false,
                     own_name: None,
                 },
                 Art {
@@ -1290,6 +1291,7 @@ mod tests {
                     note_detc: vec![],
                     fine_text: None,
                     no_sem: true,
+                    no_sem_paras: false,
                     own_name: None,
                 },
             ],
@@ -1826,6 +1828,7 @@ mod tests {
             note_detc: vec![],
             fine_text: None,
             no_sem,
+            no_sem_paras: false,
             own_name: None,
         };
         case_law.articles = vec![
