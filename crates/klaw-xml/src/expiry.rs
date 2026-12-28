@@ -141,15 +141,11 @@ fn take_chars(s: &str, max_chars: usize) -> String {
 /// `otherLaw` 보류로 떨어진다. 괄호가 닫히지 않거나 여닫음 종류가
 /// 어긋나면 원문을 그대로 돌려준다.
 fn strip_title_paren_segments(s: &str) -> String {
-    const MARKERS: [&str; 16] = [
-        "제외", "한정", "부분", "해당", "부터", "까지", "단서", "본문", "참조", "관련",
-        "관한", "경우", "따라", "같은", "항", "호",
-    ];
     fn is_title_segment(inner: &str) -> bool {
         if inner.chars().count() > 40 || !inner.contains('「') || !inner.contains('」') {
             return false;
         }
-        // 인용 구간(「…」)을 뺀 나머지만 자격·참조 표지로 검사한다.
+        // 인용 구간(「…」)을 뺀 나머지만 검사한다.
         let mut rest = String::new();
         let mut in_quote = false;
         for ch in inner.chars() {
@@ -160,10 +156,28 @@ fn strip_title_paren_segments(s: &str) -> String {
                 _ => {}
             }
         }
-        if in_quote || rest.chars().any(|c| c.is_ascii_digit()) {
+        if in_quote {
             return false;
         }
-        !MARKERS.iter().any(|m| rest.contains(m))
+        // 거부 목록(denylist)은 국한한다·한한다·적용하지 아니한다·이외·
+        // 따른·말한다·같다 같은 동의 자격 서술을 놓친다 (ingest#58
+        // 적대 리뷰 Round 2 BLK-1). 제목 형태만 허용한다: 인용 밖
+        // 나머지는 공백을 빼고 아래 제목 토큰의 나열이어야 한다
+        // (예: "", "의유효기간", "등"). 용언·자격 서술이 섞이면 제목이
+        // 아니므로 원문을 유지해 unread/otherLaw 보류로 떨어진다.
+        const TITLE_TOKENS: [&str; 7] =
+            ["유효기간", "특례", "시행", "기간", "의", "등", "및"];
+        let mut rest: &str = &rest;
+        loop {
+            rest = rest.trim_start();
+            if rest.is_empty() {
+                return true;
+            }
+            match TITLE_TOKENS.iter().find(|t| rest.starts_with(**t)) {
+                Some(t) => rest = &rest[t.len()..],
+                None => return false,
+            }
+        }
     }
 
     let mut out = String::with_capacity(s.len());
@@ -777,7 +791,7 @@ mod tests {
     <법종구분>법률</법종구분>
     <시행일자>20260101</시행일자>
   </기본정보>
-  <조문>{}{}{}{}{}{}{}{}{}{}{}</조문>
+  <조문>{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}</조문>
   <부칙>
     <부칙단위>
       <부칙공포일자>20180320</부칙공포일자>
@@ -792,7 +806,12 @@ mod tests {
 제9조(유효기간) 제60조(「다른시험법」 제55조)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
 제10조(유효기간) 제61조제1항제4호("「법인세법」 제24조제2항제4호마목"의 개정부분은 제외한다)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
 제11조(유효기간) 제62조제1항제1호(제37조의2에 관한 부분으로 한정한다)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
-제12조(유효기간) 제63조(별표에 따른다)의 개정규정은 2022년 12월 31일까지 효력을 가진다.</부칙내용>
+제12조(유효기간) 제63조(별표에 따른다)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제13조(유효기간) 제64조(「다른시험법」에 국한한다)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제14조(유효기간) 제65조(「다른시험법」은 적용하지 아니한다)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제15조(유효기간) 제66조(「다른시험법」은 제외한다)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제16조(유효기간) 제67조(「다른시험법」에 따른 신고)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제17조(유효기간) 제68조(「특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례」)의 개정규정은 2022년 12월 31일까지 효력을 가진다.</부칙내용>
     </부칙단위>
   </부칙>
 </법령>"#,
@@ -806,7 +825,12 @@ mod tests {
             art(60),
             art(61),
             art(62),
-            art(63)
+            art(63),
+            art(64),
+            art(65),
+            art(66),
+            art(67),
+            art(68)
         );
         let law = parse_law_bytes("test_15_quote.xml", xml.as_bytes(), false, None, false)
             .expect("law parsed");
@@ -825,7 +849,7 @@ mod tests {
         assert!(law.expiry.targets.iter().all(|t| t.expires == [2022, 12, 31]));
         let other_law = law.expiry.skipped.iter().filter(|s| s.why == "otherLaw").count();
         assert_eq!(
-            other_law, 5,
+            other_law, 10,
             "괄호 밖 타법 인용·닫히지 않은 괄호·자격 괄호 안 타법 인용은 otherLaw로 남아야 한다"
         );
         // 제외·한정 자격 괄호는 제목이 아니므로 지우지 않고 unread로 보류한다
