@@ -693,7 +693,11 @@ struct ScrapeRecordView {
 
 /// `run_scrape_loop` 결과: 계수와 종료 판정(`Err(code)` 면 그 코드로 종료).
 struct ScrapeOutcome {
+    // 운영 경로에서는 finish_scrape 의 DONE 로그로 이미 나가고,
+    // 여기서는 배선 회귀 시험이 계수 자체를 단언하려고 읽는다.
+    #[cfg_attr(not(test), allow(dead_code))]
     ok_cnt: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     failed: usize,
     result: std::result::Result<(), i32>,
 }
