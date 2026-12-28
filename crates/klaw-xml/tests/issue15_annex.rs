@@ -270,3 +270,44 @@ fn annex_doc_unnumbered_0000_is_preserved() {
     assert!(!law.annex_unsure);
     assert_eq!(law.annexes.len(), 1);
 }
+
+#[test]
+fn whitespace_or_comment_only_annex_wrapper_is_known_empty() {
+    for annex in ["<별표>\n  </별표>", "<별표><!--x--></별표>"] {
+        let law = parse_law(annex);
+        assert!(law.annex_known, "{annex}");
+        assert!(!law.annex_unsure, "{annex}");
+        assert!(law.annexes.is_empty(), "{annex}");
+    }
+}
+
+#[test]
+fn annex_title_cross_reference_in_related_paren_is_not_own_number() {
+    // 후미 (... 관련) 괄호 안 서식 교차참조는 이 별표의 번호가 아니다.
+    assert!(klaw_xml::parse_annex_title("수수료의 기준(제10조 및 별지 제1호서식 관련)").is_empty());
+    // 선두 헤더가 있으면 후미 관련 괄호를 떼고도 헤더 번호는 남는다.
+    assert_eq!(
+        klaw_xml::parse_annex_title("[별표 1] 수수료의 기준(제10조 및 별지 제2호서식 관련)").len(),
+        1
+    );
+    // 단일 무번호 별표가 교차참조 제목 때문에 버려지면 안 된다.
+    let xml = "<별표><별표단위><별표구분>별표</별표구분><별표번호>0000</별표번호><별표가지번호>00</별표가지번호>\
+               <별표제목>수수료의 기준(제10조 및 별지 제1호서식 관련)</별표제목>\
+               <별표내용>수수료 기준을 준수하여야 한다.</별표내용></별표단위></별표>";
+    let law = parse_law(xml);
+    assert!(!law.annex_unsure);
+    assert_eq!(law.annexes.len(), 1);
+    assert_eq!(law.annexes[0].kind, 1);
+}
+
+#[test]
+fn ordinbyl_cross_reference_title_does_not_steal_form_number() {
+    let xml = "<LawService><자치법규기본정보><자치법규ID>22</자치법규ID><자치법규명>시험조례</자치법규명><자치법규종류>조례</자치법규종류><시행일자>20240101</시행일자><지자체기관명>시험시</지자체기관명></자치법규기본정보>\
+               <별표><별표단위><별표구분>별표</별표구분><별표번호>0001</별표번호><별표가지번호>00</별표가지번호>\
+               <별표제목>수수료의 기준(제10조 및 별지 제2호서식 관련)</별표제목><별표내용>기준을 준수하여야 한다.</별표내용></별표단위></별표></LawService>";
+    let law = parse_doc("ordinbyl-crossref", "ordinbyl", xml);
+    assert!(law.annex_known);
+    assert!(law.annex_unsure, "제목에서 번호를 확정 못하면 unsure");
+    assert_eq!(law.annexes.len(), 1);
+    assert_eq!(law.annexes[0].kind, 1, "별지 제2호서식으로 확정하면 안 된다");
+}

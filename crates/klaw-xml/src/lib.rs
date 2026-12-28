@@ -1476,6 +1476,20 @@ fn is_valid_entity_at(s: &[u8]) -> bool {
 /// `"별지 제1호의2서식"` → `[(2, 1002)]`, `"별지1,2,5호서식"` → `[(2, 1000), (2, 2000), (2, 5000)]`,
 /// `"별표1~별표5"` → `1..=5`, `"별지1호부터 별지23호서식"` → `1..=23`.
 pub fn parse_annex_title(title: &str) -> Vec<(i64, Int)> {
+    // 후미 "(... 관련)" 부기 안의 서식 교차참조는 이 별표의 번호가 아니다.
+    // 제목 본체에서만 번호를 추출한다 (적대 재리뷰 NB-2).
+    let title = {
+        let t = title.trim_end();
+        let mut cut = t.len();
+        if t.ends_with([')', ']', '）', '】']) {
+            if let Some(open) = t.rfind(['(', '[', '（', '【']) {
+                if t[open..].contains("관련") {
+                    cut = open;
+                }
+            }
+        }
+        &t[..cut]
+    };
     static BARE_HEAD_RX: OnceLock<Regex> = OnceLock::new();
     static FIRST_RX: OnceLock<Regex> = OnceLock::new();
     static CONT_RX: OnceLock<Regex> = OnceLock::new();
@@ -1971,7 +1985,7 @@ fn parse_law_bytes_inner(
     if law.annex_known
         && iter_tag(root, "별표단위").next().is_none()
         && iter_tag(root, "별표").any(|w| {
-            w.children().next().is_some() || !strip(&w.full_text()).is_empty()
+            w.children().any(|c| c.is_elem()) || !strip(&w.full_text()).is_empty()
         })
     {
         // 래퍼 안에 단위 없이 본문·타 요소만 있으면 빈 목록으로 단정할 수 없다.
