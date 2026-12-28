@@ -134,49 +134,105 @@ fn take_chars(s: &str, max_chars: usize) -> String {
 /// `(제37조의2에 관한 부분으로 한정한다)`, `(「법인세법」 제24조…의
 /// 개정부분은 제외한다)`처럼 제외·한정·범위 자격을 담은 괄호를 지우면
 /// 만료 대상이 과잉·확대 추출된다 (ingest#58 적대 리뷰 BLK-1).
-/// 그래서 ① `「…」` 인용을 포함하고 ② 인용 밖 나머지에 자격·참조
-/// 표지(제외·한정·부분·해당·부터·까지·단서·본문·참조·관련·관한·
-/// 경우·따라·같은·항·호, 숫자)가 없는 짧은 구간만 제목으로 보고
-/// 제거한다. 자격 괄호는 원문 그대로 남아 기존처럼 `unread`/
-/// `otherLaw` 보류로 떨어진다. 괄호가 닫히지 않거나 여닫음 종류가
-/// 어긋나면 원문을 그대로 돌려준다.
+/// 그래서 다음을 모두 만족하는 구간만 제목으로 보고 제거한다.
+/// ① 참조(`제N조·항·호`) 바로 뒤에 붙어 있고 ② `「…」` 인용을
+/// 포함하되 인용 내용이 법령명 꼴(법·법률·령·규칙·조례·규정·지침·
+/// 고시·훈령·예규·조약·협정·협약으로 끝남)이 아니며 ③ 인용 밖
+/// 나머지가 제목 토큰(의·유효기간·특례·시행·기간·등·및)의 나열뿐인
+/// 짧은 구간이다. 자격 서술은 동의 표현까지 거부 목록으로 막을 수
+/// 없어 제목 형태만 허용한다. 자격 괄호와 문미·문중 괄호는 원문
+/// 그대로 남아 기존처럼 `unread`/`otherLaw` 보류로 떨어진다.
+/// 괄호가 닫히지 않거나 여닫음 종류가 어긋나면 원문을 그대로
+/// 돌려준다.
 fn strip_title_paren_segments(s: &str) -> String {
     fn is_title_segment(inner: &str) -> bool {
-        if inner.chars().count() > 40 || !inner.contains('「') || !inner.contains('」') {
+        if inner.chars().count() > 40 {
             return false;
         }
-        // 인용 구간(「…」)을 뺀 나머지만 검사한다.
+        // 인용 구간(「…」)의 짝 순서를 검사하고 내용을 모은다.
+        // 인용 내용이 법령명 꼴이면 제목이 아니라 타법 인용이다
+        // (예: (「다른시험법」의 시행 기간) — ingest#58 Round 3 BLK-1).
+        const LAW_SUFFIXES: [&str; 13] = [
+            "법률", "법", "령", "규칙", "조례", "규정", "지침", "고시", "훈령", "예규",
+            "조약", "협정", "협약",
+        ];
         let mut rest = String::new();
+        let mut quoted = String::new();
         let mut in_quote = false;
+        let mut quotes = 0usize;
         for ch in inner.chars() {
             match ch {
-                '「' => in_quote = true,
-                '」' => in_quote = false,
-                _ if !in_quote => rest.push(ch),
-                _ => {}
+                '「' => {
+                    if in_quote {
+                        return false;
+                    }
+                    in_quote = true;
+                    quotes += 1;
+                    quoted.clear();
+                }
+                '」' => {
+                    if !in_quote {
+                        return false;
+                    }
+                    in_quote = false;
+                    let q = quoted.trim();
+                    if q.is_empty() || LAW_SUFFIXES.iter().any(|suf| q.ends_with(suf)) {
+                        return false;
+                    }
+                }
+                _ if in_quote => quoted.push(ch),
+                _ => rest.push(ch),
             }
         }
-        if in_quote {
+        if in_quote || quotes == 0 {
             return false;
         }
         // 거부 목록(denylist)은 국한한다·한한다·적용하지 아니한다·이외·
         // 따른·말한다·같다 같은 동의 자격 서술을 놓친다 (ingest#58
         // 적대 리뷰 Round 2 BLK-1). 제목 형태만 허용한다: 인용 밖
         // 나머지는 공백을 빼고 아래 제목 토큰의 나열이어야 한다
-        // (예: "", "의유효기간", "등"). 용언·자격 서술이 섞이면 제목이
-        // 아니므로 원문을 유지해 unread/otherLaw 보류로 떨어진다.
+        // (예: "", "의유효기간", "등"). 조사·접속으로 끝나거나 같은
+        // 토큰을 반복하는 꼴은 제목이 아니다.
         const TITLE_TOKENS: [&str; 7] =
             ["유효기간", "특례", "시행", "기간", "의", "등", "및"];
         let mut rest: &str = &rest;
+        let mut tokens: Vec<&str> = Vec::new();
         loop {
             rest = rest.trim_start();
             if rest.is_empty() {
-                return true;
+                break;
             }
             match TITLE_TOKENS.iter().find(|t| rest.starts_with(**t)) {
-                Some(t) => rest = &rest[t.len()..],
+                Some(t) => {
+                    tokens.push(t);
+                    rest = &rest[t.len()..];
+                }
                 None => return false,
             }
+        }
+        if matches!(tokens.last(), Some(&"의") | Some(&"및")) {
+            return false;
+        }
+        !tokens.windows(2).any(|w| w[0] == w[1])
+    }
+
+    /// 괄호 구간 바로 앞이 참조(`제N조·항·호`, 가지번호 포함)인가.
+    /// 문미·문중 괄호는 제목 자리로 보지 않는다.
+    fn preceded_by_reference(out: &str) -> bool {
+        let t = out.trim_end();
+        // 가지번호(의N)로 끝나면 그 앞의 조·항·호를 본다.
+        let t = match t.rfind('의') {
+            Some(i) if t[i + '의'.len_utf8()..].chars().all(|c| c.is_ascii_digit())
+                && t[i + '의'.len_utf8()..].chars().next().is_some() =>
+            {
+                &t[..i]
+            }
+            _ => t,
+        };
+        let mut chars = t.chars().rev();
+        match chars.next() {
+            Some('조' | '항' | '호') => chars.next().map_or(false, |c| c.is_ascii_digit()),
+            _ => false,
         }
     }
 
@@ -214,7 +270,7 @@ fn strip_title_paren_segments(s: &str) -> String {
                         .skip(1)
                         .take(segment.chars().count().saturating_sub(2))
                         .collect();
-                    if !is_title_segment(&inner) {
+                    if !preceded_by_reference(&out) || !is_title_segment(&inner) {
                         out.push_str(&segment);
                     }
                     segment.clear();
@@ -791,7 +847,7 @@ mod tests {
     <법종구분>법률</법종구분>
     <시행일자>20260101</시행일자>
   </기본정보>
-  <조문>{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}</조문>
+  <조문>{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}</조문>
   <부칙>
     <부칙단위>
       <부칙공포일자>20180320</부칙공포일자>
@@ -811,7 +867,13 @@ mod tests {
 제14조(유효기간) 제65조(「다른시험법」은 적용하지 아니한다)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
 제15조(유효기간) 제66조(「다른시험법」은 제외한다)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
 제16조(유효기간) 제67조(「다른시험법」에 따른 신고)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
-제17조(유효기간) 제68조(「특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례」)의 개정규정은 2022년 12월 31일까지 효력을 가진다.</부칙내용>
+제17조(유효기간) 제68조(「특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례특례」)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제18조(유효기간) 제69조(「특례」의 유효기간)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제19조(유효기간) 제70조(유효기간)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제20조(유효기간) 제71조(「다른시험법」의 시행 기간)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제21조(유효기간) 제72조(「다른시험법」 특례)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제22조(유효기간) 제74조의 개정규정(「특례」의 시행 기간)은 2022년 12월 31일까지 효력을 가진다.
+제23조(유효기간) 제73조의 개정규정은 2022년 12월 31일까지 효력을 가진다(「특례」의 유효기간).</부칙내용>
     </부칙단위>
   </부칙>
 </법령>"#,
@@ -830,7 +892,13 @@ mod tests {
             art(65),
             art(66),
             art(67),
-            art(68)
+            art(68),
+            art(69),
+            art(70),
+            art(71),
+            art(72),
+            art(73),
+            art(74)
         );
         let law = parse_law_bytes("test_15_quote.xml", xml.as_bytes(), false, None, false)
             .expect("law parsed");
@@ -841,7 +909,8 @@ mod tests {
             vec![
                 crate::py::Int::Small(53000),
                 crate::py::Int::Small(54000),
-                crate::py::Int::Small(57000)
+                crate::py::Int::Small(57000),
+                crate::py::Int::Small(69000)
             ],
             "제목·괄호 안 인용은 자기 법 만료 대상을 막으면 안 된다: skipped={:?}",
             law.expiry.skipped.iter().map(|s| s.why).collect::<Vec<_>>()
@@ -849,12 +918,12 @@ mod tests {
         assert!(law.expiry.targets.iter().all(|t| t.expires == [2022, 12, 31]));
         let other_law = law.expiry.skipped.iter().filter(|s| s.why == "otherLaw").count();
         assert_eq!(
-            other_law, 10,
+            other_law, 14,
             "괄호 밖 타법 인용·닫히지 않은 괄호·자격 괄호 안 타법 인용은 otherLaw로 남아야 한다"
         );
         // 제외·한정 자격 괄호는 제목이 아니므로 지우지 않고 unread로 보류한다
         // (ingest#58 적대 리뷰 BLK-1: 자격 괄호 제거 시 과잉·확대 추출).
         let unread = law.expiry.skipped.iter().filter(|s| s.why == "unread").count();
-        assert_eq!(unread, 3, "제외·한정 괄호 문장은 target 없이 unread로 남아야 한다");
+        assert_eq!(unread, 4, "제외·한정 괄호 문장은 target 없이 unread로 남아야 한다");
     }
 }
