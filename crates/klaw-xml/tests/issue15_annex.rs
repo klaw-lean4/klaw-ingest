@@ -311,3 +311,20 @@ fn ordinbyl_cross_reference_title_does_not_steal_form_number() {
     assert_eq!(law.annexes.len(), 1);
     assert_eq!(law.annexes[0].kind, 1, "별지 제2호서식으로 확정하면 안 된다");
 }
+
+#[test]
+fn annex_title_related_paren_boundaries() {
+    // 후행 개정연혁 태그 뒤의 관련 괄호도 절단한다.
+    assert!(klaw_xml::parse_annex_title("수수료의 기준(제10조 및 별지 제1호서식 관련) <개정 2024. 1. 1.>").is_empty());
+    assert!(klaw_xml::parse_annex_title("수수료의 기준(제10조 및 별지 제1호서식 관련) [전문개정 2024. 1. 1.]").is_empty());
+    // 중첩 괄호는 균형 잡힌 바깥 여는 괄호에서 절단한다.
+    assert!(klaw_xml::parse_annex_title("수수료의 기준(제10조 및 별지 제1호서식(갑) 관련)").is_empty());
+    assert!(klaw_xml::parse_annex_title("수수료의 기준(별지 제1호서식 및 제10조(단서) 관련)").is_empty());
+    // 선두 대괄호 헤더 자체는 관련 문구가 있어도 지우지 않는다.
+    assert_eq!(klaw_xml::parse_annex_title("[별표 1 - 제3조 관련]").len(), 1);
+    // 선두 헤더 + 후미 관련 괄호 + 개정 태그.
+    assert_eq!(
+        klaw_xml::parse_annex_title("[별표 1] 수수료의 기준(제10조 및 별지 제2호서식 관련) <개정 2024. 1. 1.>").len(),
+        1
+    );
+}

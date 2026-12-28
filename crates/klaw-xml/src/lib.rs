@@ -1477,18 +1477,45 @@ fn is_valid_entity_at(s: &[u8]) -> bool {
 /// `"별표1~별표5"` → `1..=5`, `"별지1호부터 별지23호서식"` → `1..=23`.
 pub fn parse_annex_title(title: &str) -> Vec<(i64, Int)> {
     // 후미 "(... 관련)" 부기 안의 서식 교차참조는 이 별표의 번호가 아니다.
-    // 제목 본체에서만 번호를 추출한다 (적대 재리뷰 NB-2).
+    // 후행 개정연혁 태그(<개정 ...>, [전문개정 ...])를 걷어낸 뒤 균형 잡힌
+    // 괄호 구간이 "관련"을 포함하면 제목 본체만 남긴다 (적대 재리뷰 NB).
+    // 선두 "[별표 1 - 제3조 관련]" 헤더 자체는 지우지 않는다.
     let title = {
-        let t = title.trim_end();
-        let mut cut = t.len();
-        if t.ends_with([')', ']', '）', '】']) {
-            if let Some(open) = t.rfind(['(', '[', '（', '【']) {
-                if t[open..].contains("관련") {
-                    cut = open;
+        let mut t = title.trim_end();
+        loop {
+            let close = match t.chars().last() {
+                Some(c @ (')' | ']' | '>' | '）' | '】')) => c,
+                _ => break,
+            };
+            let _ = close;
+            let mut depth = 0i32;
+            let mut open = None;
+            for (i, c) in t.char_indices().rev() {
+                match c {
+                    ')' | ']' | '>' | '）' | '】' => depth += 1,
+                    '(' | '[' | '<' | '（' | '【' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            open = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
                 }
             }
+            let Some(open) = open else { break };
+            if open == 0 {
+                break;
+            }
+            let seg = &t[open..];
+            let revision = ["개정", "신설", "삭제"].iter().any(|k| seg.contains(k));
+            if seg.contains("관련") || revision {
+                t = t[..open].trim_end();
+            } else {
+                break;
+            }
         }
-        &t[..cut]
+        t
     };
     static BARE_HEAD_RX: OnceLock<Regex> = OnceLock::new();
     static FIRST_RX: OnceLock<Regex> = OnceLock::new();
