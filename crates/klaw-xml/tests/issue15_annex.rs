@@ -349,4 +349,25 @@ fn annex_title_bracket_kind_boundaries() {
     // 부기 없는 외곽 헤더는 그대로 보존한다.
     assert_eq!(klaw_xml::parse_annex_title("[별표 1 수수료의 기준]").len(), 1);
     assert_eq!(klaw_xml::parse_annex_title("[별표 1(수수료 기준)]").len(), 1);
+    // 음성: 이중 외곽 괄호도 재귀적으로 벗겨 부기 안 교차참조를 버린다.
+    for title in [
+        "[[별표 1(별지 제2호서식 관련)]]",
+        "〔[별표 1(별지 제2호서식 관련)]〕",
+        "[[[별표 1(별지 제2호서식 관련)]]]",
+    ] {
+        let parsed = klaw_xml::parse_annex_title(title);
+        assert_eq!(parsed.len(), 1, "{title}: {parsed:?}");
+        assert_eq!(parsed[0].0, 1, "{title}: {parsed:?}");
+    }
+    assert!(klaw_xml::parse_annex_title("[[수수료 기준(별지 제2호서식 관련)]]").is_empty());
+    // 양성: 부기 없는 이중 외곽 선두 헤더는 보존한다 (INV-10 대조).
+    for title in [
+        "[[별표 1 - 제3조 관련]]",
+        "〔[별표 1 - 제3조 관련]〕",
+        "[[별표 1 수수료의 기준]]",
+    ] {
+        let parsed = klaw_xml::parse_annex_title(title);
+        assert_eq!(parsed.len(), 1, "{title}: {parsed:?}");
+        assert_eq!(parsed[0].0, 1, "{title}: {parsed:?}");
+    }
 }

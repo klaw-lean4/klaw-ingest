@@ -1523,13 +1523,15 @@ pub fn parse_annex_title(title: &str) -> Vec<(i64, Int)> {
             if open == 0 {
                 // 외곽 괄호가 헤더와 후미 관련/개정 부기를 함께 감싼
                 // 표기("[별표 1(제3조 및 별지 제2호서식 관련)]")는 외곽만
-                // 벗겨 부기 절단을 이어간다. 부기가 없는 선두 헤더
-                // ("[별표 1 - 제3조 관련]")는 지우지 않는다 (합당 NB-1).
+                // 벗겨 부기 절단을 이어간다. 안쪽이 다시 외곽 괄호로
+                // 감싸인 이중 외곽("[[별표 1(별지 제2호서식 관련)]]",
+                // inner_open == 0)도 한 겹씩 재귀적으로 벗긴다. 부기가
+                // 없는 선두 헤더("[별표 1 - 제3조 관련]")는 안쪽에 말미
+                // 괄호 구간이 없어 지우지 않으며, 이중 외곽 헤더도
+                // 마지막 한 겹이 같은 이유로 보존된다 (합당 NB-1).
                 let inner = t[close.len_utf8()..t.len() - close.len_utf8()].trim();
                 match trailing_bracket(inner) {
-                    Some((inner_open, _))
-                        if inner_open > 0 && related_or_revision(&inner[inner_open..]) =>
-                    {
+                    Some((inner_open, _)) if related_or_revision(&inner[inner_open..]) => {
                         t = inner;
                         continue;
                     }
