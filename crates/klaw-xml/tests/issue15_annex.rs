@@ -328,3 +328,25 @@ fn annex_title_related_paren_boundaries() {
         1
     );
 }
+
+#[test]
+fn annex_title_bracket_kind_boundaries() {
+    // 음성: 관련 부기 안 부등호가 소괄호 균형을 깨면 안 된다 (BLK-1a).
+    assert!(klaw_xml::parse_annex_title("수수료의 기준(온도 > 30℃, 제10조 및 별지 제1호서식 관련)").is_empty());
+    assert!(klaw_xml::parse_annex_title("수수료의 기준(별지 제1호서식, pH < 5 관련)").is_empty());
+    // 음성: 거북등괄호 부기·개정 태그도 절단한다 (BLK-1b).
+    assert!(klaw_xml::parse_annex_title("수수료의 기준〔제10조 및 별지 제1호서식 관련〕").is_empty());
+    assert!(klaw_xml::parse_annex_title("수수료의 기준(제10조 및 별지 제1호서식 관련) 〔개정 2024. 1. 1.〕").is_empty());
+    // 양성: 선행 공백이 있어도 선두 헤더는 남는다 (BLK-1c).
+    assert_eq!(klaw_xml::parse_annex_title(" [별표 1 - 제3조 관련]").len(), 1);
+    assert_eq!(klaw_xml::parse_annex_title(" [별표 1 <개정 2024. 1. 1.>]").len(), 1);
+    assert_eq!(klaw_xml::parse_annex_title("\n[별표 1] 수수료의 기준").len(), 1);
+    // 양성/음성 쌍: 외곽 대괄호가 헤더+관련 부기를 감싸면 부기 안
+    // 교차참조만 버리고 헤더 번호는 남긴다 (합당 NB-1).
+    let outer = klaw_xml::parse_annex_title("[별표 1(제3조 및 별지 제2호서식 관련)]");
+    assert_eq!(outer.len(), 1, "{outer:?}");
+    assert_eq!(outer[0].0, 1);
+    // 부기 없는 외곽 헤더는 그대로 보존한다.
+    assert_eq!(klaw_xml::parse_annex_title("[별표 1 수수료의 기준]").len(), 1);
+    assert_eq!(klaw_xml::parse_annex_title("[별표 1(수수료 기준)]").len(), 1);
+}

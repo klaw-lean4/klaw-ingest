@@ -1481,35 +1481,62 @@ pub fn parse_annex_title(title: &str) -> Vec<(i64, Int)> {
     // 괄호 구간이 "관련"을 포함하면 제목 본체만 남긴다 (적대 재리뷰 NB).
     // 선두 "[별표 1 - 제3조 관련]" 헤더 자체는 지우지 않는다.
     let title = {
-        let mut t = title.trim_end();
-        loop {
+        // 말미 괄호 구간을 동종 괄호끼리만 균형 추적해 찾는다. 이종 괄호를
+        // 합산하면 부기 안 부등호(<, >)가 소괄호 균형을 깨 교차참조 서식
+        // 번호가 별표 번호로 오추출된다 (적대 리뷰 BLK-1).
+        fn trailing_bracket(t: &str) -> Option<(usize, char)> {
             let close = match t.chars().last() {
-                Some(c @ (')' | ']' | '>' | '）' | '】')) => c,
-                _ => break,
+                Some(c @ (')' | ']' | '>' | '）' | '】' | '〕')) => c,
+                _ => return None,
             };
-            let _ = close;
+            let open_ch = match close {
+                ')' => '(',
+                ']' => '[',
+                '>' => '<',
+                '）' => '（',
+                '】' => '【',
+                _ => '〔',
+            };
             let mut depth = 0i32;
-            let mut open = None;
             for (i, c) in t.char_indices().rev() {
-                match c {
-                    ')' | ']' | '>' | '）' | '】' => depth += 1,
-                    '(' | '[' | '<' | '（' | '【' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            open = Some(i);
-                            break;
-                        }
+                if c == close {
+                    depth += 1;
+                } else if c == open_ch {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((i, close));
                     }
-                    _ => {}
                 }
             }
-            let Some(open) = open else { break };
-            if open == 0 {
+            None
+        }
+        fn related_or_revision(seg: &str) -> bool {
+            seg.contains("관련") || ["개정", "신설", "삭제"].iter().any(|k| seg.contains(k))
+        }
+        // 선행 공백이 있으면 선두 헤더 가드(open == 0)가 우회돼 헤더가
+        // 전소하므로 양쪽을 다듬는다 (적대 리뷰 BLK-1).
+        let mut t = title.trim();
+        loop {
+            let Some((open, close)) = trailing_bracket(t) else {
                 break;
+            };
+            if open == 0 {
+                // 외곽 괄호가 헤더와 후미 관련/개정 부기를 함께 감싼
+                // 표기("[별표 1(제3조 및 별지 제2호서식 관련)]")는 외곽만
+                // 벗겨 부기 절단을 이어간다. 부기가 없는 선두 헤더
+                // ("[별표 1 - 제3조 관련]")는 지우지 않는다 (합당 NB-1).
+                let inner = t[close.len_utf8()..t.len() - close.len_utf8()].trim();
+                match trailing_bracket(inner) {
+                    Some((inner_open, _))
+                        if inner_open > 0 && related_or_revision(&inner[inner_open..]) =>
+                    {
+                        t = inner;
+                        continue;
+                    }
+                    _ => break,
+                }
             }
-            let seg = &t[open..];
-            let revision = ["개정", "신설", "삭제"].iter().any(|k| seg.contains(k));
-            if seg.contains("관련") || revision {
+            if related_or_revision(&t[open..]) {
                 t = t[..open].trim_end();
             } else {
                 break;
