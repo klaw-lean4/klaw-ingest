@@ -370,4 +370,24 @@ fn annex_title_bracket_kind_boundaries() {
         assert_eq!(parsed.len(), 1, "{title}: {parsed:?}");
         assert_eq!(parsed[0].0, 1, "{title}: {parsed:?}");
     }
+
+    // 음성: 관련 부기 뒤에 제목 접미가 붙어도 교차참조를 버린다 (합당 NB-1).
+    for title in [
+        "[별표 1(별지 제2호서식 관련)] 수수료 기준",
+        "[[별표 1(별지 제2호서식 관련) 수수료 기준]]",
+        "별표 1(별지 제2호서식 관련) 수수료 기준",
+        "별표 1 <개정 2024. 1. 1.> 수수료 기준",
+    ] {
+        let parsed = klaw_xml::parse_annex_title(title);
+        assert_eq!(parsed.len(), 1, "{title}: {parsed:?}");
+        assert_eq!(parsed[0].0, 1, "{title}: {parsed:?}");
+    }
+    // 양성: 접미 안 실제 별표 번호와 선두 헤더는 보존한다 (INV-10 대조).
+    let both = klaw_xml::parse_annex_title("[별표 1] 및 별표 2 수수료 기준");
+    assert_eq!(both.len(), 2, "{both:?}");
+    let both = klaw_xml::parse_annex_title("별표 1(수수료 기준) 및 별표 2");
+    assert_eq!(both.len(), 2, "{both:?}");
+    let kept = klaw_xml::parse_annex_title("[별표 1 - 제3조 관련] 수수료 기준");
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].0, 1, "{kept:?}");
 }

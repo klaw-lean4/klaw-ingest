@@ -1481,68 +1481,105 @@ pub fn parse_annex_title(title: &str) -> Vec<(i64, Int)> {
     // 괄호 구간이 "관련"을 포함하면 제목 본체만 남긴다 (적대 재리뷰 NB).
     // 선두 "[별표 1 - 제3조 관련]" 헤더 자체는 지우지 않는다.
     let title = {
-        // 말미 괄호 구간을 동종 괄호끼리만 균형 추적해 찾는다. 이종 괄호를
-        // 합산하면 부기 안 부등호(<, >)가 소괄호 균형을 깨 교차참조 서식
-        // 번호가 별표 번호로 오추출된다 (적대 리뷰 BLK-1).
-        fn trailing_bracket(t: &str) -> Option<(usize, char)> {
-            let close = match t.chars().last() {
-                Some(c @ (')' | ']' | '>' | '）' | '】' | '〕')) => c,
-                _ => return None,
-            };
-            let open_ch = match close {
-                ')' => '(',
-                ']' => '[',
-                '>' => '<',
-                '）' => '（',
-                '】' => '【',
-                _ => '〔',
-            };
-            let mut depth = 0i32;
-            for (i, c) in t.char_indices().rev() {
-                if c == close {
-                    depth += 1;
-                } else if c == open_ch {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some((i, close));
-                    }
-                }
+        // 관련/개정 부기 괄호 구간은 말미가 아니어도(제목 접미가 붙어도)
+        // 구간 단위로 제거한다. 선두 헤더 구간("[별표 1 - 제3조 관련]")과
+        // 헤더+부기를 감싼 외곽 구간("[별표 1(별지 제2호서식 관련)]")은
+        // 지우지 않고 안쪽 부기 구간만 제거한다. 이중 외곽도 같은 규칙으로
+        // 재귀적으로 처리된다 (적대 재검증 합당 NB-1).
+        fn close_of(open: char) -> Option<char> {
+            match open {
+                '(' => Some(')'),
+                '[' => Some(']'),
+                '<' => Some('>'),
+                '（' => Some('）'),
+                '【' => Some('】'),
+                '〔' => Some('〕'),
+                _ => None,
             }
-            None
         }
         fn related_or_revision(seg: &str) -> bool {
             seg.contains("관련") || ["개정", "신설", "삭제"].iter().any(|k| seg.contains(k))
         }
-        // 선행 공백이 있으면 선두 헤더 가드(open == 0)가 우회돼 헤더가
-        // 전소하므로 양쪽을 다듬는다 (적대 리뷰 BLK-1).
-        let mut t = title.trim();
-        loop {
-            let Some((open, close)) = trailing_bracket(t) else {
-                break;
-            };
-            if open == 0 {
-                // 외곽 괄호가 헤더와 후미 관련/개정 부기를 함께 감싼
-                // 표기("[별표 1(제3조 및 별지 제2호서식 관련)]")는 외곽만
-                // 벗겨 부기 절단을 이어간다. 안쪽이 다시 외곽 괄호로
-                // 감싸인 이중 외곽("[[별표 1(별지 제2호서식 관련)]]",
-                // inner_open == 0)도 한 겹씩 재귀적으로 벗긴다. 부기가
-                // 없는 선두 헤더("[별표 1 - 제3조 관련]")는 안쪽에 말미
-                // 괄호 구간이 없어 지우지 않으며, 이중 외곽 헤더도
-                // 마지막 한 겹이 같은 이유로 보존된다 (합당 NB-1).
-                let inner = t[close.len_utf8()..t.len() - close.len_utf8()].trim();
-                match trailing_bracket(inner) {
-                    Some((inner_open, _)) if related_or_revision(&inner[inner_open..]) => {
-                        t = inner;
-                        continue;
+        // 구간 자체가 별표/별지 헤더라 지우면 안 되는가. 선두 구간(앞이
+        // 공백·여는 괄호뿐)은 항상 보존하고, 그 외에는 헤더 번호 뒤에
+        // 중첩 구간이나 " - " 구분이 있는 경우만 헤더로 본다. "(별지
+        // 제2호서식 관련)"처럼 참조만 담은 구간은 교차참조 부기다.
+        fn is_header_segment(t: &str, open_idx: usize, inner: &str) -> bool {
+            if t[..open_idx]
+                .chars()
+                .all(|c| c.is_whitespace() || close_of(c).is_some())
+            {
+                return true;
+            }
+            let inner = inner.trim_start();
+            for kind in ["별표", "별지", "서식"] {
+                if let Some(rest) = inner.strip_prefix(kind) {
+                    let rest = rest.trim_start();
+                    let rest = rest.strip_prefix('제').map_or(rest, str::trim_start);
+                    // 중첩 구간이 관련/개정 부기일 때만 헤더+부기 외곽으로
+                    // 본다. "(별지 제1호서식 및 제10조(단서) 관련)"의 (단서)나
+                    // 부등호 < 는 헤더 근거가 아니다.
+                    let has_related_nested = inner.char_indices().any(|(i, c)| {
+                        let Some(close) = close_of(c) else { return false };
+                        let mut depth = 0i32;
+                        for (j, d) in inner[i..].char_indices() {
+                            if d == c {
+                                depth += 1;
+                            } else if d == close {
+                                depth -= 1;
+                                if depth == 0 {
+                                    return related_or_revision(
+                                        &inner[i..i + j + close.len_utf8()],
+                                    );
+                                }
+                            }
+                        }
+                        false
+                    });
+                    if rest.starts_with(|c: char| c.is_ascii_digit())
+                        && (has_related_nested || inner.contains(" - "))
+                    {
+                        return true;
                     }
-                    _ => break,
                 }
             }
-            if related_or_revision(&t[open..]) {
-                t = t[..open].trim_end();
-            } else {
-                break;
+            false
+        }
+        // 제거할 관련/개정 괄호 구간 (시작, 끝) 바이트 범위. 동종 괄호끼리만
+        // 균형 추적하므로 부기 안 부등호(<, >)가 소괄호 균형을 깨지 않는다
+        // (적대 리뷰 BLK-1a). 보존 구간은 건너뛰고 안쪽을 계속 탐색한다.
+        fn removable_segment(t: &str) -> Option<(usize, usize)> {
+            for (i, c) in t.char_indices() {
+                let Some(close) = close_of(c) else { continue };
+                let mut depth = 0i32;
+                let mut end = None;
+                for (j, d) in t[i..].char_indices() {
+                    if d == c {
+                        depth += 1;
+                    } else if d == close {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(i + j + close.len_utf8());
+                            break;
+                        }
+                    }
+                }
+                let Some(end) = end else { continue };
+                let seg = &t[i..end];
+                if !related_or_revision(seg) {
+                    continue;
+                }
+                let inner = &seg[c.len_utf8()..seg.len() - close.len_utf8()];
+                if is_header_segment(t, i, inner) {
+                    continue;
+                }
+                return Some((i, end));
             }
+            None
+        }
+        let mut t = title.trim().to_owned();
+        while let Some((s, e)) = removable_segment(&t) {
+            t.replace_range(s..e, " ");
         }
         t
     };
@@ -1553,7 +1590,7 @@ pub fn parse_annex_title(title: &str) -> Vec<(i64, Int)> {
     let bare = BARE_HEAD_RX.get_or_init(|| {
         Regex::new(r"^\s*[\[<(【〔（]?\s*(?:별표|별지|서식)\s*[\]>\)】〕）]?(?:\s*(?:/|·|\(|$)|\s+[^\d제\(])").unwrap()
     });
-    if bare.is_match(title) {
+    if bare.is_match(&title) {
         return Vec::new();
     }
     let first_rx = FIRST_RX.get_or_init(|| {
