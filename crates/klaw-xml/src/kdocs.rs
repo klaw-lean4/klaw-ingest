@@ -1721,9 +1721,25 @@ fn is_trty_article_head(
     // 본문은 인용부호가 본문 속 고유명사일 수 있어 함께 인정한다.
     let trimmed = rest.trim_start_matches(|c: char| c.is_whitespace() && c != '\n' && c != '\r');
     if trimmed.starts_with(['「', '『']) {
+        // 무제목 문장형 구제도 인용 연결(`「파리협정」에 따라 …`)은
+        // 차단한다. 닫는 인용부호 뒤 인용 접두가 있으면 인용 문장이다.
+        let close = if trimmed.starts_with('「') { '」' } else { '』' };
+        let citation_connection = trimmed
+            .find(close)
+            .map(|pos| trimmed[pos + close.len_utf8()..].trim_start())
+            .is_some_and(|after| {
+                [
+                    "에 따라", "에 의하여", "에 의해", "의 규정", "의 본문", "의 전문",
+                    "은 ", "는 ", "을 ", "를 ", "에게", "에서",
+                ]
+                .iter()
+                .any(|prefix| after.starts_with(prefix))
+            });
         return expected_next
             && (is_trty_quote_title_line(trimmed)
-                || (untitled_context && is_trty_sentence_line(trimmed)));
+                || (untitled_context
+                    && !citation_connection
+                    && is_trty_sentence_line(trimmed)));
     }
     // 2음절 명사 자간 띄어쓰기 표제(`제15조 과 금`, `제6조 의 장`)는
     // 첫 음절이 독립 조사로 오인되면 안 된다.
@@ -3957,7 +3973,7 @@ mod tests {
         assert_eq!(uarts.len(), 3);
 
         // 음성 P1A/P2: 인용부호 문장과 본문 자기인용은 가짜 조가 아니다.
-        let cites = "[본문]\n제1조 목적\n목적을 정한다.\n제2조 적용\n제5조 「파리협정」에 따른 의무를 이행한다.\n제3조 본문의 규정은 연안선에 적용하지 아니한다.\n제3조 절차\n절차를 따른다.\n제4조 효력\n효력을 가진다.\n[/본문]";
+        let cites = "[본문]\n제1조 목적\n목적을 정한다.\n제2조 적용\n제3조 「파리협정」에 따른 의무를 이행한다.\n제3조 본문의 규정은 연안선에 적용하지 아니한다.\n제3조 절차\n절차를 따른다.\n제4조 효력\n효력을 가진다.\n[/본문]";
         let (carts, ccontig) = parse_trty_articles(cites);
         assert!(ccontig, "인용 문장이 가짜 조가 되면 안 됨: {:?}", carts.iter().map(|a| &a.code).collect::<Vec<_>>());
         assert_eq!(carts.iter().map(|a| a.code.clone()).collect::<Vec<_>>(),
@@ -3971,6 +3987,15 @@ mod tests {
         assert!(pcontig);
         assert_eq!(parts.len(), 3);
         assert_eq!(parts[1].code, Int::Small(2000));
+        assert_eq!(parts[1].text, "조세를 부과한다.");
+
+        // NB-1: 무제목 문맥 기대 번호 인용부호 인용 문장은 가짜 조가 아니다.
+        let untitled_cite = "[본문]\n제1조  이 협정은 협력에 관하여 정한다.\n제2조 「파리협정」에 따라 의무를 이행한다.\n제2조  각 체약국은 대표를 파견한다.\n제3조  이 협정은 발효한다.\n[/본문]";
+        let (narts, ncontig) = parse_trty_articles(untitled_cite);
+        assert!(ncontig, "무제목 인용 문장 오승격: {:?}", narts.iter().map(|a| &a.code).collect::<Vec<_>>());
+        assert_eq!(narts.len(), 3);
+        assert!(narts[0].text.contains("의무를 이행한다"));
+        assert!(narts[1].text.contains("대표를 파견한다"));
     }
 
     #[test]
