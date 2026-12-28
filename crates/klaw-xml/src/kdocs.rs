@@ -606,7 +606,10 @@ fn rx() -> &'static Rx {
         word_start: Regex::new(r"^[가-힣]+").unwrap(),
         mark: Regex::new(r"^\s*(?:\d{1,2}\.(?:[^0-9]|$)|[가-하]\.|\d{1,2}\)|[가-하]\)|\(\d{1,2}\)|\([가-하]\)|[※■◦○●□·∙*])\s*").unwrap(),
         split_branch: Regex::new(r"(제\s?\d+조의)\s+(\d{1,2}(?:제\d|\s?(?:에|및|와|의|ㆍ|·|,|\))))").unwrap(),
-        trty_art: Regex::new(r"(?m)^[ \t]*제\s*(\d{1,3})\s*조(?:의\s*(\d{1,2}))?(?:\s*\[[^\]]*\]|\s*\([^)]*\)|\s*（[^）]*）)?[:：]?[ \t]*").unwrap(),
+        // 괄호 앞 공백은 수평 공백만 허용한다: `\s*`는 개행을 넘어 다음 줄
+        // `[부속서]` 마커·`（1）` 항 표지를 조 머리로 삼킨다 (PR #56 NB-2).
+        // 제목 괄호는 1단 중첩(`(우편물(EMS)의 취급)`)까지 소비한다 (BLK-2c).
+        trty_art: Regex::new(r"(?m)^[^\S\r\n]*제[^\S\r\n]*(\d{1,3})[^\S\r\n]*조(?:의[^\S\r\n]*(\d{1,2}))?(?:[^\S\r\n]*\[[^\[\]\r\n]*(?:\[[^\[\]\r\n]*\][^\[\]\r\n]*)*\]|[^\S\r\n]*\([^()\r\n]*(?:\([^()\r\n]*\)[^()\r\n]*)*\)|[^\S\r\n]*（[^（）\r\n]*(?:（[^（）\r\n]*）[^（）\r\n]*)*）)?[:：]?[^\S\r\n]*").unwrap(),
         trty_para: Regex::new(r"(?m)^[ \t]*(\d{1,2})\.\s+").unwrap(),
         trty_item: Regex::new(r"(?m)^[ \t]*(?:[가-하]\.|\([a-zA-Z가-하]\)|\(\d{1,2}\)|[a-zA-Z]\))\s+").unwrap(),
         trty_sub: Regex::new(r"(?m)^[ \t]*\((\d{1,2}|[ivxIVX]{1,4})\)\s+").unwrap(),
@@ -1409,16 +1412,31 @@ fn find_trty_section_marker(gap: &str) -> Option<usize> {
     None
 }
 
+/// 인용 계속부의 강도. `Strong`은 표제일 수 없는 형태(각 호+조사, 열거,
+/// 외의/중, 독립 조사, 제M항/호/목)이고, `Ambiguous`는 조약 무괄호 표제와
+/// 겹치는 형태(제M조… 표제, 본문·전문·규정 명사구 표제)라 기대 조 번호와
+/// 표제형 줄일 때만 조 머리로 인정한다 (PR #56 BLK-2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrtyCitation {
+    Strong,
+    Ambiguous,
+}
+
 /// 조 머리 뒤에 이어지는 인용 계속부인가 (ingest#15).
 /// 법령 경로 `art_citation_line`(#581·#623·#629)의 조약판이다: 공백 뒤
-/// `제M항/호/목/조`, `각 호/항/목`, `본문·단서·전단·후단·전문·후문·규정`
-/// 명사구, `및·또는·내지·부터·까지`가 이어지면 새 조가 아니라 인용 행이다.
-/// 여기에 독립 조사 토큰(`제3조 의 규정`, `제10조 에 따라`)을 더한다:
-/// 조 제목도 제목 없는 조 본문도 독립 조사로 시작할 수 없기 때문이다.
-/// 단 지시 대명사 `이`(`제2조 이 조약은 …`)는 본문 시작이라 제외한다(#623).
-fn is_trty_citation_continuation(rest: &str) -> bool {
+/// `제M항/호/목`, `각 호/항/목`(+조사), 열거 `,`·`·`, `외의`·`중`,
+/// `및·또는·내지·부터·까지`, 독립 조사 토큰(`제3조 의 규정`)은 인용 행이다.
+/// `제M조…`와 `본문·단서·전단·후단·전문·후문·규정` 명사구는 조약 표제
+/// (`제7조 전문가`, `제10조 제6조부터 … 예외`, `제7조 본문 개정 절차`)와
+/// 겹쳐 `Ambiguous`로 돌려준다. 지시 대명사 `이`(`제2조 이 조약은 …`)는
+/// 본문 시작이라 제외한다(#623).
+fn trty_citation_continuation(rest: &str) -> Option<TrtyCitation> {
     // NBSP·전각 공백 같은 비줄바꿈 공백은 정규식이 소비하지 않으므로 여기서 걷어낸다.
     let rest = rest.trim_start_matches(|c: char| c.is_whitespace() && c != '\n' && c != '\r');
+    // 열거 인용: `제10조(송금), 제12조…`, `제10조·제12조…`
+    if rest.starts_with([',', '·', 'ㆍ', ';']) {
+        return Some(TrtyCitation::Strong);
+    }
     // 토큰 뒤 경계: 끝, 공백·줄바꿈, 문장부호
     fn boundary(s: &str) -> bool {
         s.is_empty()
@@ -1426,54 +1444,123 @@ fn is_trty_citation_continuation(rest: &str) -> bool {
                 c.is_whitespace() || matches!(c, ',' | '.' | '·' | 'ㆍ' | ')' | ']' | '〉' | '」' | ';' | ':')
             })
     }
-    // `제M항/호/목/조` (사이 공백 허용)
-    if let Some(after_je) = rest.strip_prefix('제') {
-        let t = after_je.trim_start_matches([' ', '\t']);
-        let digits = t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        if digits > 0 {
-            let unit = t[digits..].trim_start_matches([' ', '\t']);
-            if unit.starts_with(['항', '호', '목', '조']) {
-                return true;
-            }
-        }
-    }
-    // `각 호/항/목`
-    if let Some(after_gak) = rest.strip_prefix('각') {
-        let t = after_gak.trim_start_matches([' ', '\t']);
-        if t.starts_with(['호', '항', '목']) && boundary(&t['호'.len_utf8()..]) {
-            return true;
-        }
-    }
-    // 명사구 + 선택적 조사, 접속·범위 토큰, 독립 조사 토큰 (긴 것부터)
-    const TOKENS: &[&str] = &[
-        "에서의", "에서는", "에서도", "에서만", "으로부터", "으로의", "으로는", "으로도",
-        "에게서", "본문", "단서", "전단", "후단", "전문", "후문", "규정", "또는", "내지",
-        "부터", "까지", "에게", "에의", "에는", "에도", "에만", "에서", "으로", "및",
-        "에", "의", "을", "를", "은", "는", "와", "과", "로",
-    ];
     const PARTICLES: &[&str] = &[
         "에서의", "에서는", "에서도", "에서만", "으로부터", "으로의", "으로는", "으로도",
         "에게서", "에게", "에의", "에는", "에도", "에만", "에서", "으로", "부터", "까지",
         "및", "또는", "에", "의", "을", "를", "은", "는", "이", "가", "와", "과", "로",
     ];
-    for tok in TOKENS {
-        if let Some(after) = rest.strip_prefix(tok) {
-            if boundary(after) {
-                return true;
+    fn particle_boundary(after: &str, particles: &[&str]) -> bool {
+        boundary(after)
+            || particles.iter().any(|part| {
+                after.strip_prefix(part).is_some_and(boundary)
+            })
+    }
+    // `제M항/호/목`은 인용, `제M조…`는 표제와 겹친다 (사이 공백 허용)
+    if let Some(after_je) = rest.strip_prefix('제') {
+        let t = after_je.trim_start_matches([' ', '\t']);
+        let digits = t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if digits > 0 {
+            let unit = t[digits..].trim_start_matches([' ', '\t']);
+            if unit.starts_with(['항', '호', '목']) {
+                return Some(TrtyCitation::Strong);
             }
-            // `규정에 따라`처럼 명사구에 조사가 붙은 형태
-            if matches!(*tok, "본문" | "단서" | "전단" | "후단" | "전문" | "후문" | "규정") {
-                for part in PARTICLES {
-                    if let Some(after_part) = after.strip_prefix(part) {
-                        if boundary(after_part) {
-                            return true;
-                        }
-                    }
-                }
+            if unit.starts_with('조') {
+                return Some(TrtyCitation::Ambiguous);
             }
         }
     }
-    false
+    // `각 호/항/목/조`(+조사: `각 호의`, `각 항을`)은 인용이다
+    if let Some(after_gak) = rest.strip_prefix('각') {
+        let t = after_gak.trim_start_matches([' ', '\t']);
+        if t.starts_with(['호', '항', '목'])
+            && particle_boundary(&t['호'.len_utf8()..], PARTICLES)
+        {
+            return Some(TrtyCitation::Strong);
+        }
+        if t.starts_with('조') && particle_boundary(&t['조'.len_utf8()..], PARTICLES) {
+            return Some(TrtyCitation::Strong);
+        }
+    }
+    // `외의`·`중에`·`이외의` 인용 (`외국인`·`중재` 같은 표제 명사는 조사
+    // 경계가 없어 걸리지 않는다)
+    for tok in ["이외", "외", "중"] {
+        if let Some(after) = rest.strip_prefix(tok) {
+            if PARTICLES
+                .iter()
+                .any(|part| after.strip_prefix(part).is_some_and(boundary))
+            {
+                return Some(TrtyCitation::Strong);
+            }
+        }
+    }
+    // 명사구(표제와 겹침) + 선택적 조사, 접속·범위 토큰, 독립 조사 토큰
+    const NOUNS: &[&str] = &["본문", "단서", "전단", "후단", "전문", "후문", "규정"];
+    for tok in NOUNS {
+        if let Some(after) = rest.strip_prefix(tok) {
+            if particle_boundary(after, PARTICLES) {
+                return Some(TrtyCitation::Ambiguous);
+            }
+        }
+    }
+    const TOKENS: &[&str] = &[
+        "에서의", "에서는", "에서도", "에서만", "으로부터", "으로의", "으로는", "으로도",
+        "에게서", "또는", "내지", "부터", "까지", "에게", "에의", "에는", "에도", "에만",
+        "에서", "으로", "및", "에", "의", "을", "를", "은", "는", "와", "과", "로",
+    ];
+    for tok in TOKENS {
+        if let Some(after) = rest.strip_prefix(tok) {
+            if boundary(after) {
+                return Some(TrtyCitation::Strong);
+            }
+        }
+    }
+    None
+}
+
+/// `Ambiguous` 계속부가 무괄호 표제 줄인가. 짧은 명사구 줄만 표제로 보고,
+/// 문장형(서술 종결·문장부호·주제/목적격 조사·수식어로 끝나는 조각)은
+/// 인용으로 남긴다: `전문가 및 증인`·`규정의 유형`·`제6조부터 제9조까지의
+/// 규정에 대한 예외`는 표제, `규정에 따라 정한다`·`본문의 규정은 준용한다`·
+/// `전문이 적용된다`는 인용이다.
+fn is_trty_ambiguous_title_line(rest: &str) -> bool {
+    let line = rest.lines().next().unwrap_or("").trim();
+    if line.is_empty()
+        || line.ends_with(['.', '。', ',', ';', ':'])
+        || has_pred_end(line)
+    {
+        return false;
+    }
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if words.is_empty() || words.len() > 8 || line.chars().count() > 60 {
+        return false;
+    }
+    // 주제·목적격 조사가 붙은 어절이 있으면 문장 조각이다 (`전문가`의 `가`는
+    // 명사 일부라 제외한다)
+    if words
+        .iter()
+        .any(|w| w.chars().count() > 1 && w.ends_with(['은', '는', '을', '를']))
+    {
+        return false;
+    }
+    // `제M조…` 표제는 범위·연결·수식 표지(`부터/까지/내지/및/와/대한/따른`)
+    // 가 있어야 한다. 표지 없는 `제4조의 규정` 같은 조각은 인용으로 남긴다.
+    if line.starts_with('제')
+        && line['제'.len_utf8()..].starts_with(|c: char| c.is_ascii_digit())
+        && !["부터", "까지", "내지", "및", "와", "과", "대한", "따른", "관한", "의한"]
+            .iter()
+            .any(|marker| line.contains(marker))
+    {
+        return false;
+    }
+    // 수식어·접속 조각으로 끝나면 다음 줄로 이어지는 인용 조각이다
+    let last = words[words.len() - 1].trim_end_matches([')', ']', '〉', '」']);
+    ![
+        "따라", "의하여", "의해", "경우", "때", "것", "수", "바", "한", "하는", "되는",
+        "있는", "없는", "따른", "대한", "관한", "의한", "위하여", "위해", "대하여",
+        "대해", "관하여", "관해", "불구하고",
+    ]
+    .iter()
+    .any(|suffix| last.ends_with(suffix))
 }
 
 /// `trty_art` 매칭이 실제 조 머리인가 (ingest#15).
@@ -1481,34 +1568,182 @@ fn is_trty_citation_continuation(rest: &str) -> bool {
 /// `제1조약`, `제9조의2에 따라`처럼 조 번호 뒤에 글자가 붙은 행은
 /// 법령 경로 `art_split`이 요구하는 경계(공백·줄끝·제목 괄호)가 없다.
 /// 제목 괄호·콜론 뒤에 본문이 붙은 조(`제1조(목적)이 조약은 …`)는
-/// 인용 계속부가 아닐 때만 조 머리로 인정한다.
-fn is_trty_article_head(head_match: &str, rest: &str) -> bool {
+/// 인용 계속부가 아닐 때만 조 머리로 인정한다. `Ambiguous` 계속부는
+/// 괄호 제목이 없고, 기대 조 번호(다음 본칙·가지번호·섹션 첫 조)이며,
+/// 표제형 줄일 때만 조 머리로 인정한다 (PR #56 BLK-2).
+fn is_trty_article_head(head_match: &str, rest: &str, expected_next: bool) -> bool {
     if rest.is_empty() || rest.starts_with(['\n', '\r']) {
         return true;
     }
-    let core = head_match.trim_end_matches([' ', '\t']);
-    if core.len() < head_match.len() {
-        // 공백으로 분리된 계속부: 제목·본문이거나 인용 계속부다.
-        return !is_trty_citation_continuation(rest);
+    let core = head_match.trim_end_matches(|c: char| c.is_whitespace() && c != '\n' && c != '\r');
+    let has_bracket_title = core.contains(['(', '[', '（', '〈', '「', '『']);
+    let separated = core.len() < head_match.len()
+        || core.ends_with([')', ']', '）', '〉', '」', '』', ':', '：'])
+        || rest.chars().next().is_some_and(|c| c.is_whitespace());
+    if !separated {
+        // 조 번호에 글자가 직접 붙었다. 정규식이 소비하지 못한 제목 괄호
+        // 여는 문자만 조 머리로 인정하고, 그 밖의 붙은 글자는 인용이다.
+        return rest
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, '〈' | '「' | '『' | '(' | '[' | '（'));
     }
-    if core.ends_with([')', ']', '）', ':', '：']) {
-        // 제목 괄호·콜론 뒤에 붙은 계속부: `제3조(목적)에 따라`는 인용,
-        // `제1조(목적)이 조약은 …`은 본문이다.
-        return !is_trty_citation_continuation(rest);
+    match trty_citation_continuation(rest) {
+        None => true,
+        Some(TrtyCitation::Strong) => false,
+        Some(TrtyCitation::Ambiguous) => {
+            !has_bracket_title && expected_next && is_trty_ambiguous_title_line(rest)
+        }
     }
-    if rest.chars().next().is_some_and(|c| c.is_whitespace()) {
-        // NBSP·전각 공백으로 분리된 계속부도 공백 분리 경우와 같다.
-        return !is_trty_citation_continuation(rest);
+}
+
+/// 제목 괄호가 정규식 소비 범위보다 깊게 중첩됐거나 `〈…〉`처럼 정규식이
+/// 소비하지 않는 괄호면, 같은 줄에서 균형이 맞는 닫는 괄호까지의 길이를
+/// 돌려준다. 닫히지 않으면 0이다 (제목이 줄을 넘으면 본문에 남긴다).
+fn trty_title_tail_len(head_match: &str, rest: &str) -> usize {
+    fn opener(c: char) -> Option<char> {
+        match c {
+            '(' => Some(')'),
+            '（' => Some('）'),
+            '[' => Some(']'),
+            '〈' => Some('〉'),
+            '「' => Some('」'),
+            '『' => Some('』'),
+            _ => None,
+        }
     }
-    // 조 번호에 글자가 직접 붙었다. 정규식이 소비하지 못한 제목 괄호
-    // 여는 문자만 조 머리로 인정하고, 그 밖의 붙은 글자는 인용이다.
-    rest.chars()
-        .next()
-        .is_some_and(|c| matches!(c, '〈' | '「' | '『' | '(' | '[' | '（'))
+    let mut stack: Vec<char> = Vec::new();
+    for c in head_match.chars() {
+        if let Some(close) = opener(c) {
+            stack.push(close);
+        } else if stack.last() == Some(&c) {
+            stack.pop();
+        }
+    }
+    let line = rest.lines().next().unwrap_or("");
+    if stack.is_empty() {
+        // 정규식이 소비하지 않은 괄호 제목 (`제1조〈목적〉…`)
+        let trimmed = line.trim_start_matches(|c: char| c.is_whitespace() && c != '\n');
+        let Some(first) = trimmed.chars().next() else {
+            return 0;
+        };
+        if opener(first).is_none() || head_match.contains(['(', '[', '（']) {
+            return 0;
+        }
+    }
+    let mut offset = 0usize;
+    for c in line.chars() {
+        offset += c.len_utf8();
+        if let Some(close) = opener(c) {
+            stack.push(close);
+        } else if stack.last() == Some(&c) {
+            stack.pop();
+            if stack.is_empty() {
+                return offset;
+            }
+        }
+    }
+    0
+}
+
+/// 조약 본문의 미치환 HTML 엔티티를 `plain()` 호환으로 치환한다 (PR #56
+/// BLK-1). `parse_trty`는 `plain()`을 거치지 않아 CDATA·이중 이스케이프
+/// 본문의 `제1조&nbsp; 제목`이 붙은 글자로 판정돼 정상 조약이 소실됐다.
+/// 공백 엔티티(`&nbsp;` 대소문자 무관, `&amp;nbsp;`, `&#160;` 등)는
+/// 공백으로, 나머지 `plain()` 엔티티는 같은 값으로 바꾼다.
+fn normalize_trty_entities(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('&') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    fn space_entity(name: &str) -> bool {
+        matches!(name, "nbsp" | "ensp" | "emsp" | "thinsp")
+    }
+    fn numeric_space(name: &str) -> bool {
+        let value = if let Some(hex) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+            u32::from_str_radix(hex, 16).ok()
+        } else if let Some(dec) = name.strip_prefix('#') {
+            dec.parse::<u32>().ok()
+        } else {
+            None
+        };
+        matches!(
+            value,
+            Some(160 | 8194..=8202 | 8239 | 8287 | 12288)
+        )
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos + 1..];
+        // `&name;` 형태 (이름은 최대 10자)
+        let semi = tail
+            .char_indices()
+            .take_while(|(i, c)| *i <= 10 && (c.is_ascii_alphanumeric() || *c == '#' || *c == ';'))
+            .find(|(_, c)| *c == ';')
+            .map(|(i, _)| i);
+        // 세미콜론 없는 공백 엔티티 (`&nbsp제목`)도 인정한다
+        let bare = ["nbsp", "ensp", "emsp", "thinsp"].iter().find(|name| {
+            tail.len() > name.len()
+                && tail
+                    .get(..name.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(name))
+                && !tail[name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())
+        });
+        if let Some(name) = bare.filter(|_| semi.is_none()) {
+            out.push(' ');
+            rest = &tail[name.len()..];
+            continue;
+        }
+        let Some(semi) = semi else {
+            out.push('&');
+            rest = tail;
+            continue;
+        };
+        let name = tail[..semi].to_ascii_lowercase();
+        let after = &tail[semi + 1..];
+        // 이중 이스케이프 공백 엔티티: `&amp;nbsp;`, `&amp;#160;`
+        if name == "amp" {
+            if let Some(inner_semi) = after.find(';').filter(|i| *i <= 10) {
+                let inner = after[..inner_semi].to_ascii_lowercase();
+                if space_entity(&inner) || numeric_space(&inner) {
+                    out.push(' ');
+                    rest = &after[inner_semi + 1..];
+                    continue;
+                }
+            }
+        }
+        let replacement = if space_entity(&name) || numeric_space(&name) {
+            Some(" ")
+        } else {
+            match name.as_str() {
+                "lt" => Some("<"),
+                "gt" => Some(">"),
+                "quot" => Some("\""),
+                "apos" | "#39" => Some("'"),
+                "#8228" => Some("․"),
+                "middot" => Some("·"),
+                "amp" => Some("&"),
+                _ => None,
+            }
+        };
+        match replacement {
+            Some(value) => out.push_str(value),
+            None => {
+                out.push('&');
+                out.push_str(&tail[..=semi]);
+            }
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
 }
 
 fn parse_trty_articles(raw_body: &str) -> (Vec<Art>, bool) {
     let r = rx();
+    let normalized = normalize_trty_entities(raw_body);
+    let raw_body: &str = &normalized;
     let body = if let Some(start) = raw_body.find("[본문]") {
         let rest = &raw_body[start + "[본문]".len()..];
         if let Some(end) = rest.find("[/본문]") {
@@ -1532,7 +1767,23 @@ fn parse_trty_articles(raw_body: &str) -> (Vec<Art>, bool) {
         }
         // ingest#15: 인용 행을 조 머리로 잡으면 가짜 조 뒤의 실제 조가
         // 역행 코드로 전부 건너뛰어져 조문 구조가 연쇄 소실된다.
-        if !is_trty_article_head(m.as_str(), &body[m.end()..]) {
+        // 표제와 겹치는 계속부는 기대 조 번호일 때만 표제로 인정한다.
+        let expected_next = if heads.is_empty() {
+            main_n == 1 && sub_n == 0
+        } else if let Some(&(_, prev_end, _, _, _)) = heads.last() {
+            if find_trty_section_marker(&body[prev_end..m.start()]).is_some() {
+                main_n == 1 && sub_n == 0
+            } else if sub_n > 0 {
+                main_n == prev_raw_code / 1000 && sub_n > prev_raw_code % 1000
+            } else {
+                main_n == prev_raw_code / 1000 + 1
+            }
+        } else {
+            false
+        };
+        let tail_len = trty_title_tail_len(m.as_str(), &body[m.end()..]);
+        let head_end = m.end() + tail_len;
+        if !is_trty_article_head(&body[m.start()..head_end], &body[head_end..], expected_next) {
             continue;
         }
         let raw_code = main_n * 1000 + sub_n;
@@ -1553,7 +1804,7 @@ fn parse_trty_articles(raw_body: &str) -> (Vec<Art>, bool) {
                 last.4 = Some(cut);
             }
         }
-        heads.push((m.start(), m.end(), code, section_idx, None));
+        heads.push((m.start(), head_end, code, section_idx, None));
     }
     if heads.is_empty() {
         return (vec![], false);
@@ -3343,6 +3594,43 @@ mod tests {
         let hcodes: Vec<_> = harts.iter().map(|a| a.code.clone()).collect();
         assert_eq!(hcodes, vec![Int::Small(1000), Int::Small(2000), Int::Small(2002), Int::Small(3000), Int::Small(4000)]);
         assert!(harts[0].text.contains("이 조약은 협력을 목적으로 한다"));
+    }
+
+    #[test]
+    fn test_trty_article_head_review56_regressions() {
+        // PR #56 적대 리뷰 BLK-1/BLK-2/NB-1/NB-2 양성 대조: 미치환 공백
+        // 엔티티, 전문가·제M조·무괄호 명사구 표제, 중첩 괄호 표제,
+        // 다음 줄 부속서 마커·전각 항 표지는 실제 조 머리다 (INV-02/10).
+        let heads = "[본문]\n제1조&nbsp;정의\n용어를 정의한다.\n제2조&NBSP;전문가\n전문가를 둔다.\n제3조 전문가 및 증인\n증인을 둔다.\n제4조 제1조와 제2조에 따른 특권의 포기\n특권을 포기한다.\n제5조(우편물(EMS)의 취급)\n우편물을 취급한다.\n제6조 본문 개정 절차\n절차를 정한다.\n제7조 규정의 유형\n유형을 정한다.\n제8조 전문과 의정서의 관계\n관계를 정한다.\n제9조&amp;nbsp;효력\n효력을 가진다.\n제10조&#160;개정\n개정을 정한다.\n[/본문]";
+        let (arts, contiguous) = parse_trty_articles(heads);
+        assert!(contiguous, "실제 조 머리가 인용으로 오인되면 안 됨: {:?}", arts.iter().map(|a| &a.code).collect::<Vec<_>>());
+        let codes: Vec<_> = arts.iter().map(|a| a.code.clone()).collect();
+        assert_eq!(codes, (1..=10).map(|n| Int::Small(n * 1000)).collect::<Vec<_>>());
+
+        // NB-2: 제목 없는 조 다음 줄의 [부속서]는 섹션 마커로 남아야 한다.
+        let annex = "[본문]\n제1조 목적\n목적을 정한다.\n제2조 적용\n적용을 정한다.\n제3조\n[부속서]\n제1조 부속규정\n부속규정을 정한다.\n제2조 부속절차\n부속절차를 정한다.\n[/본문]";
+        let (aarts, acontig) = parse_trty_articles(annex);
+        assert!(acontig, "부속서 리셋이 유지되어야 함: {:?}", aarts.iter().map(|a| &a.code).collect::<Vec<_>>());
+        let acodes: Vec<_> = aarts.iter().map(|a| a.code.clone()).collect();
+        assert_eq!(acodes, vec![Int::Small(1000), Int::Small(2000), Int::Small(3000), Int::Small(1001000), Int::Small(1002000)]);
+
+        // NB-2: 다음 줄 전각 항 표지 （1）은 조 머리에 삼켜지면 안 된다.
+        let para = "[본문]\n제1조\n（1） 첫째 사항을 정한다.\n제2조 적용\n적용을 정한다.\n제3조 효력\n효력을 가진다.\n[/본문]";
+        let (parts, pcontig) = parse_trty_articles(para);
+        assert!(pcontig);
+        assert!(parts[0].text.contains("（1）") || parts[0].title.contains("（1）"), "전각 항 표지가 남아야 함: title={} text={}", parts[0].title, parts[0].text);
+
+        // 음성 대조: 각 호/항/목+조사, 열거 쉼표·중점, 외의/중, 엔티티 뒤
+        // 조사, 기대 조 번호와 같아도 문장형인 본문·규정·전문 인용,
+        // 중첩 괄호 제목 뒤 조사는 인용 행으로 남아야 한다 (INV-10).
+        let cites = "[본문]\n제1조 목적\n목적을 정한다.\n제2조 적용\n제10조 각 호의 어느 하나에 해당하는 경우\n제10조 각 항을 적용한다.\n제10조(송금), 제12조(수용 및 보상)에 따라 정한다.\n제10조 외의 규정은 적용하지 아니한다.\n제10조 중의 규정은 준용한다.\n제10조·제12조에 따라 정한다.\n제10조&nbsp;에 따라 정한다.\n제3조 규정에 따라 정한다.\n제3조 본문의 규정은 준용한다.\n제3조 전문이 적용된다.\n제3조 제4조의 규정\n제10조 각 조의 규정은 준용한다.\n제10조(우편물(EMS)의 취급)에 따라 정한다.\n제3조 절차\n절차를 따른다.\n제4조 효력\n효력을 가진다.\n[/본문]";
+        let (carts, ccontig) = parse_trty_articles(cites);
+        assert!(ccontig, "인용 행이 본칙 연속성을 깨면 안 됨: {:?}", carts.iter().map(|a| &a.code).collect::<Vec<_>>());
+        let ccodes: Vec<_> = carts.iter().map(|a| a.code.clone()).collect();
+        assert_eq!(ccodes, vec![Int::Small(1000), Int::Small(2000), Int::Small(3000), Int::Small(4000)]);
+        for cite in ["각 호의 어느 하나", "각 항을 적용한다", "(송금), 제12조", "외의 규정은", "중의 규정은", "제10조·제12조", "규정에 따라 정한다", "본문의 규정은", "전문이 적용된다", "제3조 제4조의 규정", "각 조의 규정은", "(EMS)의 취급)에 따라"] {
+            assert!(carts[1].text.contains(cite), "인용 행이 제2조 본문에 남아야 함: {cite} / {}", carts[1].text);
+        }
     }
 
     #[test]
