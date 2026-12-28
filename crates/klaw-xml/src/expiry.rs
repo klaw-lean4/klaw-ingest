@@ -128,25 +128,88 @@ fn take_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
-/// 균형 잡힌 괄호 구간(조 제목 등)을 제거한다. 괄호가 닫히지 않으면 원문을
-/// 그대로 돌려줘, 깨진 문장이 침묵으로 정상 참조로 바뀌지 않게 한다.
-fn strip_paren_segments(s: &str) -> String {
+/// 제목으로 볼 수 있는 괄호 구간만 제거한다.
+///
+/// 참조 목록의 괄호는 조 제목만이 아니다. `(제3호는 제외한다)`,
+/// `(제37조의2에 관한 부분으로 한정한다)`, `(「법인세법」 제24조…의
+/// 개정부분은 제외한다)`처럼 제외·한정·범위 자격을 담은 괄호를 지우면
+/// 만료 대상이 과잉·확대 추출된다 (ingest#58 적대 리뷰 BLK-1).
+/// 그래서 ① `「…」` 인용을 포함하고 ② 인용 밖 나머지에 자격·참조
+/// 표지(제외·한정·부분·해당·부터·까지·단서·본문·참조·관련·관한·
+/// 경우·따라·같은·항·호, 숫자)가 없는 짧은 구간만 제목으로 보고
+/// 제거한다. 자격 괄호는 원문 그대로 남아 기존처럼 `unread`/
+/// `otherLaw` 보류로 떨어진다. 괄호가 닫히지 않거나 여닫음 종류가
+/// 어긋나면 원문을 그대로 돌려준다.
+fn strip_title_paren_segments(s: &str) -> String {
+    const MARKERS: [&str; 16] = [
+        "제외", "한정", "부분", "해당", "부터", "까지", "단서", "본문", "참조", "관련",
+        "관한", "경우", "따라", "같은", "항", "호",
+    ];
+    fn is_title_segment(inner: &str) -> bool {
+        if inner.chars().count() > 40 || !inner.contains('「') || !inner.contains('」') {
+            return false;
+        }
+        // 인용 구간(「…」)을 뺀 나머지만 자격·참조 표지로 검사한다.
+        let mut rest = String::new();
+        let mut in_quote = false;
+        for ch in inner.chars() {
+            match ch {
+                '「' => in_quote = true,
+                '」' => in_quote = false,
+                _ if !in_quote => rest.push(ch),
+                _ => {}
+            }
+        }
+        if in_quote || rest.chars().any(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        !MARKERS.iter().any(|m| rest.contains(m))
+    }
+
     let mut out = String::with_capacity(s.len());
-    let mut depth = 0usize;
+    let mut stack: Vec<char> = Vec::new();
+    let mut segment = String::new();
     for ch in s.chars() {
+        if stack.is_empty() {
+            match ch {
+                '(' => {
+                    stack.push(')');
+                    segment.push(ch);
+                }
+                '（' => {
+                    stack.push('）');
+                    segment.push(ch);
+                }
+                ')' | '）' => return s.to_string(),
+                _ => out.push(ch),
+            }
+            continue;
+        }
+        segment.push(ch);
         match ch {
-            '(' | '（' => depth += 1,
+            '(' => stack.push(')'),
+            '（' => stack.push('）'),
             ')' | '）' => {
-                if depth == 0 {
+                if stack.pop() != Some(ch) {
                     return s.to_string();
                 }
-                depth -= 1;
+                if stack.is_empty() {
+                    // segment는 여는 괄호와 닫는 괄호를 포함한다.
+                    let inner: String = segment
+                        .chars()
+                        .skip(1)
+                        .take(segment.chars().count().saturating_sub(2))
+                        .collect();
+                    if !is_title_segment(&inner) {
+                        out.push_str(&segment);
+                    }
+                    segment.clear();
+                }
             }
-            _ if depth == 0 => out.push(ch),
             _ => {}
         }
     }
-    if depth != 0 {
+    if !stack.is_empty() {
         return s.to_string();
     }
     out
@@ -461,18 +524,20 @@ pub fn expiry_clauses(root: El, info: Option<El>, articles: &[Art], units: &[El]
             }
             let hm = rx().head.find(sent).unwrap();
             let tail = &sent[hm.end()..];
-            let m = rx().body.captures(tail);
             // ingest#15: 문장 안 어느 위치의 「」든 타법으로 보면 자기 법
             // 조 제목(제2조(「특례」의 유효기간))이나 참조 조 제목 괄호 안의
-            // 인용만으로 만료 대상이 otherLaw로 소실된다. 괄호 밖에서 참조를
-            // 지배하는 인용(「다른시험법」 제55조)만 타법으로 본다.
-            if other || strip_paren_segments(tail).contains('「') {
+            // 인용만으로 만료 대상이 otherLaw로 소실된다. 제목 괄호만 제거한
+            // 뒤에도 남는 인용, 즉 괄호 밖에서 참조를 지배하는 인용
+            // (「다른시험법」 제55조)이나 자격 괄호 안 인용만 타법으로 본다.
+            let tail_clean = strip_title_paren_segments(tail);
+            let m = rx().body.captures(&tail_clean);
+            if other || tail_clean.contains('「') {
                 skipped.push(ExpirySkipped { why: "otherLaw", prom, quote: take_chars(sent.trim(), 240), tgt: None });
                 continue;
             }
             let refs = m
                 .as_ref()
-                .and_then(|c| expiry_list(&strip_paren_segments(c.name("list").unwrap().as_str())));
+                .and_then(|c| expiry_list(c.name("list").unwrap().as_str()));
             let Some(refs) = refs else {
                 skipped.push(ExpirySkipped { why: "unread", prom, quote: take_chars(sent.trim(), 240), tgt: None });
                 continue;
@@ -712,7 +777,7 @@ mod tests {
     <법종구분>법률</법종구분>
     <시행일자>20260101</시행일자>
   </기본정보>
-  <조문>{}{}{}{}{}{}</조문>
+  <조문>{}{}{}{}{}{}{}{}{}{}{}</조문>
   <부칙>
     <부칙단위>
       <부칙공포일자>20180320</부칙공포일자>
@@ -722,7 +787,12 @@ mod tests {
 제4조(다른 법률) 「다른시험법」 제55조의 개정규정은 2022년 12월 31일까지 효력을 가진다.
 제5조(혼합) 제56조 및 「다른시험법」 제55조의 개정규정은 2022년 12월 31일까지 효력을 가진다.
 제6조（「특례」의 유효기간） 제57조의 개정규정은 2022년 12월 31일까지 효력을 가진다.
-제7조(유효기간) 제58조(「특례」의 개정규정은 2022년 12월 31일까지 효력을 가진다.</부칙내용>
+제7조(유효기간) 제58조(「특례」의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제8조(유효기간) 제59조제1항(제3호는 제외한다)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제9조(유효기간) 제60조(「다른시험법」 제55조)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제10조(유효기간) 제61조제1항제4호("「법인세법」 제24조제2항제4호마목"의 개정부분은 제외한다)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제11조(유효기간) 제62조제1항제1호(제37조의2에 관한 부분으로 한정한다)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제12조(유효기간) 제63조(별표에 따른다)의 개정규정은 2022년 12월 31일까지 효력을 가진다.</부칙내용>
     </부칙단위>
   </부칙>
 </법령>"#,
@@ -731,7 +801,12 @@ mod tests {
             art(55),
             art(56),
             art(57),
-            art(58)
+            art(58),
+            art(59),
+            art(60),
+            art(61),
+            art(62),
+            art(63)
         );
         let law = parse_law_bytes("test_15_quote.xml", xml.as_bytes(), false, None, false)
             .expect("law parsed");
@@ -749,6 +824,13 @@ mod tests {
         );
         assert!(law.expiry.targets.iter().all(|t| t.expires == [2022, 12, 31]));
         let other_law = law.expiry.skipped.iter().filter(|s| s.why == "otherLaw").count();
-        assert_eq!(other_law, 3, "괄호 밖 타법 인용·닫히지 않은 괄호 3건은 otherLaw로 남아야 한다");
+        assert_eq!(
+            other_law, 5,
+            "괄호 밖 타법 인용·닫히지 않은 괄호·자격 괄호 안 타법 인용은 otherLaw로 남아야 한다"
+        );
+        // 제외·한정 자격 괄호는 제목이 아니므로 지우지 않고 unread로 보류한다
+        // (ingest#58 적대 리뷰 BLK-1: 자격 괄호 제거 시 과잉·확대 추출).
+        let unread = law.expiry.skipped.iter().filter(|s| s.why == "unread").count();
+        assert_eq!(unread, 3, "제외·한정 괄호 문장은 target 없이 unread로 남아야 한다");
     }
 }
