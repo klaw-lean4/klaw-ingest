@@ -60,10 +60,32 @@ fn trim_xml_prefix(bytes: &[u8]) -> &[u8] {
 fn check_attributes(e: &quick_xml::events::BytesStart) -> std::result::Result<(), String> {
     for attr in e.attributes() {
         let attr = attr.map_err(|err| format!("XML attribute error: {err}"))?;
-        attr.unescape_value()
+        attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
             .map_err(|err| format!("XML attribute value decode error: {err}"))?;
     }
     Ok(())
+}
+
+/// XML 1.0 Char (nts.rs·klaw-xml dom.rs `is_xml_char` 와 동일 범위).
+/// nts.rs 는 별도 바이너리(nts_main)에도 포함돼 이 모듈을 공유할 수 없어 같은 정의를 둔다.
+fn is_xml_char(c: char) -> bool {
+    matches!(c as u32, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
+}
+
+/// quick-xml 0.42 부터 `&...;` 는 `Event::GeneralRef` 로 따로 온다. 정의된 XML 엔티티 다섯 개와
+/// XML Char 인 문자 참조(`&#N;`·`&#xH;`)만 풀고, `&#1;` 같은 비-XML 문자 참조와 미정의
+/// 엔티티는 오류로 돌려준다 (#767).
+pub(crate) fn resolve_general_ref(r: &quick_xml::events::BytesRef) -> std::result::Result<String, String> {
+    match r.resolve_char_ref().map_err(|err| err.to_string())? {
+        Some(ch) if is_xml_char(ch) => Ok(ch.to_string()),
+        Some(_) => Err(format!(
+            "invalid xmlChar value in character reference `{}`",
+            r.as_ref()
+        )),
+        None => quick_xml::escape::resolve_predefined_entity(r.as_ref())
+            .map(str::to_string)
+            .ok_or_else(|| format!("unrecognized entity `{}`", r.as_ref())),
+    }
 }
 
 /// 깊은 곳의 메시지를 오류로 판정할 때 쓰는 말. 인증·한도 실패를 확실히 가리키는 것만 둔다.
@@ -173,7 +195,7 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
                 if let Err(msg) = check_attributes(&e) {
                     return XmlVerdict::Invalid(msg);
                 }
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = e.name().as_ref().to_owned();
                 let depth = stack.len();
                 if depth == 0 {
                     root_count += 1;
@@ -201,7 +223,7 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
                 if let Err(msg) = check_attributes(&e) {
                     return XmlVerdict::Invalid(msg);
                 }
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = e.name().as_ref().to_owned();
                 let depth = stack.len();
                 if depth == 0 {
                     root_count += 1;
@@ -243,8 +265,20 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
                 }
             }
             Ok(Event::Text(e)) => {
-                // 엔티티 해석 실패(미정의 엔티티·비UTF-8)를 버리면 손상 본문이 통과한다 (#767).
-                let t = match e.unescape() {
+                let t: &str = e.as_ref();
+                if stack.is_empty() && !t.trim().is_empty() {
+                    return XmlVerdict::Invalid("non-whitespace text outside XML root".to_string());
+                }
+                if stack.len() == 1 && root_child_elements == 0 {
+                    push_capped(&mut root_text, t, MAX_STATUS_TEXT_BYTES);
+                }
+                if let Some(top) = stack.last_mut() {
+                    push_capped(&mut top.1, t, MAX_STATUS_TEXT_BYTES);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                // 엔티티 해석 실패(미정의 엔티티)를 버리면 손상 본문이 통과한다 (#767).
+                let t = match resolve_general_ref(&r) {
                     Ok(t) => t,
                     Err(err) => {
                         return XmlVerdict::Invalid(format!("XML text decode error: {err}"));
@@ -264,12 +298,12 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
                 if stack.is_empty() {
                     return XmlVerdict::Invalid("CDATA outside XML root".to_string());
                 }
-                let s = String::from_utf8_lossy(e.as_ref());
+                let s: &str = e.as_ref();
                 if stack.len() == 1 && root_child_elements == 0 {
-                    push_capped(&mut root_text, &s, MAX_STATUS_TEXT_BYTES);
+                    push_capped(&mut root_text, s, MAX_STATUS_TEXT_BYTES);
                 }
                 if let Some(top) = stack.last_mut() {
-                    push_capped(&mut top.1, &s, MAX_STATUS_TEXT_BYTES);
+                    push_capped(&mut top.1, s, MAX_STATUS_TEXT_BYTES);
                 }
             }
             Ok(Event::Eof) => break,
@@ -590,12 +624,21 @@ pub fn validate_body_xml_with_date_policy(
         "일상용어명",
         "조약일련번호",
         "조약내용",
+        "이유",
+        "요지",
+        "개요",
+        "시정권고사항",
+        "쟁점",
+        "판단요지",
+        "주문요지",
+        "판정사항",
+        "내용",
     ];
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = e.name().as_ref().to_owned();
                 let depth = stack.len();
                 if depth == 0 {
                     root_tag = name.clone();
@@ -608,7 +651,16 @@ pub fn validate_body_xml_with_date_policy(
                 // 비어 있는 자가 종료 태그(<판례내용/> 등)는 본문 도메인 내용으로 인정하지 않는다 (#588).
             }
             Ok(Event::Text(e)) => {
-                if let Ok(t) = e.unescape() {
+                let t: &str = e.as_ref();
+                if let Some(top) = stack.last_mut() {
+                    if !t.trim().is_empty() {
+                        top.2 = true;
+                    }
+                    push_capped(&mut top.1, t, MAX_STATUS_TEXT_BYTES);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if let Ok(t) = resolve_general_ref(&r) {
                     if let Some(top) = stack.last_mut() {
                         if !t.trim().is_empty() {
                             top.2 = true;
@@ -619,11 +671,11 @@ pub fn validate_body_xml_with_date_policy(
             }
             Ok(Event::CData(e)) => {
                 if let Some(top) = stack.last_mut() {
-                    let s = String::from_utf8_lossy(e.as_ref());
+                    let s: &str = e.as_ref();
                     if !s.trim().is_empty() {
                         top.2 = true;
                     }
-                    push_capped(&mut top.1, &s, MAX_STATUS_TEXT_BYTES);
+                    push_capped(&mut top.1, s, MAX_STATUS_TEXT_BYTES);
                 }
             }
             Ok(Event::End(_)) => {
@@ -1010,7 +1062,7 @@ fn parse_list_page_with_meta(bytes: &[u8], spec: &TargetSpec) -> Result<ListPage
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 check_attributes(&e).map_err(|msg| anyhow!("{msg}"))?;
-                let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let tag = e.name().as_ref().to_owned();
                 if depth == 0 {
                     root_count += 1;
                     if root_count > 1 {
@@ -1055,7 +1107,7 @@ fn parse_list_page_with_meta(bytes: &[u8], spec: &TargetSpec) -> Result<ListPage
             }
             Ok(Event::Empty(e)) => {
                 check_attributes(&e).map_err(|msg| anyhow!("{msg}"))?;
-                let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let tag = e.name().as_ref().to_owned();
                 if depth == 0 {
                     root_count += 1;
                     if root_count > 1 {
@@ -1086,7 +1138,19 @@ fn parse_list_page_with_meta(bytes: &[u8], spec: &TargetSpec) -> Result<ListPage
                 }
             }
             Ok(Event::Text(e)) => {
-                let text = e.unescape().map_err(|err| anyhow!("XML unescape error: {err}"))?;
+                let text: &str = e.as_ref();
+                if in_total_tag && depth >= 2 {
+                    total_text.push_str(text);
+                } else if in_page_tag && depth >= 2 {
+                    page_text.push_str(text);
+                } else if in_target_tag && depth >= 2 {
+                    target_text.push_str(text);
+                } else if in_item && active_field.is_some() && depth >= item_depth + 2 {
+                    active_text.push_str(text);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                let text = resolve_general_ref(&r).map_err(|err| anyhow!("XML unescape error: {err}"))?;
                 if in_total_tag && depth >= 2 {
                     total_text.push_str(&text);
                 } else if in_page_tag && depth >= 2 {
@@ -1098,15 +1162,15 @@ fn parse_list_page_with_meta(bytes: &[u8], spec: &TargetSpec) -> Result<ListPage
                 }
             }
             Ok(Event::CData(e)) => {
-                let text = String::from_utf8_lossy(e.as_ref());
+                let text: &str = e.as_ref();
                 if in_total_tag && depth >= 2 {
-                    total_text.push_str(&text);
+                    total_text.push_str(text);
                 } else if in_page_tag && depth >= 2 {
-                    page_text.push_str(&text);
+                    page_text.push_str(text);
                 } else if in_target_tag && depth >= 2 {
-                    target_text.push_str(&text);
+                    target_text.push_str(text);
                 } else if in_item && active_field.is_some() && depth >= item_depth + 2 {
-                    active_text.push_str(&text);
+                    active_text.push_str(text);
                 }
             }
             Ok(Event::End(e)) => {
@@ -1114,7 +1178,7 @@ fn parse_list_page_with_meta(bytes: &[u8], spec: &TargetSpec) -> Result<ListPage
                     return Err(anyhow!("unexpected closing tag in list XML"));
                 }
                 depth -= 1;
-                let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let tag = e.name().as_ref().to_owned();
                 if in_total_tag && depth == 1 {
                     let s = total_text.trim();
                     let n = s.parse::<usize>().map_err(|_| {
@@ -1648,6 +1712,142 @@ mod tests {
     }
 
     #[test]
+    fn domain_tags_accept_nine_reason_and_verdict_sections_with_inv10_controls() {
+        let prec_spec = find_target("prec").unwrap();
+        let item = CatalogItem {
+            serial: "7001".to_string(),
+            body_id: None,
+            law_id: "7001".to_string(),
+            name: String::new(),
+            kind: String::new(),
+            eff: String::new(),
+            source: None,
+            detail_link: None,
+            org_name: None,
+            org_code: None,
+            evt_kind: None,
+            evt_kind_code: None,
+        };
+
+        // INV-10 양성: DOMAIN_TAGS 밖 신원 대체 태그(<판례일련번호>)는 그 자체로 도메인 본문이
+        // 아니므로, 추가한 9개 태그 각각의 단독 비공백 내용이 Valid 를 만들어야 한다.
+        // (<판례정보일련번호>는 이미 DOMAIN_TAGS 안이므로 대체 신원으로 쓰지 않는다.)
+        for tag in [
+            "이유",
+            "요지",
+            "개요",
+            "시정권고사항",
+            "쟁점",
+            "판단요지",
+            "주문요지",
+            "판정사항",
+            "내용",
+        ] {
+            let body = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례일련번호>7001</판례일련번호><{tag}>본문 텍스트가 충분히 존재하는 도메인 섹션입니다.</{tag}></PrecService>"#
+            );
+            assert_eq!(
+                validate_body_xml(body.as_bytes(), prec_spec, &item, "7001", false),
+                XmlVerdict::Valid,
+                "<{tag}> 단독 본문은 Valid 여야 함"
+            );
+        }
+
+        // INV-10 음성 대조: DOMAIN_TAGS 밖 skip 전용 태그 단독은 대체 신원 태그가 있어도
+        // 도메인 내용으로 인정하지 않고 ApiError 로 거부한다.
+        let outside = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례일련번호>7001</판례일련번호><대체태그>본문 텍스트가 충분히 존재하는 섹션입니다.</대체태그></PrecService>"#;
+        for tag in ["별지", "심판대상조문", "청구취지", "처분요지", "소청이유", "배경"] {
+            let body = outside.replace("대체태그", tag);
+            let verdict = validate_body_xml(body.as_bytes(), prec_spec, &item, "7001", false);
+            assert!(
+                matches!(verdict, XmlVerdict::ApiError(_)),
+                "<{tag}> 단독 본문은 ApiError 여야 함: {verdict:?}"
+            );
+        }
+
+        // 대체 신원 태그만 있고 도메인 내용 태그가 없으면 여전히 거부한다.
+        let identity_only = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례일련번호>7001</판례일련번호></PrecService>"#;
+        assert!(matches!(
+            validate_body_xml(identity_only.as_bytes(), prec_spec, &item, "7001", false),
+            XmlVerdict::ApiError(_)
+        ));
+
+        // INV-10 공백 전용 음성 대조 (validNB-1): 추가된 9개 DOMAIN_TAGS 가 공백만(ASCII/유니코드 공백
+        // Text, CData, GeneralRef 문자 참조, 빈 태그, 자가 종료, 중첩 공백 자식) 담은 경우 비공백 도메인
+        // 본문으로 오인하지 않고 ApiError 로 거부해야 하며, 비공백 CData/GeneralRef/중첩 본문은 수용해야 한다.
+        for tag in [
+            "이유",
+            "요지",
+            "개요",
+            "시정권고사항",
+            "쟁점",
+            "판단요지",
+            "주문요지",
+            "판정사항",
+            "내용",
+        ] {
+            for (case_label, fragment) in [
+                ("ascii_ws_text", format!("<{tag}> \n\t\r </{tag}>")),
+                (
+                    "unicode_ws_text",
+                    format!("<{tag}>\u{3000}\u{00A0} </{tag}>"),
+                ),
+                (
+                    "ws_cdata",
+                    format!("<{tag}><![CDATA[  \n\t\r\u{3000} ]]></{tag}>"),
+                ),
+                (
+                    "ws_general_ref",
+                    format!("<{tag}>&#32;&#10;&#9;&#x0D;&#x3000;</{tag}>"),
+                ),
+                ("empty_pair", format!("<{tag}></{tag}>")),
+                ("self_closing", format!("<{tag}/>")),
+                (
+                    "nested_ws_children",
+                    format!(
+                        "<{tag}><p> \n\t </p><p><![CDATA[  \t ]]></p><p>&#32;&#x09;</p></{tag}>"
+                    ),
+                ),
+            ] {
+                let body = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례일련번호>7001</판례일련번호>{fragment}</PrecService>"#
+                );
+                let verdict = validate_body_xml(body.as_bytes(), prec_spec, &item, "7001", false);
+                match &verdict {
+                    XmlVerdict::ApiError(msg) => assert!(
+                        msg.contains("without non-empty domain content elements"),
+                        "<{tag}> ({case_label}) 예상 외 ApiError 메시지: {msg}"
+                    ),
+                    other => panic!(
+                        "<{tag}> ({case_label}) 공백 전용 섹션은 ApiError 여야 함: {other:?}"
+                    ),
+                }
+            }
+
+            for (pos_label, pos_fragment) in [
+                (
+                    "non_ws_cdata",
+                    format!("<{tag}><![CDATA[ 비공백 CDATA 도메인 본문 ]]></{tag}>"),
+                ),
+                ("non_ws_general_ref", format!("<{tag}>&#xAC00;</{tag}>")),
+                (
+                    "non_ws_nested",
+                    format!("<{tag}><p> 비공백 중첩 본문 </p></{tag}>"),
+                ),
+            ] {
+                let body = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례일련번호>7001</판례일련번호>{pos_fragment}</PrecService>"#
+                );
+                assert_eq!(
+                    validate_body_xml(body.as_bytes(), prec_spec, &item, "7001", false),
+                    XmlVerdict::Valid,
+                    "<{tag}> ({pos_label}) 비공백 본문은 Valid 여야 함"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn list_pages_are_checked_for_target_root_duplicates_and_empty_serials() {
         let law_spec = find_target("law").unwrap();
 
@@ -1763,6 +1963,40 @@ mod tests {
             matches!(validate_xml(dup_attr.as_bytes()), XmlVerdict::Invalid(_)),
             "중복 속성은 Invalid 여야 함"
         );
+    }
+
+    #[test]
+    fn validate_xml_char_refs_require_xml_char() {
+        // INV-10 음성: XML 1.0 Char 범위 밖 문자 참조는 거부한다.
+        // (nts.rs resolve_general_ref 와 같은 판정이어야 한다.)
+        for bad_ref in ["&#1;", "&#xFFFE;", "&#xD800;"] {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>7001</판례정보일련번호><판례내용>손상 {bad_ref} 본문입니다 충분히 깁니다</판례내용></PrecService>"#
+            );
+            assert!(
+                matches!(validate_xml(xml.as_bytes()), XmlVerdict::Invalid(_)),
+                "비-XML 문자 참조 {bad_ref} 는 Invalid 여야 함"
+            );
+        }
+
+        // INV-10 음성 유지: 미정의 엔티티도 계속 거부한다.
+        let undefined = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>7001</판례정보일련번호><판례내용>손상 &undefined; 본문입니다 충분히 깁니다</판례내용></PrecService>"#;
+        assert!(
+            matches!(validate_xml(undefined.as_bytes()), XmlVerdict::Invalid(_)),
+            "미정의 엔티티는 Invalid 여야 함"
+        );
+
+        // INV-10 양성: XML Char 문자 참조와 정의된 엔티티는 허용한다.
+        for good_ref in ["&#65;", "&#xAC00;", "&amp;", "&lt;", "&gt;", "&quot;", "&apos;"] {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>7001</판례정보일련번호><판례내용>정상 {good_ref} 본문입니다 충분히 깁니다</판례내용></PrecService>"#
+            );
+            assert_eq!(
+                validate_xml(xml.as_bytes()),
+                XmlVerdict::Valid,
+                "정상 참조 {good_ref} 는 Valid 여야 함"
+            );
+        }
     }
 
     #[test]

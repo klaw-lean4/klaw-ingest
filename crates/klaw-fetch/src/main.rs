@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use targets::{find_target, TargetMode, TargetSpec, Tier, TARGETS};
+use targets::{find_target, TargetMode, TargetSpec, Tier, DEFERRED_TARGETS, TARGETS};
 use url::Url;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -167,11 +167,14 @@ fn select_targets(cli: &Cli) -> Result<Vec<&'static TargetSpec>> {
     }
     Ok(TARGETS
         .iter()
-        .filter(|t| match cli.tier {
-            TierFilter::Existing => t.tier == Tier::Existing,
-            TierFilter::Core => t.tier == Tier::Core,
-            TierFilter::Bulk => t.tier == Tier::Bulk,
-            TierFilter::All => true,
+        .filter(|t| {
+            !DEFERRED_TARGETS.contains(&t.dir_name)
+                && match cli.tier {
+                    TierFilter::Existing => t.tier == Tier::Existing,
+                    TierFilter::Core => t.tier == Tier::Core,
+                    TierFilter::Bulk => t.tier == Tier::Bulk,
+                    TierFilter::All => true,
+                }
         })
         .collect())
 }
@@ -551,6 +554,59 @@ mod tests {
         assert!(validate_base_url("http://10.0.0.1/DRF").is_err());
         assert!(validate_base_url("ftp://example.test/DRF").is_err());
         assert!(validate_base_url("not a url").is_err());
+    }
+
+    #[test]
+    fn default_selection_excludes_deferred_targets_but_explicit_targets_allows_them() {
+        let snap = std::env::temp_dir()
+            .join("klaw_41_deferred_snap")
+            .to_string_lossy()
+            .into_owned();
+
+        for tier in ["all", "core", "bulk"] {
+            let cli = cli_from(&["klaw-fetch", "--snapshot", &snap, "--tier", tier]);
+            let selected = select_targets(&cli).unwrap();
+            let names: Vec<&str> = selected.iter().map(|t| t.dir_name).collect();
+            for deferred in DEFERRED_TARGETS {
+                assert!(
+                    !names.contains(deferred),
+                    "--tier {tier} must exclude deferred target {deferred}"
+                );
+            }
+            if tier == "all" {
+                assert_eq!(selected.len(), TARGETS.len() - DEFERRED_TARGETS.len());
+            }
+        }
+
+        // `elaw` is not deferred and stays in the default selection.
+        let cli = cli_from(&["klaw-fetch", "--snapshot", &snap]);
+        let names: Vec<&str> = select_targets(&cli)
+            .unwrap()
+            .iter()
+            .map(|t| t.dir_name)
+            .collect();
+        assert!(names.contains(&"elaw"));
+        assert!(!names.contains(&"eflaw_upcoming"));
+
+        // Explicit --targets can still select deferred targets (M3 reload path).
+        let cli = cli_from(&[
+            "klaw-fetch",
+            "--snapshot",
+            &snap,
+            "--targets",
+            "eflaw_upcoming,eflaw_current,lstrmRltJo",
+        ]);
+        let names: Vec<&str> = select_targets(&cli)
+            .unwrap()
+            .iter()
+            .map(|t| t.dir_name)
+            .collect();
+        for deferred in DEFERRED_TARGETS {
+            assert!(
+                names.contains(deferred),
+                "explicit --targets must allow deferred target {deferred}"
+            );
+        }
     }
 
     #[test]

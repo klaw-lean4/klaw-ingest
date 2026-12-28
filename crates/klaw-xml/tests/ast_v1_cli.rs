@@ -218,11 +218,11 @@ fn issue8_cli_direct_items_kdocs_multi_sections_ctx_and_path_guards() {
         String::from_utf8_lossy(&vres.stderr)
     );
 
-    // 2) 판례(--doc prec) CaseRuling norm_semantic_enabled=true 및 신구법 다중 섹션 고유 좌표 확인
+    // 2) 판례(--doc prec) CaseRuling norm_semantic_enabled(요지·주문=true, 이유=false) 및 신구법 다중 섹션 고유 좌표 확인
     let prec_xml = write_xml(
         &d,
         "202.xml",
-        "<PrecService><판례정보일련번호>202</판례정보일련번호><사건번호>2021다1234</사건번호><선고일자>20220501</선고일자><판결요지>임대인은 보증금을 반환하여야 합니다.</판결요지></PrecService>",
+        "<PrecService><판례정보일련번호>202</판례정보일련번호><사건번호>2021다1234</사건번호><선고일자>20220501</선고일자><판시사항>보증금 반환 청구</판시사항><판결요지>임대인은 보증금을 반환하여야 합니다.</판결요지><판례내용>【주 문】\n상고를 기각한다.\n【이 유】\n원심판결은 정당하다.</판례내용></PrecService>",
     );
     let prec_out = d.join("prec.ast.jsonl");
     let (rc, _, err) = run(&[
@@ -234,12 +234,25 @@ fn issue8_cli_direct_items_kdocs_multi_sections_ctx_and_path_guards() {
         prec_xml.to_str().unwrap(),
     ]);
     assert_eq!(rc, 0, "prec emit-ast failed: {err}");
+    let (vrc, _, verr) = run(&["verify-ast", prec_out.to_str().unwrap()]);
+    assert_eq!(vrc, 0, "prec verify-ast failed: {verr}");
     let prec_str = std::fs::read_to_string(&prec_out).unwrap();
-    let prec_u: AstUnit = serde_json::from_str(prec_str.lines().nth(1).unwrap()).unwrap();
-    assert_eq!(prec_u.coord.0.corpus, CorpusKind::Precedent);
-    assert_eq!(prec_u.envelope.doc_role, DocRole::CaseRuling);
-    assert_eq!(prec_u.envelope.hierarchy_level, 9);
-    assert!(prec_u.envelope.norm_semantic_enabled);
+    let prec_units: Vec<AstUnit> = prec_str
+        .lines()
+        .skip(1)
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        prec_units.iter().map(|u| u.coord.1.as_str()).collect::<Vec<_>>(),
+        vec!["판시사항", "판결요지", "주문", "이유"]
+    );
+    assert_eq!(prec_units[0].coord.0.corpus, CorpusKind::Precedent);
+    assert_eq!(prec_units[0].envelope.doc_role, DocRole::CaseRuling);
+    assert_eq!(prec_units[0].envelope.hierarchy_level, 9);
+    assert!(prec_units[0].envelope.norm_semantic_enabled);
+    assert!(prec_units[1].envelope.norm_semantic_enabled);
+    assert!(prec_units[2].envelope.norm_semantic_enabled);
+    assert!(!prec_units[3].envelope.norm_semantic_enabled);
 
     let oan_xml = write_xml(
         &d,

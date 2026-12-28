@@ -2,20 +2,29 @@
 name = "klaw-bills"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.100"
+publish = false
+autobins = false
+description = "열린국회정보 의안 수집기 및 부칙·개정안 패치 생성기 (M4)"
+license = "Apache-2.0"
+
+[lib]
+name = "klaw_bills"
+path = "src/lib.rs"
 
 [[bin]]
 name = "klaw-bills"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-hex = "0.4"
-klaw-spec = { git = "https://github.com/klaw-lean4/klaw-spec.git", tag = "v0.1.1" }
-regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip", "deflate"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-thiserror = "2"
-url = "2"
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+klaw-spec.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+url.workspace = true
