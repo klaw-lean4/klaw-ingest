@@ -80,7 +80,7 @@ fn rx() -> &'static ExpRx {
     RX.get_or_init(|| ExpRx {
         cand: Regex::new(r"개정\s*규정.*?일까지(?:만)?\s*(?:그\s*)?(?:효력|유효)").unwrap(),
         sent_split: Regex::new(r"다\.\s*").unwrap(),
-        head: Regex::new(r"^\s*(?:제\d+조(?:의\d+)?\s*\((?:[^()]|\([^()]*\))*\)\s*)?(?:[①-⑳㉑-㉟㊱-㊿]\s*)?(?:다만\s*,?\s*)?").unwrap(),
+        head: Regex::new(r"^\s*(?:제\d+조(?:의\d+)?\s*(?:\((?:[^()]|\([^()]*\))*\)|（(?:[^（）]|（[^（）]*）)*）)\s*)?(?:[①-⑳㉑-㉟㊱-㊿]\s*)?(?:다만\s*,?\s*)?").unwrap(),
         body: Regex::new(r"^(?:이\s*(?:법률|법|영|규칙|조례|훈령|예규|고시|규정|지침|령)\s*(?:의\s*)?)?(?P<list>제\d+조.*?)\s*의\s*개정\s*규정은\s*(?P<y>\d{4})년\s*(?P<m>\d{1,2})월\s*(?P<d>\d{1,2})일까지(?:만)?\s*(?:그\s*)?(?:효력을\s*(?:가진다|갖는다)|유효하다)\s*\.?\s*$").unwrap(),
         ref_rx: Regex::new(r"^(?:제(\d+)조(?:의(\d+))?)?(?:제(\d+)항)?(?:제(\d+)호(?:의(\d+))?)?").unwrap(),
         sep: Regex::new(r"^(?:및|또는|와|과|,|·|ㆍ)").unwrap(),
@@ -126,6 +126,30 @@ fn split_after_da_dot(s: &str) -> Vec<&str> {
 
 fn take_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
+}
+
+/// 균형 잡힌 괄호 구간(조 제목 등)을 제거한다. 괄호가 닫히지 않으면 원문을
+/// 그대로 돌려줘, 깨진 문장이 침묵으로 정상 참조로 바뀌지 않게 한다.
+fn strip_paren_segments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '(' | '（' => depth += 1,
+            ')' | '）' => {
+                if depth == 0 {
+                    return s.to_string();
+                }
+                depth -= 1;
+            }
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return s.to_string();
+    }
+    out
 }
 
 type Ref3 = (Int, Int, Int);
@@ -438,11 +462,17 @@ pub fn expiry_clauses(root: El, info: Option<El>, articles: &[Art], units: &[El]
             let hm = rx().head.find(sent).unwrap();
             let tail = &sent[hm.end()..];
             let m = rx().body.captures(tail);
-            if other || sent.contains('「') {
+            // ingest#15: 문장 안 어느 위치의 「」든 타법으로 보면 자기 법
+            // 조 제목(제2조(「특례」의 유효기간))이나 참조 조 제목 괄호 안의
+            // 인용만으로 만료 대상이 otherLaw로 소실된다. 괄호 밖에서 참조를
+            // 지배하는 인용(「다른시험법」 제55조)만 타법으로 본다.
+            if other || strip_paren_segments(tail).contains('「') {
                 skipped.push(ExpirySkipped { why: "otherLaw", prom, quote: take_chars(sent.trim(), 240), tgt: None });
                 continue;
             }
-            let refs = m.as_ref().and_then(|c| expiry_list(c.name("list").unwrap().as_str()));
+            let refs = m
+                .as_ref()
+                .and_then(|c| expiry_list(&strip_paren_segments(c.name("list").unwrap().as_str())));
             let Some(refs) = refs else {
                 skipped.push(ExpirySkipped { why: "unread", prom, quote: take_chars(sent.trim(), 240), tgt: None });
                 continue;
@@ -662,5 +692,63 @@ mod tests {
         assert_eq!(law2.expiry.targets[0].expires, [2030, 12, 31]);
         assert_eq!(law2.expiry.targets[0].prom, [2024, 1, 1]);
     }
-}
 
+    #[test]
+    fn expiry_quote_in_own_title_is_not_other_law_15() {
+        // ingest#15: 자기 법 조 제목·괄호 안의 「」 인용만으로 타법(otherLaw)으로
+        // 분류해 만료 대상이 소실되면 안 된다. 괄호 밖에서 참조를 지배하는
+        // 「다른시험법」 인용은 그대로 otherLaw로 남아야 한다 (INV-05·INV-10).
+        let art = |n: u32| {
+            format!(
+                "<조문단위><조문여부>조문</조문여부><조문번호>{n}</조문번호><조문내용>제{n}조(시험) 사용자는 기준을 지켜야 한다.</조문내용></조문단위>"
+            )
+        };
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<법령>
+  <기본정보>
+    <법령ID>999015</법령ID>
+    <법령명_한글>인용제목시험법</법령명_한글>
+    <법종구분>법률</법종구분>
+    <시행일자>20260101</시행일자>
+  </기본정보>
+  <조문>{}{}{}{}{}{}</조문>
+  <부칙>
+    <부칙단위>
+      <부칙공포일자>20180320</부칙공포일자>
+      <부칙내용>부칙 &lt;제1호, 2018. 3. 20.&gt;
+제2조(「특례」의 유효기간) 제53조의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제3조(유효기간) 제54조(「특례」)의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제4조(다른 법률) 「다른시험법」 제55조의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제5조(혼합) 제56조 및 「다른시험법」 제55조의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제6조（「특례」의 유효기간） 제57조의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제7조(유효기간) 제58조(「특례」의 개정규정은 2022년 12월 31일까지 효력을 가진다.</부칙내용>
+    </부칙단위>
+  </부칙>
+</법령>"#,
+            art(53),
+            art(54),
+            art(55),
+            art(56),
+            art(57),
+            art(58)
+        );
+        let law = parse_law_bytes("test_15_quote.xml", xml.as_bytes(), false, None, false)
+            .expect("law parsed");
+        let arts: Vec<crate::py::Int> =
+            law.expiry.targets.iter().map(|t| t.art.clone()).collect();
+        assert_eq!(
+            arts,
+            vec![
+                crate::py::Int::Small(53000),
+                crate::py::Int::Small(54000),
+                crate::py::Int::Small(57000)
+            ],
+            "제목·괄호 안 인용은 자기 법 만료 대상을 막으면 안 된다: skipped={:?}",
+            law.expiry.skipped.iter().map(|s| s.why).collect::<Vec<_>>()
+        );
+        assert!(law.expiry.targets.iter().all(|t| t.expires == [2022, 12, 31]));
+        let other_law = law.expiry.skipped.iter().filter(|s| s.why == "otherLaw").count();
+        assert_eq!(other_law, 3, "괄호 밖 타법 인용·닫히지 않은 괄호 3건은 otherLaw로 남아야 한다");
+    }
+}
