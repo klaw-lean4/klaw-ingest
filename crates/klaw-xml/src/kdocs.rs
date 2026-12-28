@@ -1117,7 +1117,17 @@ fn is_trty_heading(s: &str) -> bool {
     if t.is_empty() || t.split_whitespace().count() > 12 {
         return false;
     }
-    if t.ends_with('.') || t.ends_with('。') || has_pred_end(t) || t.ends_with(" 것") {
+    // 쉼표·세미콜론으로 끝나는 줄은 다음 줄로 이어지는 본문 조각이지
+    // 표제가 아니다. 이를 표제로 보면 무제목 문맥이 깨져 다음 조의
+    // 인용 조건문 구제와 붙여쓰기 조 머리까지 연쇄 탈락한다
+    // (PR #56 BLK 잔여 `4116`).
+    if t.ends_with('.')
+        || t.ends_with('。')
+        || t.ends_with(',')
+        || t.ends_with(';')
+        || has_pred_end(t)
+        || t.ends_with(" 것")
+    {
         return false;
     }
     true
@@ -3961,6 +3971,61 @@ mod tests {
         assert!(pcontig);
         assert_eq!(parts.len(), 3);
         assert_eq!(parts[1].code, Int::Small(2000));
+    }
+
+    #[test]
+    fn test_trty_article_4116_comma_fragment_chain_inv10() {
+        // PR #56 BLK 잔여 `4116` (18->0): 제1조 첫 본문 줄이 쉼표로 끝나는
+        // 조각이면 표제가 아니다. 표제로 판정하면 제1조가 제목 있는 조로
+        // 오인되어 무제목 문맥이 깨지고, 제2조의 `제M조…` 인용 조건문
+        // 구제(Ambiguous)와 이어지는 제3조 붙여쓰기 조 머리까지 연쇄
+        // 탈락해 조문 구조 전체가 소실된다 (INV-10 양성 대조).
+        let comma = "[본문]\n제1조  이 협정의 적용에 있어서,\n각 체약국은 이 협정의 규정을 준수한다.\n제2조  제1조의 규정에 따른 조건이 충족되는 경우에는 각 체약국은 필요한 조치를 취한다.\n제3조각 체약국은, 정의를 적용함에 있어서 이 협정의 규정을 적용한다.\n제4조  효력\n이 협정은 서명일부터 발효한다.\n[/본문]";
+        let (arts, contiguous) = parse_trty_articles(comma);
+        assert!(
+            contiguous,
+            "쉼표 조각 때문에 4116형 조문이 연쇄 탈락하면 안 됨: {:?}",
+            arts.iter().map(|a| &a.code).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            arts.iter().map(|a| a.code.clone()).collect::<Vec<_>>(),
+            vec![Int::Small(1000), Int::Small(2000), Int::Small(3000), Int::Small(4000)]
+        );
+        assert!(arts[0].title.is_empty(), "쉼표 종결 조각은 표제가 아니다: {}", arts[0].title);
+        assert!(
+            arts[0].text.contains("이 협정의 적용에 있어서,"),
+            "제1조 본문 조각이 남아야 함: {}",
+            arts[0].text
+        );
+
+        // 세미콜론 종결 조각도 표제가 아니다 (같은 연쇄).
+        let semi = "[본문]\n제1조  이 협정의 적용에 있어서;\n각 체약국은 이 협정의 규정을 준수한다.\n제2조  제1조의 규정에 따른 조건이 충족되는 경우에는 각 체약국은 필요한 조치를 취한다.\n제3조각 체약국은, 정의를 적용함에 있어서 이 협정의 규정을 적용한다.\n제4조  효력\n이 협정은 서명일부터 발효한다.\n[/본문]";
+        let (sarts, scontig) = parse_trty_articles(semi);
+        assert!(
+            scontig,
+            "세미콜론 조각 때문에 4116형 조문이 연쇄 탈락하면 안 됨: {:?}",
+            sarts.iter().map(|a| &a.code).collect::<Vec<_>>()
+        );
+        assert_eq!(sarts.len(), 4);
+        assert!(sarts[0].title.is_empty(), "세미콜론 종결 조각은 표제가 아니다: {}", sarts[0].title);
+
+        // 음성 대조 (INV-10): 제1조가 실제 표제를 가진 문맥에서는 같은
+        // `제2조 제1조의 …한다.` 줄이 인용 조건문으로 구제되어 가짜 조가
+        // 되면 안 되고, 뒤의 실제 제2조 머리가 인정되어야 한다.
+        let negative = "[본문]\n제1조 목적\n이 협정은 협력을 목적으로 한다.\n제2조 제1조의 규정에 따른 조건이 충족되는 경우에는 조치를 취한다.\n제2조 절차\n절차를 정한다.\n제3조 효력\n효력을 가진다.\n[/본문]";
+        let (narts, ncontig) = parse_trty_articles(negative);
+        assert!(
+            ncontig,
+            "음성 대조 조문 연속성: {:?}",
+            narts.iter().map(|a| &a.code).collect::<Vec<_>>()
+        );
+        assert_eq!(narts.len(), 3);
+        assert!(
+            narts[0].text.contains("제1조의 규정에 따른 조건"),
+            "인용 조건문이 제1조 본문에 남아야 함: {}",
+            narts[0].text
+        );
+        assert_eq!(narts[1].code, Int::Small(2000));
     }
 
     #[test]
