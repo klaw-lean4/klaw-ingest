@@ -606,7 +606,7 @@ fn rx() -> &'static Rx {
         word_start: Regex::new(r"^[가-힣]+").unwrap(),
         mark: Regex::new(r"^\s*(?:\d{1,2}\.(?:[^0-9]|$)|[가-하]\.|\d{1,2}\)|[가-하]\)|\(\d{1,2}\)|\([가-하]\)|[※■◦○●□·∙*])\s*").unwrap(),
         split_branch: Regex::new(r"(제\s?\d+조의)\s+(\d{1,2}(?:제\d|\s?(?:에|및|와|의|ㆍ|·|,|\))))").unwrap(),
-        trty_art: Regex::new(r"(?m)^[ \t]*제\s*(\d{1,3})\s*조(?:의\s*(\d{1,2}))?(?:\s*\[[^\]]*\]|\s*\([^)]*\))?[ \t]*").unwrap(),
+        trty_art: Regex::new(r"(?m)^[ \t]*제\s*(\d{1,3})\s*조(?:의\s*(\d{1,2}))?(?:\s*\[[^\]]*\]|\s*\([^)]*\)|\s*（[^）]*）)?[:：]?[ \t]*").unwrap(),
         trty_para: Regex::new(r"(?m)^[ \t]*(\d{1,2})\.\s+").unwrap(),
         trty_item: Regex::new(r"(?m)^[ \t]*(?:[가-하]\.|\([a-zA-Z가-하]\)|\(\d{1,2}\)|[a-zA-Z]\))\s+").unwrap(),
         trty_sub: Regex::new(r"(?m)^[ \t]*\((\d{1,2}|[ivxIVX]{1,4})\)\s+").unwrap(),
@@ -1409,6 +1409,104 @@ fn find_trty_section_marker(gap: &str) -> Option<usize> {
     None
 }
 
+/// 조 머리 뒤에 이어지는 인용 계속부인가 (ingest#15).
+/// 법령 경로 `art_citation_line`(#581·#623·#629)의 조약판이다: 공백 뒤
+/// `제M항/호/목/조`, `각 호/항/목`, `본문·단서·전단·후단·전문·후문·규정`
+/// 명사구, `및·또는·내지·부터·까지`가 이어지면 새 조가 아니라 인용 행이다.
+/// 여기에 독립 조사 토큰(`제3조 의 규정`, `제10조 에 따라`)을 더한다:
+/// 조 제목도 제목 없는 조 본문도 독립 조사로 시작할 수 없기 때문이다.
+/// 단 지시 대명사 `이`(`제2조 이 조약은 …`)는 본문 시작이라 제외한다(#623).
+fn is_trty_citation_continuation(rest: &str) -> bool {
+    // NBSP·전각 공백 같은 비줄바꿈 공백은 정규식이 소비하지 않으므로 여기서 걷어낸다.
+    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() && c != '\n' && c != '\r');
+    // 토큰 뒤 경계: 끝, 공백·줄바꿈, 문장부호
+    fn boundary(s: &str) -> bool {
+        s.is_empty()
+            || s.chars().next().is_some_and(|c| {
+                c.is_whitespace() || matches!(c, ',' | '.' | '·' | 'ㆍ' | ')' | ']' | '〉' | '」' | ';' | ':')
+            })
+    }
+    // `제M항/호/목/조` (사이 공백 허용)
+    if let Some(after_je) = rest.strip_prefix('제') {
+        let t = after_je.trim_start_matches([' ', '\t']);
+        let digits = t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if digits > 0 {
+            let unit = t[digits..].trim_start_matches([' ', '\t']);
+            if unit.starts_with(['항', '호', '목', '조']) {
+                return true;
+            }
+        }
+    }
+    // `각 호/항/목`
+    if let Some(after_gak) = rest.strip_prefix('각') {
+        let t = after_gak.trim_start_matches([' ', '\t']);
+        if t.starts_with(['호', '항', '목']) && boundary(&t['호'.len_utf8()..]) {
+            return true;
+        }
+    }
+    // 명사구 + 선택적 조사, 접속·범위 토큰, 독립 조사 토큰 (긴 것부터)
+    const TOKENS: &[&str] = &[
+        "에서의", "에서는", "에서도", "에서만", "으로부터", "으로의", "으로는", "으로도",
+        "에게서", "본문", "단서", "전단", "후단", "전문", "후문", "규정", "또는", "내지",
+        "부터", "까지", "에게", "에의", "에는", "에도", "에만", "에서", "으로", "및",
+        "에", "의", "을", "를", "은", "는", "와", "과", "로",
+    ];
+    const PARTICLES: &[&str] = &[
+        "에서의", "에서는", "에서도", "에서만", "으로부터", "으로의", "으로는", "으로도",
+        "에게서", "에게", "에의", "에는", "에도", "에만", "에서", "으로", "부터", "까지",
+        "및", "또는", "에", "의", "을", "를", "은", "는", "이", "가", "와", "과", "로",
+    ];
+    for tok in TOKENS {
+        if let Some(after) = rest.strip_prefix(tok) {
+            if boundary(after) {
+                return true;
+            }
+            // `규정에 따라`처럼 명사구에 조사가 붙은 형태
+            if matches!(*tok, "본문" | "단서" | "전단" | "후단" | "전문" | "후문" | "규정") {
+                for part in PARTICLES {
+                    if let Some(after_part) = after.strip_prefix(part) {
+                        if boundary(after_part) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `trty_art` 매칭이 실제 조 머리인가 (ingest#15).
+/// 매칭 뒤 경계가 없으면 인용 행이다: `제10조에 따라`, `제3조제1항`,
+/// `제1조약`, `제9조의2에 따라`처럼 조 번호 뒤에 글자가 붙은 행은
+/// 법령 경로 `art_split`이 요구하는 경계(공백·줄끝·제목 괄호)가 없다.
+/// 제목 괄호·콜론 뒤에 본문이 붙은 조(`제1조(목적)이 조약은 …`)는
+/// 인용 계속부가 아닐 때만 조 머리로 인정한다.
+fn is_trty_article_head(head_match: &str, rest: &str) -> bool {
+    if rest.is_empty() || rest.starts_with(['\n', '\r']) {
+        return true;
+    }
+    let core = head_match.trim_end_matches([' ', '\t']);
+    if core.len() < head_match.len() {
+        // 공백으로 분리된 계속부: 제목·본문이거나 인용 계속부다.
+        return !is_trty_citation_continuation(rest);
+    }
+    if core.ends_with([')', ']', '）', ':', '：']) {
+        // 제목 괄호·콜론 뒤에 붙은 계속부: `제3조(목적)에 따라`는 인용,
+        // `제1조(목적)이 조약은 …`은 본문이다.
+        return !is_trty_citation_continuation(rest);
+    }
+    if rest.chars().next().is_some_and(|c| c.is_whitespace()) {
+        // NBSP·전각 공백으로 분리된 계속부도 공백 분리 경우와 같다.
+        return !is_trty_citation_continuation(rest);
+    }
+    // 조 번호에 글자가 직접 붙었다. 정규식이 소비하지 못한 제목 괄호
+    // 여는 문자만 조 머리로 인정하고, 그 밖의 붙은 글자는 인용이다.
+    rest.chars()
+        .next()
+        .is_some_and(|c| matches!(c, '〈' | '「' | '『' | '(' | '[' | '（'))
+}
+
 fn parse_trty_articles(raw_body: &str) -> (Vec<Art>, bool) {
     let r = rx();
     let body = if let Some(start) = raw_body.find("[본문]") {
@@ -1430,6 +1528,11 @@ fn parse_trty_articles(raw_body: &str) -> (Vec<Art>, bool) {
         let main_n: i64 = caps[1].parse().unwrap_or(0);
         let sub_n: i64 = caps.get(2).and_then(|g| g.as_str().parse().ok()).unwrap_or(0);
         if main_n <= 0 {
+            continue;
+        }
+        // ingest#15: 인용 행을 조 머리로 잡으면 가짜 조 뒤의 실제 조가
+        // 역행 코드로 전부 건너뛰어져 조문 구조가 연쇄 소실된다.
+        if !is_trty_article_head(m.as_str(), &body[m.end()..]) {
             continue;
         }
         let raw_code = main_n * 1000 + sub_n;
@@ -3215,6 +3318,31 @@ mod tests {
         assert_eq!(parts[2].code, Int::Small(3000));
         assert!(parts[0].text.contains("별첨에 규정된 바에 따라"));
         assert!(parts[1].text.contains("부속서의 규정은 본문에 따른다"));
+    }
+
+    #[test]
+    fn test_trty_citation_lines_do_not_become_articles() {
+        // ingest#15: 조약 본문 행의 조문 인용(`제10조에 따라`, `제3조제1항`,
+        // `제1조약`)이 새 조로 오인되면 가짜 조 뒤의 실제 조가 역행 코드로
+        // 전부 건너뛰어져 조문 구조가 연쇄 소실된다. 법령 경로의 인용 행
+        // 가드(art_split 경계 + art_citation_line)를 조약 경로에도 적용한다.
+        let body = "[본문]\n제1조 목적\n이 조약은 협력을 목적으로 한다.\n제2조 적용\n제10조에 따라 당사국은 통보하여야 한다.\n제3조제1항의 규정은 적용하지 아니한다.\n제1조약의 당사국은 협의하여야 한다.\n제9조의2에 따라 별도로 정한다.\n제3조 제1항에 따라 이행한다.\n제3조 및 제4조의 규정은 준용한다.\n제3조 의 규정에 따라 정한다.\n제3조(목적)에 따라 정한다.\n제3조\u{00a0}의 규정은 준용한다.\n제3조 절차\n당사국은 절차를 따른다.\n제4조 효력\n이 조약은 발효한다.\n[/본문]";
+        let (arts, contiguous) = parse_trty_articles(body);
+        assert!(contiguous, "인용 행이 본칙 연속성을 깨면 안 됨: {:?}", arts.iter().map(|a| &a.code).collect::<Vec<_>>());
+        let codes: Vec<_> = arts.iter().map(|a| a.code.clone()).collect();
+        assert_eq!(codes, vec![Int::Small(1000), Int::Small(2000), Int::Small(3000), Int::Small(4000)]);
+        for cite in ["제10조에 따라", "제3조제1항의 규정", "제1조약의 당사국", "제9조의2에 따라", "제3조 제1항에 따라", "제3조 및 제4조", "제3조 의 규정", "제3조(목적)에 따라", "의 규정은 준용한다"] {
+            assert!(arts[1].text.contains(cite), "인용 행이 제2조 본문에 남아야 함: {cite} / {}", arts[1].text);
+        }
+
+        // 양성 대조: 제목 괄호 뒤 본문이 붙은 조, 가지번호 조, 콜론 조,
+        // 제목 없는 조 본문(`제2조 이 조약은`)은 계속 조 머리로 인식한다.
+        let heads = "[본문]\n제1조(목적)이 조약은 협력을 목적으로 한다.\n제2조 이 조약은 모든 당사국에 적용한다.\n제2조의2 특례\n특례를 정한다.\n제3조: 효력\n이 조약은 발효한다.\n제4조\u{3000}발효\n발효일을 정한다.\n[/본문]";
+        let (harts, hcontig) = parse_trty_articles(heads);
+        assert!(hcontig, "실제 조 머리가 인용으로 오인되면 안 됨: {:?}", harts.iter().map(|a| &a.code).collect::<Vec<_>>());
+        let hcodes: Vec<_> = harts.iter().map(|a| a.code.clone()).collect();
+        assert_eq!(hcodes, vec![Int::Small(1000), Int::Small(2000), Int::Small(2002), Int::Small(3000), Int::Small(4000)]);
+        assert!(harts[0].text.contains("이 조약은 협력을 목적으로 한다"));
     }
 
     #[test]
