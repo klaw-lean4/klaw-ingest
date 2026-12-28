@@ -992,6 +992,9 @@ fn make_section(sec_name: &str, paras: Vec<String>, num: i64, title: String, no_
         note_detc: vec![],
         fine_text: None,
         no_sem,
+        // klaw-verify#103: 이유·전문만 항까지 제외한다. 별표·서식·부록·relation은
+        // no_sem=true여도 항 내용을 분석하는 기존 동작을 유지한다.
+        no_sem_paras: sec_is_no_sem(sec_name),
         own_name: None,
     }
 }
@@ -1493,6 +1496,7 @@ fn parse_trty_articles(raw_body: &str) -> (Vec<Art>, bool) {
                 note_detc: vec![],
                 fine_text: None,
                 no_sem: false,
+                no_sem_paras: false,
                 own_name: None,
             });
         } else {
@@ -1539,6 +1543,7 @@ fn parse_trty_articles(raw_body: &str) -> (Vec<Art>, bool) {
                 note_detc: vec![],
                 fine_text: None,
                 no_sem: false,
+                no_sem_paras: false,
                 own_name: None,
             });
         }
@@ -1889,6 +1894,7 @@ fn parse_elaw(root: Node, path: &str, sha: String) -> Option<Law> {
                 note_detc: vec![],
                 fine_text: None,
                 no_sem: true,
+                no_sem_paras: false,
                 own_name: None,
             });
         }
@@ -3308,6 +3314,32 @@ mod tests {
         assert!(ans.contains("제14조") && ans.contains("제15조"), "<span> 내부 텍스트 소실: {ans}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_103_no_sem_paras_only_reason_and_fulltext_inv10() {
+        // klaw-verify#103 INV-05/INV-10: 이유·전문만 no_sem_paras=true(항 전체 제외),
+        // 별표·서식·부록·주문은 no_sem 여부와 무관하게 false(항 분석 유지).
+        for (sec, want) in [
+            ("이유", true),
+            ("전문", true),
+            ("별표", false),
+            ("서식", false),
+            ("부록", false),
+            ("주문", false),
+        ] {
+            let art = make_section(sec, vec!["임대인은 보증금을 반환하여야 한다.".into()], 0, String::new(), want);
+            assert_eq!(art.no_sem_paras, want, "{sec} no_sem_paras");
+            let json = serde_json::to_value(&art).unwrap();
+            if want {
+                assert_eq!(json.get("no_sem_paras"), Some(&serde_json::Value::Bool(true)), "{sec} 직렬화");
+            } else {
+                assert!(json.get("no_sem_paras").is_none(), "{sec} false는 생략돼 구 소비자 호환 유지");
+            }
+        }
+        // 음성 대조: 별표는 no_sem=true여도 항 제외 표시가 없어야 한다.
+        let annex = make_section("별표", vec!["사업자는 기준을 준수하여야 한다.".into()], 1000, "기준표".into(), true);
+        assert!(annex.no_sem && !annex.no_sem_paras);
     }
 
     #[test]
