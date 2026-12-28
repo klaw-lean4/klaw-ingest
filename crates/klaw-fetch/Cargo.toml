@@ -1,0 +1,35 @@
+[package]
+name = "klaw-fetch"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+publish = false
+autobins = false
+description = "국가법령정보센터(DRF) 및 국세법령정보 원문 XML 수집기"
+license = "Apache-2.0"
+
+[[bin]]
+name = "klaw-fetch"
+path = "src/main.rs"
+
+[[bin]]
+name = "klaw-fetch-nts"
+path = "src/nts_main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+encoding_rs.workspace = true
+hex.workspace = true
+quick-xml.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+klaw-xml.workspace = true

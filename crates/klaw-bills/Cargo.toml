@@ -1,0 +1,30 @@
+[package]
+name = "klaw-bills"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+publish = false
+autobins = false
+description = "열린국회정보 의안 수집기 및 부칙·개정안 패치 생성기 (M4)"
+license = "Apache-2.0"
+
+[lib]
+name = "klaw_bills"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-bills"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+klaw-spec.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+url.workspace = true

@@ -1,0 +1,29 @@
+[package]
+name = "klaw-xml"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+publish = false
+autobins = false
+description = "법제처 XML → 조·항·호·목 AST (ksem/klawc.py parse_law_xml 포팅)"
+license = "Apache-2.0"
+
+[lib]
+name = "klaw_xml"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-xml"
+path = "src/main.rs"
+
+[dependencies]
+encoding_rs.workspace = true
+klaw-spec.workspace = true
+md-5.workspace = true
+quick-xml.workspace = true
+rayon.workspace = true
+regex.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
