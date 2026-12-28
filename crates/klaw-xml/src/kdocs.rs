@@ -1402,8 +1402,14 @@ fn is_trty_section_heading_line(trimmed: &str) -> bool {
 }
 
 fn find_trty_section_marker(gap: &str) -> Option<usize> {
+    // gap 첫 줄은 직전 조 머리와 같은 줄의 제목(`제2조  부속서`)이라
+    // 독립 섹션 구분선이 아니다. 첫 개행 이후 줄만 검사한다.
     let mut offset = 0usize;
-    for line in gap.split('\n') {
+    for (i, line) in gap.split('\n').enumerate() {
+        if i == 0 {
+            offset += line.len() + 1;
+            continue;
+        }
         if is_trty_section_heading_line(line.trim()) {
             return Some(offset);
         }
@@ -1536,10 +1542,15 @@ fn is_trty_ambiguous_title_line(rest: &str) -> bool {
     }
     // 주제·목적격 조사가 붙은 어절이 있으면 문장 조각이다 (`전문가`의 `가`는
     // 명사 일부라 제외한다)
-    if words
-        .iter()
-        .any(|w| w.chars().count() > 1 && w.ends_with(['은', '는', '을', '를']))
-    {
+    if words.iter().enumerate().any(|(i, w)| {
+        w.chars().count() > 1
+            && *w != "또는"
+            && w.ends_with(['은', '는', '을', '를'])
+            && !(w.ends_with('를')
+                && words
+                    .get(i + 1)
+                    .is_some_and(|next| matches!(*next, "위한" | "위하여" | "위해")))
+    }) {
         return false;
     }
     // `제M조…` 표제는 범위·연결·수식 표지(`부터/까지/내지/및/와/대한/따른`)
@@ -1547,8 +1558,8 @@ fn is_trty_ambiguous_title_line(rest: &str) -> bool {
     if line.starts_with('제')
         && line['제'.len_utf8()..].starts_with(|c: char| c.is_ascii_digit())
         && ![
-            "부터", "까지", "내지", "및", "와", "과", "대한", "따른", "따라", "관한",
-            "의한",
+            "부터", "까지", "내지", "및", "또는", "와", "과", "대한", "따른", "따라",
+            "관한", "의한", "위한",
         ]
             .iter()
             .any(|marker| line.contains(marker))
@@ -1613,12 +1624,6 @@ fn is_trty_quote_title_line(rest: &str) -> bool {
     if after.is_empty() {
         return true;
     }
-    if ["에 따른", "에 관한", "에 대한", "에 의한", "및", "와 ", "과 ", "와", "과"]
-        .iter()
-        .any(|prefix| after.starts_with(prefix))
-    {
-        return true;
-    }
     if [
         "에 따라", "에 의하여", "에 의해", "의 규정", "의 본문", "의 전문", "은 ",
         "는 ", "을 ", "를 ", "에게", "에서",
@@ -1628,12 +1633,24 @@ fn is_trty_quote_title_line(rest: &str) -> bool {
     {
         return false;
     }
-    // 그 밖의 연결은 표제형 줄(짧은 명사구, 서술 종결·문장부호 없음)만 인정
-    !line.ends_with(['.', '。', ',', ';', ':'])
+    // 표제 연결(`에 따른`·`및`·`라는`)이어도 문장형 줄(`「파리협정」에
+    // 따른 의무를 이행한다.`)은 인용 문장이다. 표제형 줄 조건을 함께
+    // 통과해야 한다. `「무국적자」라는`의 `라는`은 주제 조사가 아니다.
+    let title_like = !line.ends_with(['.', '。', ',', ';', ':'])
         && !has_pred_end(line)
-        && !line
-            .split_whitespace()
-            .any(|w| w.chars().count() > 1 && w.ends_with(['은', '는', '을', '를']))
+        && !line.split_whitespace().any(|w| {
+            w.chars().count() > 1
+                && w.ends_with(['은', '는', '을', '를'])
+                && !w.ends_with("라는")
+                && !w.ends_with("이라는")
+        });
+    if ["에 따른", "에 관한", "에 대한", "에 의한", "및", "와 ", "과 ", "와", "과", "라는", "이라는"]
+        .iter()
+        .any(|prefix| after.starts_with(prefix))
+    {
+        return title_like;
+    }
+    title_like
 }
 
 /// `trty_art` 매칭이 실제 조 머리인가 (ingest#15).
@@ -1675,40 +1692,68 @@ fn is_trty_article_head(
         // 글자가 충돌 명사(`조약`·`조항`·`조치`·`조건`·`조세`·`조정`·
         // `조사`·`조달`·`조문`)·조사·`제M항`이 아니면 표제 붙여쓰기로
         // 인정한다 (PR #56 BLK-2 잔여 ④).
-        let head = core.trim_start_matches(|c: char| c.is_whitespace() && c != '\n');
-        let internal_spaced = head
-            .find('조')
-            .is_some_and(|pos| head[..pos].chars().any(|c| c.is_whitespace()));
-        if !internal_spaced || !expected_next {
+        // 공백 누락 표제(`제5조제품의 교환`, `제7조관세상의 평가`,
+        // `제40조제 명`, `제3조각 체약국은`, `제25조이 개정협정`)도
+        // 기대 조 번호이면 조 머리다. 실제 인용 접두(충돌 명사 첫 음절,
+        // `제M항/호/목/조`, `각 호/항/목/조`, 조사 경계)만 차단한다.
+        if !expected_next {
             return false;
         }
         let first = rest.chars().next().unwrap_or(' ');
         return !matches!(
             first,
-            '약' | '항' | '치' | '건' | '세' | '정' | '사' | '달' | '문' | '에' | '의'
-                | '을' | '를' | '은' | '는' | '이' | '가' | '와' | '과' | '로' | '제'
-                | '각' | '외' | '중'
-        ) && !first.is_ascii_digit();
+            '약' | '항' | '치' | '건' | '세' | '정' | '사' | '달' | '문'
+        ) && !first.is_ascii_digit()
+            && trty_citation_continuation(rest).is_none();
     }
     // 인용부호로 시작하는 표제는 제목 괄호로 소비하지 않았으므로 여기서
     // 표제 연결인지 인용 연결인지 가른다 (잔여 ①). 무제목 문맥의 문장형
     // 본문은 인용부호가 본문 속 고유명사일 수 있어 함께 인정한다.
     let trimmed = rest.trim_start_matches(|c: char| c.is_whitespace() && c != '\n' && c != '\r');
     if trimmed.starts_with(['「', '『']) {
-        return is_trty_quote_title_line(trimmed)
-            || (expected_next && untitled_context && is_trty_sentence_line(trimmed));
+        return expected_next
+            && (is_trty_quote_title_line(trimmed)
+                || (untitled_context && is_trty_sentence_line(trimmed)));
+    }
+    // 2음절 명사 자간 띄어쓰기 표제(`제15조 과 금`, `제6조 의 장`)는
+    // 첫 음절이 독립 조사로 오인되면 안 된다.
+    if expected_next {
+        let line = trimmed.lines().next().unwrap_or("").trim();
+        let mut chars = line.chars();
+        let spaced_noun = matches!(chars.next(), Some(c) if ('가'..='힣').contains(&c))
+            && chars.next().is_some_and(|c| c == ' ' || c == '\t')
+            && matches!(chars.next(), Some(c) if ('가'..='힣').contains(&c))
+            && chars.next().is_none();
+        if spaced_noun {
+            return true;
+        }
     }
     match trty_citation_continuation(rest) {
         None => true,
-        Some(TrtyCitation::Strong) => false,
+        Some(TrtyCitation::Strong) => {
+            // 무제목 조약의 연속 항 본문(`제1조 제1항. 각국 정부는 …`)은
+            // 기대 조 머리 직후 항 표지+마침표로 시작한다.
+            expected_next && untitled_context && {
+                let t = trimmed.strip_prefix('제').unwrap_or("");
+                let digits = t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                digits > 0
+                    && t[digits..].starts_with(['항', '호', '목'])
+                    && t[digits + '항'.len_utf8()..].starts_with(['.', '．', ':', '：'])
+            }
+        }
         Some(TrtyCitation::Ambiguous) => {
+            // 무제목 문장형 구제는 `제M조…` 시작 본문에만 적용한다.
+            // `본문의 규정` 같은 명사구 자기인용은 인용으로 남긴다 (NB-1).
+            let je_article = trimmed.strip_prefix('제').is_some_and(|t| {
+                t.starts_with(|c: char| c.is_ascii_digit())
+            });
             expected_next
                 && (is_trty_ambiguous_title_line(rest)
                     || rest
                         .lines()
                         .next()
                         .is_some_and(|line| line.trim_end().ends_with([':', '：']))
-                    || (untitled_context && is_trty_sentence_line(rest)))
+                    || (untitled_context && je_article && is_trty_sentence_line(rest)))
         }
     }
 }
@@ -1733,7 +1778,7 @@ fn trty_para_marker_head_len(head_match: &str) -> Option<usize> {
             && inner
                 .chars()
                 .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || ('가'..='하').contains(&c)));
+                .is_some_and(|c| c.is_ascii_alphabetic() || "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허".contains(c)));
     is_marker.then_some(open_pos)
 }
 
@@ -1934,7 +1979,7 @@ fn parse_trty_articles(raw_body: &str) -> (Vec<Art>, bool) {
         let section_reset = heads.last().is_some_and(|&(_, prev_end, _, _, _)| {
             find_trty_section_marker(&body[prev_end..m.start()]).is_some()
         });
-        let untitled_context = prev_untitled && !section_reset && !heads.is_empty();
+        let untitled_context = (prev_untitled || heads.is_empty()) && !section_reset;
         if !is_trty_article_head(
             &body[m.start()..head_end],
             &body[head_end..],
@@ -3883,6 +3928,39 @@ mod tests {
         assert!(contiguous);
         assert_eq!(arts.len(), 4);
         assert!(arts[1].text.contains("제3조 제4조의 규정"), "조각 인용이 본문에 남아야 함: {}", arts[1].text);
+    }
+
+    #[test]
+    fn test_trty_article_head_snapshot_residuals() {
+        // PR #56 재검증 BLK 잔여 15건 패턴: 인용부호 표제, 공백 누락
+        // 표제, 자간 띄어쓰기, 또는/위한 표지, 부속서 제목, 연속 항 본문.
+        let heads = "[본문]\n제1조  「무국적자」라는 용어의 정의\n용어를 정의한다.\n제2조 부속서\n부속서를 정한다.\n제3조제품의 교환\n제품을 교환한다.\n제4조 과 금\n과금을 정한다.\n제5조 의 장\n의장을 둔다.\n제6조 제4조 또는 제5조의 불이행\n불이행을 정한다.\n제7조 제1조, 제2조 및 제3조를 위한 영토\n영토를 정한다.\n제8조 효력\n효력을 가진다.\n[/본문]";
+        let (arts, contiguous) = parse_trty_articles(heads);
+        assert!(contiguous, "잔존 패턴이 탈락하면 안 됨: {:?}", arts.iter().map(|a| &a.code).collect::<Vec<_>>());
+        assert_eq!(arts.iter().map(|a| a.code.clone()).collect::<Vec<_>>(),
+            (1..=8).map(|n| Int::Small(n * 1000)).collect::<Vec<_>>());
+
+        // 무제목 첫 조 인용부호 문장 + 연속 항 본문
+        let untitled = "[본문]\n제1조  「국제교육국」이라는 명칭의 기관을 이에 설치한다.\n제2조  제2항. 각국 정부는 협력한다.\n제3조  제8항. 이 협정은 발효한다.\n[/본문]";
+        let (uarts, ucontig) = parse_trty_articles(untitled);
+        assert!(ucontig, "무제목 첫 조가 탈락하면 안 됨: {:?}", uarts.iter().map(|a| &a.code).collect::<Vec<_>>());
+        assert_eq!(uarts.len(), 3);
+
+        // 음성 P1A/P2: 인용부호 문장과 본문 자기인용은 가짜 조가 아니다.
+        let cites = "[본문]\n제1조 목적\n목적을 정한다.\n제2조 적용\n제5조 「파리협정」에 따른 의무를 이행한다.\n제3조 본문의 규정은 연안선에 적용하지 아니한다.\n제3조 절차\n절차를 따른다.\n제4조 효력\n효력을 가진다.\n[/본문]";
+        let (carts, ccontig) = parse_trty_articles(cites);
+        assert!(ccontig, "인용 문장이 가짜 조가 되면 안 됨: {:?}", carts.iter().map(|a| &a.code).collect::<Vec<_>>());
+        assert_eq!(carts.iter().map(|a| a.code.clone()).collect::<Vec<_>>(),
+            vec![Int::Small(1000), Int::Small(2000), Int::Small(3000), Int::Small(4000)]);
+        assert!(carts[1].text.contains("의무를 이행한다"));
+        assert!(carts[1].text.contains("본문의 규정은"));
+
+        // NB-2: 1음절 괄호 제목은 항 표지가 아니다.
+        let para = "[본문]\n제1조 목적\n목적을 정한다.\n제2조(세) 조세를 부과한다.\n제3조 효력\n효력을 가진다.\n[/본문]";
+        let (parts, pcontig) = parse_trty_articles(para);
+        assert!(pcontig);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[1].code, Int::Small(2000));
     }
 
     #[test]
