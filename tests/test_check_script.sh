@@ -30,21 +30,30 @@ fail() { printf 'FAIL - %s\n' "$1" >&2; failures=$((failures + 1)); }
 # 가짜 저장소: 실제 check.sh 사본 + 자식 시험 스텁 + 가짜 cargo.
 # check.sh 가 부르는 tests/*.sh 는 전부 스텁으로 둔다(재귀 방지). check.sh 에
 # 새 시험 호출이 생기면 여기에 스텁을 추가해야 한다.
-mkdir -p "$work/repo/scripts/fetch" "$work/repo/tests" "$work/home" "$work/fakebin"
+mkdir -p "$work/repo/scripts/fetch" "$work/repo/tests" "$work/home" "$work/fakebin" "$work/tmp"
 cp "$repo_src/scripts/check.sh" "$work/repo/scripts/check.sh"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$work/repo/scripts/fetch/dummy.sh"
 cat > "$work/repo/tests/test_fetch_wrappers.sh" <<'EOS'
 #!/usr/bin/env bash
 printf 'WRAPPER OC=[%s] LAW=[%s] ASM=[%s] ASMFILE=[%s]\n' "${KLAW_OC:-}" "${LAW_OC:-}" "${KLAW_ASSEMBLY_KEY:-}" "${KLAW_ASSEMBLY_KEY_FILE:-}" >> "$CHECK_LOG"
+[ "${FAKE_WRAPPER_MODE:-}" = "fail" ] && exit 1
+exit 0
 EOS
 cat > "$work/repo/tests/test_check_script.sh" <<'EOS'
 #!/usr/bin/env bash
 printf 'CHECKTEST OC=[%s] LAW=[%s] ASM=[%s] ASMFILE=[%s]\n' "${KLAW_OC:-}" "${LAW_OC:-}" "${KLAW_ASSEMBLY_KEY:-}" "${KLAW_ASSEMBLY_KEY_FILE:-}" >> "$CHECK_LOG"
+[ "${FAKE_CHECKTEST_MODE:-}" = "fail" ] && exit 1
+exit 0
 EOS
 # 가짜 cargo: 호출·환경을 기록하고 기대 위치에 가짜 klaw-xml 을 만든다.
 cat > "$work/fakebin/cargo" <<'EOS'
 #!/usr/bin/env bash
 printf 'CARGO %s OC=[%s] LAW=[%s] ASM=[%s] ASMFILE=[%s]\n' "$*" "${KLAW_OC:-}" "${LAW_OC:-}" "${KLAW_ASSEMBLY_KEY:-}" "${KLAW_ASSEMBLY_KEY_FILE:-}" >> "$CHECK_LOG"
+# 앞 단계 실패 전파 고정용 모드. 이전 정상 실행이 만든 가짜 klaw-xml 이
+# 남아 있으므로, cargo 실패를 || true 로 삼키면 스모크까지 진행해
+# CHECK OK 가 나와 아래 단언이 실패한다.
+[ "${FAKE_CARGO_MODE:-}" = "fail-build" ] && [ "${1:-}" = "build" ] && exit 1
+[ "${FAKE_CARGO_MODE:-}" = "fail-test" ] && [ "${1:-}" = "test" ] && exit 1
 mkdir -p target/debug
 cat > target/debug/klaw-xml <<'EOB'
 #!/usr/bin/env bash
@@ -60,6 +69,20 @@ case "${1:-}" in
     # 입력 XML 이 실제로 있어야 하고 출력 파일이 실제로 써져야 한다.
     # 경로를 다른 디렉터리로 바꾸는 변형이 여기서 걸린다.
     [ -f "$input" ] || exit 1
+    # 입력 XML 존재만으로는 부족하다: heredoc 을 비우거나 핵심 줄을
+    # 지우면 여기서 실패해야 한다. 루트·기본정보·조문 핵심 줄을
+    # 정확히 대조한다.
+    grep -Fqx '<법령>' "$input" || exit 1
+    grep -Fqx '    <법령ID>001706</법령ID>' "$input" || exit 1
+    grep -Fqx '    <법령명_한글>예시법</법령명_한글>' "$input" || exit 1
+    grep -Fqx '    <법종구분>대통령령</법종구분>' "$input" || exit 1
+    grep -Fqx '    <시행일자>20260101</시행일자>' "$input" || exit 1
+    grep -Fqx '      <조문번호>1</조문번호>' "$input" || exit 1
+    grep -Fqx '      <조문내용>제1조(정의) 용어의 뜻은 다음 각 호와 같다.</조문내용>' "$input" || exit 1
+    grep -Fqx '</법령>' "$input" || exit 1
+    # 신선한 임시 디렉터리여야 한다: 이전 실행의 ast.jsonl 이 남아 있는
+    # 재사용 디렉터리면 실패한다.
+    [ ! -e "$out" ] || exit 1
     printf 'line1\nline2\n' > "$out" || exit 1
     ;;
   verify-ast)
@@ -91,7 +114,7 @@ chmod +x "$work/fakebin/cargo"
 
 run_check() { # 추가 환경변수...
   (cd "$work/repo" && env -i PATH="$work/fakebin:$PATH" HOME="$work/home" \
-    CHECK_LOG="$work/check.log" "$@" bash scripts/check.sh 2>&1)
+    TMPDIR="$work/tmp" CHECK_LOG="$work/check.log" "$@" bash scripts/check.sh 2>&1)
 }
 
 # 양성 대조: 키가 없는 평소 환경에서는 check 가 그대로 통과한다.
@@ -168,6 +191,42 @@ if grep -qx 'XML-STDIN \[line1|\]' "$work/check.log"; then
 else
   fail "절단 스트림 stdin 이 첫 줄 하나 (log=$(cat "$work/check.log"))"
 fi
+# mktemp 신선도·정리 고정(INV-03): 스모크 디렉터리는 TMPDIR 아래 새로
+# 만들어지고, 성공 뒤에는 남아 있지 않아야 한다. 고정 예측 가능
+# 디렉터리로 바꾸면 두 실행의 경로가 같아져 아래 대조가 실패한다.
+smoke_dir1="${emit_out%/*}"
+case "$smoke_dir1" in
+  "$work"/tmp/*)
+    if [ ! -e "$smoke_dir1" ]; then
+      pass "스모크 임시 디렉터리 TMPDIR 아래·성공 뒤 정리됨"
+    else
+      fail "스모크 임시 디렉터리 성공 뒤 정리됨 (dir=$smoke_dir1)"
+    fi
+    ;;
+  *) fail "스모크 임시 디렉터리 TMPDIR 아래 (dir=$smoke_dir1)" ;;
+esac
+: > "$work/check.log"
+out="$(run_check)"; rc=$?
+emit_out2="$(sed -n 's/^XML emit-ast --out \([^ ]*\) .*/\1/p' "$work/check.log")"
+smoke_dir2="${emit_out2%/*}"
+if [ "$rc" -eq 0 ] && [ -n "$smoke_dir2" ] && [ "$smoke_dir2" != "$smoke_dir1" ]; then
+  pass "스모크 임시 디렉터리가 실행마다 새로 만들어짐"
+else
+  fail "스모크 임시 디렉터리가 실행마다 새로 만들어짐 (rc=$rc, dir1=$smoke_dir1, dir2=$smoke_dir2)"
+fi
+if [ -n "$smoke_dir2" ] && [ ! -e "$smoke_dir2" ]; then
+  pass "두 번째 실행 뒤에도 임시 디렉터리 정리됨"
+else
+  fail "두 번째 실행 뒤에도 임시 디렉터리 정리됨 (dir=$smoke_dir2)"
+fi
+# 최종 rm -rf 는 성공 경로에서 EXIT trap 과 행동으로 구분되지 않는다
+# (trap 이 마스킹한다). 그래서 이 한 줄만 정확히 원문으로 고정한다.
+# trap 자체는 아래 스모크 강제 실패 뒤 정리 단언으로 행동 고정한다.
+if grep -qx 'rm -rf "$TMP_DIR"' "$repo_src/scripts/check.sh"; then
+  pass "check.sh 최종 rm -rf 줄 존재"
+else
+  fail "check.sh 최종 rm -rf 줄 존재"
+fi
 if grep -q 'checkkey\|lawkey\|assemblykey\|assembly-key-file' "$work/check.log"; then
   fail "check 자식 프로세스 어디에도 인증키 없음 (log=$(cat "$work/check.log"))"
 else
@@ -186,10 +245,11 @@ while IFS='|' read -r label mode must must_not; do
   case "$out" in
     *"CHECK OK"*) fail "스모크 실패 전파: $label (rc=$rc, out=$out)" ;;
     *)
-      if [ "$rc" -ne 0 ] && grep -q "$must" "$work/check.log" && { [ -z "$must_not" ] || ! grep -q "$must_not" "$work/check.log"; }; then
+      fail_dir="$(sed -n 's/^XML emit-ast --out \([^ ]*\)\/ast\.jsonl .*/\1/p' "$work/check.log")"
+      if [ "$rc" -ne 0 ] && grep -q "$must" "$work/check.log" && { [ -z "$must_not" ] || ! grep -q "$must_not" "$work/check.log"; } && [ -n "$fail_dir" ] && [ ! -e "$fail_dir" ]; then
         pass "스모크 실패 전파: $label"
       else
-        fail "스모크 실패 전파: $label (rc=$rc, out=$out, log=$(cat "$work/check.log"))"
+        fail "스모크 실패 전파·실패 뒤 정리: $label (rc=$rc, out=$out, fail_dir=$fail_dir, log=$(cat "$work/check.log"))"
       fi
       ;;
   esac
@@ -197,6 +257,30 @@ done <<'EOF'
 emit-ast 실패|fail-emit|^XML emit-ast |^XML verify-ast 
 verify-ast 파일 실패|fail-verify-file|^XML verify-ast [^ ]*/ast\.jsonl |^XML verify-ast - 
 절단 스트림 수락|accept-truncated|^XML verify-ast - |
+EOF
+
+# 공허 통과 방지(INV-03): 스모크 앞 단계(자식 시험 2종·cargo build/test)의
+# 실패 전파도 고정한다. 각 단계에 실패를 강제하면 check 가 그 지점에서
+# 멈춰야 한다. 어느 단계에 || true 를 붙이면 뒤 단계가 실행되고
+# CHECK OK 까지 나와 아래 단언이 실패한다.
+while IFS='|' read -r label assignment must must_not; do
+  : > "$work/check.log"
+  out="$(run_check "$assignment")"; rc=$?
+  case "$out" in
+    *"CHECK OK"*) fail "앞 단계 실패 전파: $label (rc=$rc, out=$out)" ;;
+    *)
+      if [ "$rc" -ne 0 ] && grep -Eq "$must" "$work/check.log" && ! grep -Eq "$must_not" "$work/check.log"; then
+        pass "앞 단계 실패 전파: $label"
+      else
+        fail "앞 단계 실패 전파: $label (rc=$rc, out=$out, log=$(cat "$work/check.log"))"
+      fi
+      ;;
+  esac
+done <<'EOF'
+test_fetch_wrappers 실패|FAKE_WRAPPER_MODE=fail|^WRAPPER |^(CHECKTEST|CARGO|XML)[ ]
+test_check_script 실패|FAKE_CHECKTEST_MODE=fail|^CHECKTEST |^(CARGO|XML)[ ]
+cargo build 실패|FAKE_CARGO_MODE=fail-build|^CARGO build |^(CARGO test|XML)[ ]
+cargo test 실패|FAKE_CARGO_MODE=fail-test|^CARGO test |^XML[ ]
 EOF
 
 # 공허 통과 방지(INV-03): bash -n 구문 검사 루프도 고정한다. 루프의 글롭
