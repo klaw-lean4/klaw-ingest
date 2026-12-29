@@ -3,8 +3,9 @@ set -euo pipefail
 
 # check 는 인증키가 필요 없다. 개발자 셸에 export 된 키가 cargo build/test
 # (빌드 스크립트·proc-macro·시험 바이너리)를 비롯한 자식 프로세스에
-# 상속되지 않게 여기서 지운다(#14). 수집 실행은 fetch 래퍼가 따로 받는다.
-unset KLAW_OC LAW_OC
+# 상속되지 않게 여기서 지운다(#14). 수집 실행은 fetch 래퍼·klaw-bills 가
+# 따로 받는다.
+unset KLAW_OC LAW_OC KLAW_ASSEMBLY_KEY KLAW_ASSEMBLY_KEY_FILE
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$repo_root"
