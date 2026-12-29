@@ -408,6 +408,7 @@ fi
 # btime 미지원 파일시스템(stat %w = '-' / %B = '0' 또는 '-1') 음성 대조(#74 nb-1):
 # dev:ino:mode:- 끼리 같아서 inode 재사용 + mkdir -m 700 재생성이 공허 통과하지 않고
 # unknown 으로 정규화돼 정체성 단언이 거부하는지 고정한다.
+nobtime_ok=1
 for bad_btime in "-" "" "0" "-1" "?"; do
   cat > "$work/fakebin/stat" <<EOF
 #!/usr/bin/env bash
@@ -421,10 +422,13 @@ EOF
   nb_em_sig="$(sed -n 's/^XML-DIR [^ ]* sig=\[\(.*\)\]$/\1/p' "$work/check.log")"
   nb_rm_sig="$(sed -n 's/^RM-DIR [^ ]* sig=\[\(.*\)\]$/\1/p' "$work/check.log")"
   if [ "$nb_mk_sig" != "unknown" ] || [ "$nb_em_sig" != "unknown" ] || [ "$nb_rm_sig" != "unknown" ]; then
+    nobtime_ok=0
     fail "btime 미지원($bad_btime) 서명 unknown 거부 (mk=$nb_mk_sig, em=$nb_em_sig, rm=$nb_rm_sig)"
   fi
 done
-pass "btime 미지원(-/빈값/0/-1/?) 서명 unknown 정규화·공허 일치 차단"
+if [ "$nobtime_ok" -eq 1 ]; then
+  pass "btime 미지원(-/빈값/0/-1/?) 서명 unknown 정규화·공허 일치 차단"
+fi
 
 # mktemp 실패를 고정 fallback 디렉터리로 삼키면 안 되고, mktemp 성공 전에
 # 이른 EXIT trap 이 등록돼 빈 경로 rm 이 실행돼서도 안 된다(#72 NB-2).
