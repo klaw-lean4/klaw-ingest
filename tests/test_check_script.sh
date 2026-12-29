@@ -69,17 +69,31 @@ case "${1:-}" in
     # 입력 XML 이 실제로 있어야 하고 출력 파일이 실제로 써져야 한다.
     # 경로를 다른 디렉터리로 바꾸는 변형이 여기서 걸린다.
     [ -f "$input" ] || exit 1
-    # 입력 XML 존재만으로는 부족하다: heredoc 을 비우거나 핵심 줄을
-    # 지우면 여기서 실패해야 한다. 루트·기본정보·조문 핵심 줄을
-    # 정확히 대조한다.
-    grep -Fqx '<법령>' "$input" || exit 1
-    grep -Fqx '    <법령ID>001706</법령ID>' "$input" || exit 1
-    grep -Fqx '    <법령명_한글>예시법</법령명_한글>' "$input" || exit 1
-    grep -Fqx '    <법종구분>대통령령</법종구분>' "$input" || exit 1
-    grep -Fqx '    <시행일자>20260101</시행일자>' "$input" || exit 1
-    grep -Fqx '      <조문번호>1</조문번호>' "$input" || exit 1
-    grep -Fqx '      <조문내용>제1조(정의) 용어의 뜻은 다음 각 호와 같다.</조문내용>' "$input" || exit 1
-    grep -Fqx '</법령>' "$input" || exit 1
+    # 입력 XML 존재만으로는 부족하다: 픽스처 전체를 바이트 단위로
+    # 정확히 대조한다. 핵심 줄 부분집합 grep 이면 고정되지 않은
+    # 래퍼·호 블록을 지우거나 루트 뒤에 쓰레기 줄을 붙여도 통과한다.
+    cmp -s - "$input" <<'EOX' || exit 1
+<법령>
+  <기본정보>
+    <법령ID>001706</법령ID>
+    <법령명_한글>예시법</법령명_한글>
+    <법종구분>대통령령</법종구분>
+    <시행일자>20260101</시행일자>
+  </기본정보>
+  <조문>
+    <조문단위>
+      <조문번호>1</조문번호>
+      <조문여부>조문</조문여부>
+      <조문제목>정의</조문제목>
+      <조문내용>제1조(정의) 용어의 뜻은 다음 각 호와 같다.</조문내용>
+      <호>
+        <호번호>1.</호번호>
+        <호내용>1. 첫째 용어</호내용>
+      </호>
+    </조문단위>
+  </조문>
+</법령>
+EOX
     # 신선한 임시 디렉터리여야 한다: 이전 실행의 ast.jsonl 이 남아 있는
     # 재사용 디렉터리면 실패한다.
     [ ! -e "$out" ] || exit 1
@@ -110,6 +124,28 @@ EOB
 chmod +x target/debug/klaw-xml
 EOS
 chmod +x "$work/fakebin/cargo"
+# 가짜 mktemp·rm: 호출을 로그에 남기고 실제 명령으로 위임한다.
+# 신선도(경로가 실행마다 다름)만으로는 PID·$RANDOM 파생 예측 가능
+# 디렉터리와 mkdir -p 심링크 추종을 막지 못하므로, mktemp -d 호출
+# 자체를 행동으로 고정한다. 최종 rm -rf 도 원문 줄 고정은 죽은 코드로
+# 우회되고 동등한 변형(rm -rf --, 들여쓰기)을 막으므로, 호출 로그와
+# 아래 강제 실패 전파로 실행 자체를 고정한다.
+real_mktemp="$(command -v mktemp)"
+real_rm="$(command -v rm)"
+cat > "$work/fakebin/mktemp" <<EOS
+#!/usr/bin/env bash
+printf 'MKTEMP %s\n' "\$*" >> "\$CHECK_LOG"
+[ "\${FAKE_MKTEMP_MODE:-}" = "fail" ] && exit 1
+exec "$real_mktemp" "\$@"
+EOS
+chmod +x "$work/fakebin/mktemp"
+cat > "$work/fakebin/rm" <<EOS
+#!/usr/bin/env bash
+printf 'RM %s\n' "\$*" >> "\$CHECK_LOG"
+[ "\${FAKE_RM_MODE:-}" = "fail" ] && exit 1
+exec "$real_rm" "\$@"
+EOS
+chmod +x "$work/fakebin/rm"
 : > "$work/check.log"
 
 run_check() { # 추가 환경변수...
@@ -219,19 +255,65 @@ if [ -n "$smoke_dir2" ] && [ ! -e "$smoke_dir2" ]; then
 else
   fail "두 번째 실행 뒤에도 임시 디렉터리 정리됨 (dir=$smoke_dir2)"
 fi
-# 최종 rm -rf 는 성공 경로에서 EXIT trap 과 행동으로 구분되지 않는다
-# (trap 이 마스킹한다). 그래서 이 한 줄만 정확히 원문으로 고정한다.
-# trap 자체는 아래 스모크 강제 실패 뒤 정리 단언으로 행동 고정한다.
-if grep -qx 'rm -rf "$TMP_DIR"' "$repo_src/scripts/check.sh"; then
-  pass "check.sh 최종 rm -rf 줄 존재"
+# mktemp -d 호출 자체를 고정한다(위 두 번째 실행 로그). 예측 가능
+# 디렉터리로 바꾸면 호출이 없어 아래 단언이 실패한다.
+mktemp_total="$(grep -c '^MKTEMP ' "$work/check.log" || true)"
+if [ "$mktemp_total" = "1" ] && grep -Eq '^MKTEMP( [^ ]+)* (-[a-zA-Z]*d[a-zA-Z]*|--directory)( [^ ]+)*$' "$work/check.log"; then
+  pass "스모크 임시 디렉터리를 mktemp -d 로 만듦"
 else
-  fail "check.sh 최종 rm -rf 줄 존재"
+  fail "스모크 임시 디렉터리를 mktemp -d 로 만듦 (count=$mktemp_total, log=$(cat "$work/check.log"))"
+fi
+# 최종 rm -rf 는 성공 경로에서 정확히 1회, 스모크 디렉터리를 대상으로
+# 실행돼야 한다. trap - EXIT 를 빼면 trap 의 rm 이 두 번째로 찍히고,
+# 최종 rm 을 지우면 trap rm 만 남아도 아래 강제 실패 단언이 잡는다.
+rm_total="$(grep -c '^RM ' "$work/check.log" || true)"
+if [ "$rm_total" = "1" ] && { grep -Fqx "RM -rf $smoke_dir2" "$work/check.log" || grep -Fqx "RM -rf -- $smoke_dir2" "$work/check.log"; }; then
+  pass "최종 rm -rf 가 성공 경로에서 정확히 1회 실행됨"
+else
+  fail "최종 rm -rf 가 성공 경로에서 정확히 1회 실행됨 (count=$rm_total, dir=$smoke_dir2, log=$(cat "$work/check.log"))"
 fi
 if grep -q 'checkkey\|lawkey\|assemblykey\|assembly-key-file' "$work/check.log"; then
   fail "check 자식 프로세스 어디에도 인증키 없음 (log=$(cat "$work/check.log"))"
 else
   pass "check 자식 프로세스 어디에도 인증키 없음"
 fi
+
+# mktemp 실패를 고정 fallback 디렉터리로 삼키면 안 된다. 실패를 강제하면
+# check 가 스모크 전에 실패해야 한다.
+: > "$work/check.log"
+out="$(run_check FAKE_MKTEMP_MODE=fail)"; rc=$?
+case "$out" in
+  *"CHECK OK"*) fail "mktemp 실패 전파 (rc=$rc, out=$out)" ;;
+  *)
+    if [ "$rc" -ne 0 ] && grep -Eq '^MKTEMP( [^ ]+)* (-[a-zA-Z]*d[a-zA-Z]*|--directory)( [^ ]+)*$' "$work/check.log" && ! grep -q '^XML ' "$work/check.log"; then
+      pass "mktemp 실패 전파 (고정 fallback 없음)"
+    else
+      fail "mktemp 실패 전파 (rc=$rc, out=$out, log=$(cat "$work/check.log"))"
+    fi
+    ;;
+esac
+# 최종 rm -rf 실행 자체를 행동으로 고정한다. rm 실패를 강제하면 성공
+# 경로의 최종 rm 이 set -e 로 check 를 실패시켜야 한다. 최종 rm 이
+# 죽은 코드이고 trap 만 정리하면 trap 의 rm 실패는 종료 코드를 바꾸지
+# 않아 CHECK OK 가 나와 아래 단언이 실패한다. rm -rf -- 나 들여쓰기
+# 같은 동등 변형은 가짜 rm 을 그대로 거치므로 통과한다.
+: > "$work/check.log"
+out="$(run_check FAKE_RM_MODE=fail)"; rc=$?
+rm_fail_dir="$(sed -n 's/^XML emit-ast --out \([^ ]*\)\/ast\.jsonl .*/\1/p' "$work/check.log")"
+case "$out" in
+  *"CHECK OK"*) fail "최종 rm -rf 실패 전파 (rc=$rc, out=$out)" ;;
+  *)
+    if [ "$rc" -ne 0 ] && grep -q '^RM -rf ' "$work/check.log"; then
+      pass "최종 rm -rf 실패 전파"
+    else
+      fail "최종 rm -rf 실패 전파 (rc=$rc, out=$out, log=$(cat "$work/check.log"))"
+    fi
+    ;;
+esac
+# 강제 실패로 남은 스모크 디렉터리는 하네스가 직접 정리한다.
+case "$rm_fail_dir" in
+  "$work"/tmp/*) rm -rf -- "$rm_fail_dir" ;;
+esac
 
 # 공허 통과 방지(INV-03): 호출 존재만으로는 실패 전파가 고정되지 않는다.
 # 각 스모크에 실패(절단 대조는 반대로 수락)를 강제하면 check 가 실패해야
