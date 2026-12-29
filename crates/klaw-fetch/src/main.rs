@@ -249,7 +249,13 @@ fn validate_base_url(raw: &str) -> Result<String> {
 const MAX_WORKERS: usize = 512;
 
 /// 인자 경계 검사. 요청을 하나라도 보내기 전에 거부한다 (#767).
-fn validate_args(cli: &Cli) -> Result<()> {
+#[derive(Debug, Clone)]
+struct ValidatedUrls {
+    base_url: String,
+    nts_endpoints: nts::NtsEndpointConfig,
+}
+
+fn validate_args(cli: &Cli) -> Result<ValidatedUrls> {
     if !cli.rps.is_finite() {
         return Err(anyhow!("--rps must be a finite number, got {}", cli.rps));
     }
@@ -291,10 +297,13 @@ fn validate_args(cli: &Cli) -> Result<()> {
             ));
         }
     }
-    validate_base_url(&cli.base_url)?;
-    nts::validate_nts_endpoint_url("--nts-action-url", &cli.nts_action_url)?;
-    nts::validate_nts_endpoint_url("--nts-law-prec-url", &cli.nts_law_prec_url)?;
-    Ok(())
+    let base_url = validate_base_url(&cli.base_url)?;
+    let action_url = nts::validate_nts_endpoint_url("--nts-action-url", &cli.nts_action_url)?;
+    let law_prec_url = nts::validate_nts_endpoint_url("--nts-law-prec-url", &cli.nts_law_prec_url)?;
+    Ok(ValidatedUrls {
+        base_url,
+        nts_endpoints: nts::NtsEndpointConfig { action_url, law_prec_url },
+    })
 }
 
 /// 자동화가 exit 코드만 보므로, 중단·타깃 실패는 성공(0)으로 끝나지 않는다 (#767).
@@ -315,7 +324,7 @@ async fn main() -> Result<()> {
     if selected.is_empty() {
         return Err(anyhow!("no targets selected"));
     }
-    validate_args(&cli)?;
+    let validated_urls = validate_args(&cli)?;
     fetcher::mark_run_started();
 
     if cli.dry_run {
@@ -327,7 +336,7 @@ async fn main() -> Result<()> {
     }
 
     let oc = read_oc(cli.oc.as_deref(), cli.oc_file.as_ref())?;
-    let base_url = validate_base_url(&cli.base_url)?;
+    let base_url = validated_urls.base_url;
     let rps = cli.rps.clamp(1.0, 20.0);
     if (rps - cli.rps).abs() > f64::EPSILON {
         eprintln!("WARN: clamped rps={} to {}", cli.rps, rps);
@@ -384,10 +393,7 @@ async fn main() -> Result<()> {
         nts_max_consecutive_fails: cli.nts_max_consecutive_fails,
         nts_limit: cli.nts_limit,
         nts_staging: cli.nts_staging.clone(),
-        nts_endpoints: nts::NtsEndpointConfig {
-            action_url: nts::validate_nts_endpoint_url("--nts-action-url", &cli.nts_action_url)?,
-            law_prec_url: nts::validate_nts_endpoint_url("--nts-law-prec-url", &cli.nts_law_prec_url)?,
-        },
+        nts_endpoints: validated_urls.nts_endpoints,
     };
 
     println!(
@@ -707,8 +713,16 @@ mod tests {
             "http://localhost:18080/action.do",
         ] {
             for flag in ["--nts-action-url", "--nts-law-prec-url"] {
-                let cli = cli_from(&["klaw-fetch", "--snapshot", &snap, flag, ok_url]);
-                assert!(validate_args(&cli).is_ok(), "{flag}={ok_url}");
+                let cli = cli_from(&["klaw-fetch", "--snapshot", &snap, "--base-url", "https://www.law.go.kr/DRF/", flag, ok_url]);
+                let v = validate_args(&cli).unwrap_or_else(|e| panic!("{flag}={ok_url}: {e}"));
+                assert_eq!(v.base_url, "https://www.law.go.kr/DRF");
+                if flag == "--nts-action-url" {
+                    assert_eq!(v.nts_endpoints.action_url, ok_url);
+                    assert_eq!(v.nts_endpoints.law_prec_url, nts::DEFAULT_LAW_PREC_URL);
+                } else {
+                    assert_eq!(v.nts_endpoints.law_prec_url, ok_url);
+                    assert_eq!(v.nts_endpoints.action_url, nts::DEFAULT_ACTION_URL);
+                }
             }
         }
         let c1 = format!("https://user:secret_pw@taxlaw.nts.go.kr/action.do");
@@ -722,6 +736,10 @@ mod tests {
             "http://localhost.evil.test/action.do",
             "http://evil-localhost/action.do",
             "http://127.0.0.1.evil.test/action.do",
+            "http://203.0.113.1/action.do",
+            "http://0.0.0.0/action.do",
+            "http://[2001:db8::1]/action.do",
+            "http://[::ffff:127.0.0.1]/action.do",
             "https://taxlaw.nts.go.kr/action.do?x=1",
             "https://taxlaw.nts.go.kr/action.do?",
             "https://taxlaw.nts.go.kr/action.do#frag",
