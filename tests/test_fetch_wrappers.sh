@@ -202,6 +202,17 @@ expect_rc "--oc-file cargo 빌드 뒤 실행" 0
 if grep -q 'OC=\[\] LAW=\[\]$' "$work/cargo.log"; then pass "--oc-file cargo 빌드 환경에 키 없음"; else fail "--oc-file cargo 빌드 환경에 키 없음 (log=$(cat "$work/cargo.log"))"; fi
 expect_contains "--oc-file 수집 바이너리 환경 키 없음" "OC=[] LAW=[]"
 
+# fetch_all.sh 위임 경로로도 빌드 환경 음성 대조가 실행된다(#14 후속).
+# 위임은 환경을 상속한 채 fetch_all_rs.sh 로 exec 하므로 제거는 그쪽에서
+# 일어나지만, 위임 자체가 키를 빌드에 흘리는 회귀를 여기서 고정한다.
+make_repo
+out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO_LOG="$work/cargo.log" \
+  CARGO="$work/fakebin/cargo" KLAW_OC=key bash "$all" snap 2>&1)"; rc=$?
+expect_rc "fetch_all.sh 위임 cargo 빌드 뒤 실행" 0
+if grep -q 'OC=\[\] LAW=\[\]$' "$work/cargo.log"; then pass "fetch_all.sh 위임 cargo 빌드 환경에 인증키 없음"; else fail "fetch_all.sh 위임 cargo 빌드 환경에 인증키 없음 (log=$(cat "$work/cargo.log"))"; fi
+expect_contains "fetch_all.sh 위임 수집 바이너리에는 인증키 전달" "OC=[key]"
+
 # 빌드 환경 변수가 있는데 cargo 가 없으면 낡은 바이너리를 실행하지 않는다.
 for var in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS RUSTC \
   RUSTC_WRAPPER CARGO_PROFILE_RELEASE_LTO CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS; do
