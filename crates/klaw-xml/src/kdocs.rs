@@ -1137,13 +1137,10 @@ fn clean_case_blocks_with_stats(
             if let Some(m) = r.detc_party_tail.find(s) {
                 let tail = s[m.start() + 1..].trim();
                 if !has_pred_end(tail) {
+                    // 선행 trim된 블록에서 '.' 포함 앞부분(또는 내부 '\n' 앞 비공백)이 남으므로 s는 비지 않는다.
                     s = s[..m.start() + 1].trim();
                 }
             }
-        }
-        if s.is_empty() {
-            dropped += 1;
-            continue;
         }
         if (decc_clean || kind == "detc") && !has_pred_end(s) {
             if r.case_party_head.is_match(s)
@@ -4677,6 +4674,122 @@ mod tests {
             "빈 주문 폴백(noOrder) 시 전문 재스캔에서 당사자 블록 이중 집계 차단"
         );
 
+        // (c) 주문은 정상이고 이유가 당사자 헤더 블록만으로 완전히 비는 경우에도 i_dropped가 누락 없이 집계된다 (NB-1 / M7).
+        let detc_iyu_only_p = dir.join("detc_empty_iyu_header_only.xml");
+        std::fs::write(
+            &detc_iyu_only_p,
+            "<DetcService><헌재결정례일련번호>3211</헌재결정례일련번호><사건번호>2025헌가3211</사건번호><종국일자>20250311</종국일자><전문>【주 문】\n1. 이 사건 심판청구를 기각한다.\n【이 유】\n1. 제청법원 서울중앙지방법원</전문></DetcService>",
+        )
+        .unwrap();
+        let detc_iyu_only = parse_doc_xml(detc_iyu_only_p.to_str().unwrap(), "detc")
+            .unwrap()
+            .unwrap();
+        assert_eq!(codes_of(&detc_iyu_only), vec![Int::Small(SEC)]);
+        assert_eq!(
+            detc_iyu_only
+                .doc_stats
+                .as_ref()
+                .unwrap()
+                .get("cleanedHeader")
+                .copied(),
+            Some(1),
+            "detc 이유가 헤더 블록만으로 비어도 cleanedHeader=1 집계"
+        );
+
+        // (d) detc_party_tail 술어 종결 가드 양·음성 대조 (NB-3 / M19·M20):
+        //     꼬리에 술어 종결이 있으면 본문 문장으로 보존하고, 술어 종결이 없으면 꼬리만 부분 스트립(미집계)한다.
+        let detc_tail_pred_p = dir.join("detc_party_tail_pred_keep.xml");
+        std::fs::write(
+            &detc_tail_pred_p,
+            "<DetcService><헌재결정례일련번호>3212</헌재결정례일련번호><사건번호>2025헌마3212</사건번호><종국일자>20250312</종국일자><전문>【주 문】\n1. 이 사건 심판청구를 기각한다. 청 구 인 홍길동은 위헌이라고 주장한다.\n【이 유】\n1. 법률은 헌법에 위반되지 아니한다.</전문></DetcService>",
+        )
+        .unwrap();
+        let detc_tail_pred = parse_doc_xml(detc_tail_pred_p.to_str().unwrap(), "detc")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detc_tail_pred.articles[0].paras[0].text,
+            "이 사건 심판청구를 기각한다. 청 구 인 홍길동은 위헌이라고 주장한다."
+        );
+        assert!(!detc_tail_pred
+            .doc_stats
+            .as_ref()
+            .unwrap()
+            .contains_key("cleanedHeader"));
+
+        let detc_tail_strip_p = dir.join("detc_party_tail_nonpred_strip.xml");
+        std::fs::write(
+            &detc_tail_strip_p,
+            "<DetcService><헌재결정례일련번호>3213</헌재결정례일련번호><사건번호>2025헌마3213</사건번호><종국일자>20250313</종국일자><전문>【주 문】\n1. 이 사건 심판청구를 기각한다. 청 구 인 박 ○ 오 대리인 변호사 김 창 국\n【이 유】\n1. 법률은 헌법에 위반되지 아니한다.</전문></DetcService>",
+        )
+        .unwrap();
+        let detc_tail_strip = parse_doc_xml(detc_tail_strip_p.to_str().unwrap(), "detc")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detc_tail_strip.articles[0].paras[0].text,
+            "이 사건 심판청구를 기각한다."
+        );
+        assert!(!detc_tail_strip
+            .doc_stats
+            .as_ref()
+            .unwrap()
+            .contains_key("cleanedHeader"));
+
+        // 6) case_addr_line 20단어 상한 경계 양·음성 대조 (NB-2 / M13·M14):
+        //    20단어 이하 비술어 주소 블록은 제거·집계하고, 21단어 이상 블록은 본문으로 보존·미집계한다.
+        let addr_20 = "서울특별시 중구 세종대로 110 본관 2층 201호 민원실 행정팀 담당석 우편함 제1호 제2호 제3호 제4호 제5호 제6호 제7호 제8호 제9호";
+        let addr_21 = "서울특별시 중구 세종대로 110 본관 2층 201호 민원실 행정팀 담당석 우편함 제1호 제2호 제3호 제4호 제5호 제6호 제7호 제8호 제9호 제10호";
+        assert_eq!(addr_20.split_whitespace().count(), 20);
+        assert_eq!(addr_21.split_whitespace().count(), 21);
+
+        let addr20_p = dir.join("eiac_addr_20_drop.xml");
+        std::fs::write(
+            &addr20_p,
+            format!(
+                "<EiacService><결정문일련번호>3214</결정문일련번호><사건번호>2025-3214</사건번호><의결일자>20250314</의결일자><주문>보상금을 지급한다.</주문><이유>{addr_20}</이유></EiacService>"
+            ),
+        )
+        .unwrap();
+        let eiac_addr20 = parse_doc_xml(addr20_p.to_str().unwrap(), "eiac")
+            .unwrap()
+            .unwrap();
+        assert_eq!(codes_of(&eiac_addr20), vec![Int::Small(SEC)]);
+        assert_eq!(
+            eiac_addr20
+                .doc_stats
+                .as_ref()
+                .unwrap()
+                .get("cleanedHeader")
+                .copied(),
+            Some(1),
+            "20단어 상한 주소 블록은 제거되어 cleanedHeader=1 집계"
+        );
+
+        let addr21_p = dir.join("eiac_addr_21_keep.xml");
+        std::fs::write(
+            &addr21_p,
+            format!(
+                "<EiacService><결정문일련번호>3215</결정문일련번호><사건번호>2025-3215</사건번호><의결일자>20250315</의결일자><주문>보상금을 지급한다.</주문><이유>{addr_21}</이유></EiacService>"
+            ),
+        )
+        .unwrap();
+        let eiac_addr21 = parse_doc_xml(addr21_p.to_str().unwrap(), "eiac")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            codes_of(&eiac_addr21),
+            vec![Int::Small(SEC), Int::Small(19 * SEC)]
+        );
+        assert_eq!(eiac_addr21.articles[1].paras[0].text, addr_21);
+        assert!(
+            !eiac_addr21
+                .doc_stats
+                .as_ref()
+                .unwrap()
+                .contains_key("cleanedHeader"),
+            "21단어 주소 포함 블록은 보존되고 cleanedHeader 미집계"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
