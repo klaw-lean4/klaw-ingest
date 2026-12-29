@@ -51,12 +51,35 @@ cat > target/debug/klaw-xml <<'EOB'
 printf 'XML %s OC=[%s] LAW=[%s] ASM=[%s] ASMFILE=[%s]\n' "$*" "${KLAW_OC:-}" "${LAW_OC:-}" "${KLAW_ASSEMBLY_KEY:-}" "${KLAW_ASSEMBLY_KEY_FILE:-}" >> "$CHECK_LOG"
 case "${1:-}" in
   emit-ast)
+    # 실패 전파 고정용 모드: FAKE_XML_MODE 로 각 스모크의 실패/수락을
+    # 강제해, check 가 그 결과를 삼키지 않는지 행동으로 확인한다.
+    [ "${FAKE_XML_MODE:-}" = "fail-emit" ] && exit 1
     out=""; prev=""
     for a in "$@"; do [ "$prev" = "--out" ] && out="$a"; prev="$a"; done
-    printf 'line1\nline2\n' > "$out"
+    input="${@: -1}"
+    # 입력 XML 이 실제로 있어야 하고 출력 파일이 실제로 써져야 한다.
+    # 경로를 다른 디렉터리로 바꾸는 변형이 여기서 걸린다.
+    [ -f "$input" ] || exit 1
+    printf 'line1\nline2\n' > "$out" || exit 1
     ;;
   verify-ast)
-    if [ "${2:-}" = "-" ]; then cat >/dev/null; exit 1; fi
+    if [ "${2:-}" = "-" ]; then
+      stdin_joined="$(cat | tr '\n' '|')"
+      printf 'XML-STDIN [%s]\n' "$stdin_joined" >> "$CHECK_LOG"
+      [ "${FAKE_XML_MODE:-}" = "accept-truncated" ] && exit 0
+      # 절단 스트림(첫 줄만)일 때만 실패한다. 빈 입력(head -n 0)이나
+      # 전체 파일이 오면 성공으로 답하므로, check 의 오류 분기가
+      # 발동해 양의 대조가 실패한다. stdin 내용 자체도 로그로 고정한다.
+      [ "$stdin_joined" = "line1|" ] && exit 1
+      exit 0
+    fi
+    [ "${FAKE_XML_MODE:-}" = "fail-verify-file" ] && exit 1
+    # emit 이 쓴 파일이 그대로 와야 한다. 다른 디렉터리의 ast.jsonl 이나
+    # 없는 파일을 가리키면 실패한다.
+    [ -f "${2:-}" ] || exit 1
+    [ "$(wc -l < "$2")" = "2" ] || exit 1
+    grep -qx 'line1' "$2" || exit 1
+    grep -qx 'line2' "$2" || exit 1
     ;;
 esac
 exit 0
@@ -122,18 +145,71 @@ emit-ast|^XML emit-ast --out [^ ]*/ast\.jsonl [^ ]*/253527\.xml OC=\[\] LAW=\[\]
 verify-ast 파일|^XML verify-ast [^ ]*/ast\.jsonl OC=\[\] LAW=\[\] ASM=\[\] ASMFILE=\[\]$
 verify-ast 절단 스트림 음성 대조|^XML verify-ast - OC=\[\] LAW=\[\] ASM=\[\] ASMFILE=\[\]$
 EOF
+# 경로 와일드카드만으로는 세 경로가 같은 TMP_DIR 인지 고정되지 않는다.
+# emit 출력과 verify 대상이 같은 파일이고, 입력 XML 도 같은 디렉터리에
+# 있는지 로그에서 뽑아 대조한다. 빈 추출끼리의 동등 비교로 공허하게
+# 통과하지 않도록 비어 있지 않음도 함께 요구한다(INV-03).
+emit_out="$(sed -n 's/^XML emit-ast --out \([^ ]*\) .*/\1/p' "$work/check.log")"
+emit_in="$(sed -n 's/^XML emit-ast --out [^ ]* \([^ ]*\) OC=.*/\1/p' "$work/check.log")"
+verify_path="$(sed -n 's/^XML verify-ast \([^ ]*\/ast\.jsonl\) OC=.*/\1/p' "$work/check.log")"
+if [ -n "$emit_out" ] && [ "$emit_out" = "$verify_path" ] && [ "${emit_out##*/}" = "ast.jsonl" ]; then
+  pass "emit 출력과 verify 대상이 같은 ast.jsonl"
+else
+  fail "emit 출력과 verify 대상이 같은 ast.jsonl (emit_out=$emit_out, verify_path=$verify_path)"
+fi
+if [ -n "$emit_in" ] && [ "${emit_out%/*}" = "${emit_in%/*}" ] && [ "${emit_in##*/}" = "253527.xml" ]; then
+  pass "입력 XML 과 ast.jsonl 이 같은 디렉터리"
+else
+  fail "입력 XML 과 ast.jsonl 이 같은 디렉터리 (emit_out=$emit_out, emit_in=$emit_in)"
+fi
+# 절단 스트림 음성 대조는 stdin 이 정확히 첫 줄 하나일 때만 성립한다.
+if grep -qx 'XML-STDIN \[line1|\]' "$work/check.log"; then
+  pass "절단 스트림 stdin 이 첫 줄 하나"
+else
+  fail "절단 스트림 stdin 이 첫 줄 하나 (log=$(cat "$work/check.log"))"
+fi
 if grep -q 'checkkey\|lawkey\|assemblykey\|assembly-key-file' "$work/check.log"; then
   fail "check 자식 프로세스 어디에도 인증키 없음 (log=$(cat "$work/check.log"))"
 else
   pass "check 자식 프로세스 어디에도 인증키 없음"
 fi
 
+# 공허 통과 방지(INV-03): 호출 존재만으로는 실패 전파가 고정되지 않는다.
+# 각 스모크에 실패(절단 대조는 반대로 수락)를 강제하면 check 가 실패해야
+# 한다. verify-ast 파일에 || true 를 붙이거나, 절단 블록을 || true 로
+# 바꾸거나, 절단 오류 분기를 지우면 check 가 통과해 아래 단언이 실패한다.
+# 실패 지점에서 멈추는지도 함께 본다: 강제 실패한 호출 뒤의 스모크는
+# 실행되지 않아야 한다.
+while IFS='|' read -r label mode must must_not; do
+  : > "$work/check.log"
+  out="$(run_check FAKE_XML_MODE="$mode")"; rc=$?
+  case "$out" in
+    *"CHECK OK"*) fail "스모크 실패 전파: $label (rc=$rc, out=$out)" ;;
+    *)
+      if [ "$rc" -ne 0 ] && grep -q "$must" "$work/check.log" && { [ -z "$must_not" ] || ! grep -q "$must_not" "$work/check.log"; }; then
+        pass "스모크 실패 전파: $label"
+      else
+        fail "스모크 실패 전파: $label (rc=$rc, out=$out, log=$(cat "$work/check.log"))"
+      fi
+      ;;
+  esac
+done <<'EOF'
+emit-ast 실패|fail-emit|^XML emit-ast |^XML verify-ast 
+verify-ast 파일 실패|fail-verify-file|^XML verify-ast [^ ]*/ast\.jsonl |^XML verify-ast - 
+절단 스트림 수락|accept-truncated|^XML verify-ast - |
+EOF
+
 # 공허 통과 방지(INV-03): bash -n 구문 검사 루프도 고정한다. 루프의 글롭
 # 3종(scripts/*.sh, scripts/fetch/*.sh, tests/*.sh) 각각에 구문 오류 파일을
 # 심으면 check 가 실패해야 한다. 루프를 지우거나 글롭을 좁히면 그 파일이
 # 검사되지 않아 check 가 통과하므로 아래 단언이 실패한다. 심은 파일은
 # 실행되지 않는 위치라 구문 검사만이 실패 원인이 된다.
-for broken in scripts/broken_syntax.sh scripts/fetch/broken_syntax.sh tests/broken_syntax.sh; do
+# 각 글롭의 정렬 첫 파일(aaa_)과 마지막 파일(zzz_) 양쪽에 번갈아 심는다.
+# 첫 파일에만 심으면 글롭별 루프에서 첫 파일 뒤 break 하는 축소가, 마지막
+# 파일에만 심으면 마지막 파일만 검사하는 축소가 살아남는다.
+for broken in scripts/aaa_broken_syntax.sh scripts/zzz_broken_syntax.sh \
+  scripts/fetch/aaa_broken_syntax.sh scripts/fetch/zzz_broken_syntax.sh \
+  tests/aaa_broken_syntax.sh tests/zzz_broken_syntax.sh; do
   printf 'if then\n' > "$work/repo/$broken"
   out="$(run_check)"; rc=$?
   rm -f "$work/repo/$broken"
