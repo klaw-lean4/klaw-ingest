@@ -686,7 +686,9 @@ fi
 if [ "$needs_build" = "true" ]; then
   echo "=== klaw-fetch 릴리즈 빌드 실행 ($build_reason) ===" >&2
   # 동시 빌드는 cargo 자체의 대상 디렉터리 잠금이 직렬화한다.
-  "$cargo_cmd" build --manifest-path "$repo_root/Cargo.toml" --release -p klaw-fetch
+  # 인증키는 빌드 프로세스에 넘기지 않는다. 빌드 스크립트·proc-macro 가
+  # 환경변수를 읽을 수 있어, 키는 수집 바이너리 실행 때만 보인다(#14).
+  env -u KLAW_OC -u LAW_OC "$cargo_cmd" build --manifest-path "$repo_root/Cargo.toml" --release -p klaw-fetch
   if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
     echo "ERROR: 빌드 뒤에도 $bin 이 없습니다. CARGO_TARGET_DIR·CARGO_BUILD_TARGET 설정을 확인하세요." >&2
     exit 1

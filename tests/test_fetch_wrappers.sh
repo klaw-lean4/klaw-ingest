@@ -50,7 +50,7 @@ EOS
   # 가짜 cargo: 호출을 기록하고 기대 위치에 가짜 바이너리를 만든다.
   cat > "$work/fakebin/cargo" <<'EOS'
 #!/usr/bin/env bash
-printf 'CARGO %s\n' "$*" >> "$CARGO_LOG"
+printf 'CARGO %s OC=[%s] LAW=[%s]\n' "$*" "${KLAW_OC:-}" "${LAW_OC:-}" >> "$CARGO_LOG"
 manifest=""
 prev=""
 for a in "$@"; do
@@ -171,6 +171,36 @@ out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
   bash "$rs" snap 2>&1)"; rc=$?
 expect_rc "cargo 지문 빌드 뒤 실행" 0
 if grep -q '^CARGO build ' "$work/cargo.log"; then pass "CARGO 환경변수 cargo 호출"; else fail "CARGO 환경변수 cargo 호출 (log=$(cat "$work/cargo.log"))"; fi
+# 인증키는 빌드 프로세스에 상속되지 않되(#14) 수집 바이너리에는 닿는다.
+if grep -q 'OC=\[\] LAW=\[\]$' "$work/cargo.log"; then pass "cargo 빌드 환경에 인증키 없음"; else fail "cargo 빌드 환경에 인증키 없음 (log=$(cat "$work/cargo.log"))"; fi
+expect_contains "수집 바이너리에는 인증키 전달" "OC=[key]"
+
+# --oc·LAW_OC 출처도 빌드 환경에서는 지워진다.
+make_repo
+out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO_LOG="$work/cargo.log" \
+  CARGO="$work/fakebin/cargo" bash "$rs" --oc argkey snap 2>&1)"; rc=$?
+expect_rc "--oc cargo 빌드 뒤 실행" 0
+if grep -q 'OC=\[\] LAW=\[\]$' "$work/cargo.log"; then pass "--oc 키 cargo 빌드 환경에 없음"; else fail "--oc 키 cargo 빌드 환경에 없음 (log=$(cat "$work/cargo.log"))"; fi
+expect_contains "--oc 키 수집 바이너리 전달" "OC=[argkey]"
+
+make_repo
+out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO_LOG="$work/cargo.log" \
+  CARGO="$work/fakebin/cargo" LAW_OC=lawkey bash "$rs" snap 2>&1)"; rc=$?
+expect_rc "LAW_OC cargo 빌드 뒤 실행" 0
+if grep -q 'OC=\[\] LAW=\[\]$' "$work/cargo.log"; then pass "LAW_OC 키 cargo 빌드 환경에 없음"; else fail "LAW_OC 키 cargo 빌드 환경에 없음 (log=$(cat "$work/cargo.log"))"; fi
+expect_contains "LAW_OC 키 수집 바이너리 전달" "OC=[lawkey]"
+
+# --oc-file 은 원래 키를 환경에 올리지 않으며 빌드 환경도 비어 있다.
+make_repo
+printf 'filekey\n' > "$work/oc.txt"; chmod 600 "$work/oc.txt"
+out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO_LOG="$work/cargo.log" \
+  CARGO="$work/fakebin/cargo" KLAW_OC=envkey bash "$rs" --oc-file "$work/oc.txt" snap 2>&1)"; rc=$?
+expect_rc "--oc-file cargo 빌드 뒤 실행" 0
+if grep -q 'OC=\[\] LAW=\[\]$' "$work/cargo.log"; then pass "--oc-file cargo 빌드 환경에 키 없음"; else fail "--oc-file cargo 빌드 환경에 키 없음 (log=$(cat "$work/cargo.log"))"; fi
+expect_contains "--oc-file 수집 바이너리 환경 키 없음" "OC=[] LAW=[]"
 
 # 빌드 환경 변수가 있는데 cargo 가 없으면 낡은 바이너리를 실행하지 않는다.
 for var in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS RUSTC \
