@@ -351,26 +351,178 @@ fn unescape_html_entities(s: &str) -> String {
     amp.replace_all(&out, "&").into_owned()
 }
 
+/// `inner`(태그 이름 시작~`>` 직전)가 `</script`·`</style` 닫힘 태그인지 판정한다.
+/// 이름은 정확한 경계(끝·공백·`/`)까지만 인정해 `</style>`(이름 5바이트) 같은 짧은 이름을
+/// 놓치거나 `</stylesheet>` 를 오인하지 않는다.
+fn is_script_style_close_tag(inner: &[u8]) -> bool {
+    let Some(rest) = inner.strip_prefix(b"/") else {
+        return false;
+    };
+    [b"script".as_slice(), b"style".as_slice()]
+        .into_iter()
+        .any(|name| {
+            rest.len() >= name.len()
+                && rest[..name.len()].eq_ignore_ascii_case(name)
+                && rest
+                    .get(name.len())
+                    .is_none_or(|&b| b.is_ascii_whitespace() || b == b'/')
+        })
+}
+
+/// `seg` 가 공백으로만 구분된 하나 이상의 닫힌 태그 리터럴(`<name...>`, `</name...>`, `<!...>`)만으로
+/// 이루어져 있고 태그 밖에 일반 텍스트가 전혀 없으면 `true`.
+/// `</script`·`</style` 닫힘 리터럴은 단일 태그여도 인정하지 않는다: `script`/`style`
+/// 시작 태그의 인용값 안에 있으면 `tag_end` 가 `open_end` 를 그 리터럴 너머로 밀어
+/// `strip_script_style` 이 실제 닫힘을 놓치고 뒤쪽 본문을 문서 끝까지 버린다(BLK-1).
+fn is_closed_tag_literals_only(seg: &[u8]) -> bool {
+    let mut k = 0usize;
+    let mut count = 0usize;
+    while k < seg.len() {
+        while seg.get(k).is_some_and(|b| b.is_ascii_whitespace()) {
+            k += 1;
+        }
+        if k == seg.len() {
+            break;
+        }
+        if seg.get(k) != Some(&b'<')
+            || !seg
+                .get(k + 1)
+                .is_some_and(|n| n.is_ascii_alphabetic() || *n == b'/' || *n == b'!')
+        {
+            return false;
+        }
+        let body = &seg[k + 1..];
+        let Some(rel_gt) = body.iter().position(|&c| c == b'>') else {
+            return false;
+        };
+        let inner = &body[..rel_gt];
+        if inner.contains(&b'<') {
+            return false;
+        }
+        if is_script_style_close_tag(inner) {
+            return false;
+        }
+        k += 1 + rel_gt + 1;
+        count += 1;
+    }
+    count > 0
+}
+
+/// 인용 속성값(`outer_q` 로 감싼 구간) 안의 `at`(`<`)에서 시작하는 중첩 HTML 요소 태그
+/// (`<b ...>`, `</b>`, `<br/>` 등; `script`·`style` 제외)를 파싱해
+/// `(닫는_gt_위치, 태그_이름, 닫는_태그_여부, 자기닫힘_여부)` 를 돌려준다.
+/// `>` 보다 먼저 바깥 인용 부호(`outer_q`)나 중첩 `<` 를 만나면 `None` 이다.
+fn parse_inner_elem_tag(
+    bytes: &[u8],
+    at: usize,
+    outer_q: u8,
+) -> Option<(usize, &[u8], bool, bool)> {
+    let mut j = at + 1;
+    let closing = bytes.get(j) == Some(&b'/');
+    if closing {
+        j += 1;
+    }
+    if !bytes.get(j).is_some_and(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let name_start = j;
+    while bytes
+        .get(j)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+    {
+        j += 1;
+    }
+    let name = &bytes[name_start..j];
+    if name.eq_ignore_ascii_case(b"script") || name.eq_ignore_ascii_case(b"style") {
+        return None;
+    }
+    let &next = bytes.get(j)?;
+    if !next.is_ascii_whitespace() && next != b'/' && next != b'>' {
+        return None;
+    }
+    if closing {
+        while bytes.get(j).is_some_and(|b| b.is_ascii_whitespace()) {
+            j += 1;
+        }
+        return (bytes.get(j) == Some(&b'>')).then_some((j, name, true, false));
+    }
+    let inner_q = if outer_q == b'"' { b'\'' } else { b'"' };
+    let mut in_inner_q = false;
+    while let Some(&c) = bytes.get(j) {
+        if c == outer_q {
+            return None;
+        }
+        if in_inner_q {
+            if c == inner_q {
+                in_inner_q = false;
+            }
+        } else if c == inner_q {
+            in_inner_q = true;
+        } else if c == b'<' {
+            return None;
+        } else if c == b'>' {
+            let self_closing = bytes[j - 1] == b'/'
+                && (j - 1 == name_start + name.len()
+                    || bytes[j - 2].is_ascii_whitespace()
+                    || bytes[j - 2] == inner_q);
+            return Some((j, name, false, self_closing));
+        }
+        j += 1;
+    }
+    None
+}
+
+/// HTML5 속성 이름에 쓸 수 있는 바이트: 공백·제어 문자·`"`·`'`·`<`·`>`·`/`·`=` 를 뺀 모든 바이트.
+/// 태그 구분자·인용 부호·`<` 는 속성 이름이 아니므로 닫히지 않은 인용의 폴백 신호로 남는다.
+fn is_html5_attr_name_byte(b: u8) -> bool {
+    !b.is_ascii_whitespace()
+        && !b.is_ascii_control()
+        && !matches!(b, b'"' | b'\'' | b'<' | b'>' | b'/' | b'=')
+}
+
 /// `at` 의 `<` 에서 시작하는 태그의 닫는 `>` 위치. 속성 이름·`=`·인용
 /// 속성값을 상태로 구분하므로 인용값 안의 `>` 는 태그 끝이 아니고,
 /// 인용 없는 값 안의 `="` 나 아포스트로피(`title=don't`)는 인용 시작으로
-/// 보지 않는다. 닫히지 않은 인용이 뒤쪽 본문·태그의 인용과 짝지어 본문을
-/// 삼키지 않도록, 인용 구간 안에 `>` 뒤 태그 시작(`<`+영문자·`/`·`!`)이
-/// 오거나 닫는 인용 뒤에 태그 밖 `<` 가 오면 `None` 을 돌려 호출자가
-/// 첫 `>` 로 폴백하게 한다. 다만 닫히지 않은 인용 뒤 본문 인용구가
-/// 공백·`/`·`>` 를 동반하면 정상 인용값과 구문상 구분하지 못한다.
+/// 보지 않는다.
+///
+/// 닫히지 않은 인용이 뒤쪽 본문·태그의 인용과 짝지어 본문을 삼키지 않도록:
+/// - 속성 이름은 ASCII 식별자(`[A-Za-z_:][A-Za-z0-9_.:-]*`)를 허용하고, 그 밖의
+///   HTML5 속성명(`1x`·`한글`·`-x`·`.x`·`@x` 등)은 `=` 가 뒤따를 때만 인정한다.
+///   닫는 인용 뒤 한글 본문·고립 인용 부호(`" 정의 ">`)·태그 밖 `<`·비식별 무값
+///   속성 조각(`" 1>`)이 오면 `None` 으로 폴백한다.
+/// - 인용값 앞부분의 균형 잡힌 중첩 요소(`<b>...</b>`, `<a href='/x'>...</a>`)는
+///   내부 마크업 리터럴로 건너뛰되, 짝 없는 `>` 뒤에 일반 텍스트와 태그·속성 조각
+///   (`<b>x" class=...`, `<b> a=b`, `a<b and c=d`)이 섞이면 닫히지 않은 인용과
+///   구문상 동형이므로 본문 보존을 우선해 첫 `>` 로 폴백한다. 반면 `>` 뒤 태그
+///   리터럴이 `>` 로 끝나는 꼬리(`a > <b> <i>`), 첫 `>` 와 태그 사이에 공백만 있는
+///   꼬리(`a > <b>제1조`), 닫는 인용 바로 뒤 `>` 로 태그가 끝나는 꼬리는 정상
+///   인용값으로 인정한다. `</script`·`</style` 닫힘 리터럴은 단일 태그여도
+///   인정하지 않아 script/style 시작 태그가 닫힘을 삼키지 않는다(BLK-1).
+/// - 비인용 속성값의 처음·중간·연속 `<?...?>`·`<!--...-->` 리터럴은 값으로 삼켜
+///   `>` 누출을 막고, 일반 `<` 뒤 첫 `>` 에서는 태그를 끝낸다. 값 시작의 리터럴은
+///   뒤에 태그가 섞여도(`<?a> <b?>`) 소비하고, 값 중간 리터럴은 내부 `>` 뒤에 새 `<` 가
+///   있을 때만 소비하지 않는다.
+/// - 다만 `<a title="unclosed>제1조 ">` 나 `<a title="abc>제1조 " class="x">` 처럼
+///   짝 없는 `>` 뒤에 태그 없이 공백·`/`·`>` 또는 유효 ASCII 속성만 동반하는 인용구는
+///   정상 태그 `<a title="a > b ">`·`<a title="a > b " class="x">` 와 토큰열이 완전히
+///   같아 구문만으로 구분할 수 없다.
 fn tag_end(bytes: &[u8], at: usize) -> Option<usize> {
     let mut i = at + 1;
-    if bytes.get(i) == Some(&b'/') {
+    let closing = bytes.get(i) == Some(&b'/');
+    if closing {
         i += 1;
     }
     // 태그 이름.
+    let name_start = i;
     while bytes
         .get(i)
         .is_some_and(|b| !b.is_ascii_whitespace() && *b != b'/' && *b != b'>')
     {
         i += 1;
     }
+    let is_script_or_style = !closing
+        && (bytes[name_start..i].eq_ignore_ascii_case(b"script")
+            || bytes[name_start..i].eq_ignore_ascii_case(b"style"));
     loop {
         while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
             i += 1;
@@ -382,15 +534,35 @@ fn tag_end(bytes: &[u8], at: usize) -> Option<usize> {
                 i += 1;
                 continue;
             }
-            // 태그 밖 `<` 는 닫히지 않은 인용이 본문을 삼킨 신호다.
-            Some(b'<') => return None,
-            _ => {}
-        }
-        // 속성 이름.
-        while bytes.get(i).is_some_and(|b| {
-            !b.is_ascii_whitespace() && !matches!(b, b'=' | b'/' | b'>' | b'<')
-        }) {
-            i += 1;
+            // 태그 밖 `<` 나 속성 이름 자리의 인용 부호는 닫히지 않은 인용이
+            // 본문을 삼킨 신호다.
+            Some(&b) if b.is_ascii_alphabetic() || matches!(b, b'_' | b':') => {
+                // 속성 이름: ASCII 식별자(`[A-Za-z_:][A-Za-z0-9_.:-]*`).
+                i += 1;
+                while bytes.get(i).is_some_and(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'-')
+                }) {
+                    i += 1;
+                }
+            }
+            // HTML5 유효 속성명(`1x`·`한글`·`-x`·`.x`·`@x` 등 ASCII 식별자 밖의 시작)은
+            // `=` 가 뒤따르는 값 있는 속성일 때만 인정한다. 값 없는 비식별 속성명은
+            // 닫히지 않은 인용 뒤 본문 조각(`" 1>`)과 구분할 수 없어 계속 거부한다.
+            Some(&b) if is_html5_attr_name_byte(b) => {
+                i += 1;
+                while bytes.get(i).is_some_and(|&b| is_html5_attr_name_byte(b)) {
+                    i += 1;
+                }
+                let mut eq = i;
+                while bytes.get(eq).is_some_and(|b| b.is_ascii_whitespace()) {
+                    eq += 1;
+                }
+                if bytes.get(eq) != Some(&b'=') {
+                    return None;
+                }
+                i = eq;
+            }
+            _ => return None,
         }
         while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
             i += 1;
@@ -405,17 +577,21 @@ fn tag_end(bytes: &[u8], at: usize) -> Option<usize> {
         match bytes.get(i) {
             Some(&q @ (b'"' | b'\'')) => {
                 i += 1;
-                let mut seen_gt = false;
-                let mut lt_after_gt: Option<usize> = None;
+                let mut any_gt: Option<usize> = None;
+                let mut first_lt_after_any_gt: Option<usize> = None;
+                let mut unmatched_gt: Option<usize> = None;
+                let mut lt_after_unmatched_gt: Option<usize> = None;
                 let mut skipped_quote_after_gt = false;
+                let mut elem_stack: Vec<&[u8]> = Vec::new();
+                let mut balance_ok = true;
                 loop {
                     let &b = bytes.get(i)?;
                     if b == q {
                         // 닫는 인용 뒤는 공백·`/`·`>`·문서 끝이어야 한다.
                         // 아니면 본문 속 인용 부호로 보고 계속 찾는다.
-                        let after_ok = bytes.get(i + 1).is_none_or(|n| {
-                            n.is_ascii_whitespace() || *n == b'/' || *n == b'>'
-                        });
+                        let after_ok = bytes
+                            .get(i + 1)
+                            .is_none_or(|n| n.is_ascii_whitespace() || *n == b'/' || *n == b'>');
                         if after_ok {
                             // `>` 를 지난 뒤 본문 인용 부호를 건너뛴 적이
                             // 있으면 이 후보는 본문 인용의 짝일 수 있어
@@ -423,58 +599,126 @@ fn tag_end(bytes: &[u8], at: usize) -> Option<usize> {
                             if skipped_quote_after_gt {
                                 return None;
                             }
-                            // `>` 뒤 태그 시작이 있고 그 뒤에 또 다른 태그나
-                            // 속성 `=` 가 이어지면, 닫히지 않은 인용이 뒤쪽
-                            // 태그의 인용과 짝지은 것으로 보고 폴백한다.
-                            // `data-x="a > </script>"` 처럼 태그 리터럴 하나로
-                            // 끝나는 정상 인용값은 그대로 인정한다.
-                            if let Some(lt) = lt_after_gt {
-                                let seg = &bytes[lt..i];
-                                if seg[1..].contains(&b'<') || seg.contains(&b'=') {
+                            let (eff_gt, eff_lt) =
+                                if balance_ok && elem_stack.is_empty() && !is_script_or_style {
+                                    (unmatched_gt, lt_after_unmatched_gt)
+                                } else {
+                                    (any_gt, first_lt_after_any_gt)
+                                };
+                            if let (Some(gt), Some(lt)) = (eff_gt, eff_lt) {
+                                let between = &bytes[gt + 1..lt];
+                                let seg = bytes[lt..i].trim_ascii_end();
+                                // `>` 뒤 `<tag>...` 꼬리는 태그 리터럴이 `>` 로 끝나거나,
+                                // 첫 `>` 와 태그 사이에 공백만 있거나, 닫는 인용 바로 뒤 `>` 로
+                                // 태그가 끝나는 정상 인용값이면 인정한다. 그 밖의 꼬리
+                                // (`<b>x" class=...`)는 닫히지 않은 인용과 구분할 수 없어 폴백한다.
+                                let single_bare_tag = !seg[1..].contains(&b'<')
+                                    && !seg.contains(&b'=')
+                                    && (seg.ends_with(b">")
+                                        || between.iter().all(|c| c.is_ascii_whitespace())
+                                        || bytes.get(i + 1) == Some(&b'>'));
+                                let closed_literals_only =
+                                    between.iter().all(|c| c.is_ascii_whitespace())
+                                        && is_closed_tag_literals_only(seg);
+                                if is_script_or_style {
+                                    // script/style 시작 태그는 base 와 같은 조건(`seg` 에 `<`·`=`
+                                    // 없음)만 인정한다: 인용값 안의 태그 리터럴 꼬리 때문에
+                                    // `open_end` 가 닫힘 탐색 시작을 넘어가면 `strip_script_style`
+                                    // 이 실제 닫힘을 놓치고 뒤쪽 본문을 버린다(BLK-1).
+                                    if seg[1..].contains(&b'<') || seg.contains(&b'=') {
+                                        return None;
+                                    }
+                                } else if !single_bare_tag && !closed_literals_only {
                                     return None;
                                 }
                             }
                             i += 1;
                             break;
-                        } else if seen_gt {
+                        } else if any_gt.is_some() {
                             skipped_quote_after_gt = true;
                         }
                     } else if b == b'>' {
-                        seen_gt = true;
-                    } else if b == b'<'
-                        && seen_gt
-                        && lt_after_gt.is_none()
-                        && bytes.get(i + 1).is_some_and(|n| {
-                            n.is_ascii_alphabetic() || *n == b'/' || *n == b'!'
-                        })
-                    {
-                        lt_after_gt = Some(i);
+                        if any_gt.is_none() {
+                            any_gt = Some(i);
+                        }
+                        if balance_ok && elem_stack.is_empty() && unmatched_gt.is_none() {
+                            unmatched_gt = Some(i);
+                        }
+                    } else if b == b'<' {
+                        let is_tag_like = bytes
+                            .get(i + 1)
+                            .is_some_and(|n| n.is_ascii_alphabetic() || *n == b'/' || *n == b'!');
+                        if any_gt.is_some() && first_lt_after_any_gt.is_none() && is_tag_like {
+                            first_lt_after_any_gt = Some(i);
+                        }
+                        if unmatched_gt.is_some() {
+                            if lt_after_unmatched_gt.is_none() && is_tag_like {
+                                lt_after_unmatched_gt = Some(i);
+                            }
+                        } else if balance_ok {
+                            if let Some((tag_gt, name, closing, self_closing)) =
+                                parse_inner_elem_tag(bytes, i, q)
+                            {
+                                if any_gt.is_none() {
+                                    any_gt = bytes[i..=tag_gt]
+                                        .iter()
+                                        .position(|&c| c == b'>')
+                                        .map(|rel| i + rel);
+                                }
+                                if closing {
+                                    if elem_stack
+                                        .pop()
+                                        .is_none_or(|open| !open.eq_ignore_ascii_case(name))
+                                    {
+                                        balance_ok = false;
+                                    }
+                                } else if !self_closing {
+                                    if elem_stack.len() >= 16 {
+                                        balance_ok = false;
+                                    } else {
+                                        elem_stack.push(name);
+                                    }
+                                }
+                                i = tag_gt + 1;
+                                continue;
+                            } else if is_tag_like {
+                                balance_ok = false;
+                            }
+                        }
                     }
                     i += 1;
                 }
             }
             _ => {
-                // 인용 없는 값: 공백·`>` 전까지가 값이고 인용 부호는
-                // 리터럴이다. 값이 `<?...?>`·`<!--...-->` 로 시작하면
-                // 그 구간만 값으로 삼켜 닫는 `>` 가 본문으로 새지 않게
-                // 하고, 값 중간 `<` 뒤 첫 `>` 에서는 태그를 끝낸다.
-                let rest = &bytes[i..];
-                for (open, close) in [(b"<?".as_slice(), b"?>".as_slice()), (b"<!--", b"-->")] {
-                    if rest.starts_with(open) {
-                        if let Some(rel) = rest[open.len()..]
-                            .windows(close.len())
-                            .position(|w| w == close)
-                        {
-                            i += open.len() + rel + close.len();
-                        }
+                // 인용 없는 값: 공백·`>` 전까지가 값이고 인용 부호는 리터럴이다.
+                // 처음·중간·연속 `<?...?>`·`<!--...-->` 리터럴은 값으로 삼켜 닫는 `>` 누출을
+                // 막고, 일반 `<` 뒤 첫 `>` 에서는 태그를 끝낸다. 값 시작의 리터럴은
+                // 뒤에 본문 태그가 섞여도(`<?a> <b?>`) base 처럼 소비하고, 값 중간의
+                // 리터럴은 내부 `>` 뒤에 새 `<` 가 있으면 본문을 지키려 소비하지 않는다.
+                let value_start = i;
+                while let Some(&b) = bytes.get(i) {
+                    if b.is_ascii_whitespace() || b == b'>' {
                         break;
                     }
-                }
-                while bytes
-                    .get(i)
-                    .is_some_and(|b| !b.is_ascii_whitespace() && *b != b'>')
-                {
-                    i += 1;
+                    let rest = &bytes[i..];
+                    let literal_len = [(b"<?".as_slice(), b"?>".as_slice()), (b"<!--", b"-->")]
+                        .into_iter()
+                        .find_map(|(open, close)| {
+                            let tail = rest.strip_prefix(open)?;
+                            let rel = tail.windows(close.len()).position(|w| w == close)?;
+                            let inner = &tail[..rel];
+                            let crosses_tag = inner
+                                .iter()
+                                .position(|&c| c == b'>')
+                                .is_some_and(|gt| inner[gt + 1..].contains(&b'<'));
+                            (i == value_start || !crosses_tag)
+                                .then_some(open.len() + rel + close.len())
+                        });
+                    if let Some(step) = literal_len {
+                        i += step;
+                    } else {
+                        i += 1;
+                    }
                 }
             }
         }
@@ -1713,6 +1957,219 @@ mod tests {
             "제1조 a=b\">제2조"
         );
         assert_eq!(html_to_text("<a title='u>가 <b> a=b'>나"), "가 a=b'>나");
+        // NB-1 구분 가능 부분집합: 닫는 인용 뒤 비 ASCII 본문·고립 인용 부호나
+        // > 뒤 태그 뒤에 잔여 본문(`<b>x`)이 이어지면 첫 > 로 폴백해 본문을 보존한다.
+        assert_eq!(
+            html_to_text(r#"<a title="unclosed>제1조 " 정의 ">제2조"#),
+            "제1조 \" 정의 \">제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<a title="unclosed>제1조 " "정의">제2조"#),
+            "제1조 \" \"정의\">제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<a title="unclosed>제1조 " ">제2조"#),
+            "제1조 \" \">제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<a title="unclosed>제1조 " 1>제2조"#),
+            "제1조 \" 1>제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<a title="unclosed>제1조 " a!>제2조"#),
+            "제1조 \" a!>제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<a title="unclosed>제1조 <b>x" class="y">제2조</a>"#),
+            "제1조 x\" class=\"y\">제2조"
+        );
+        // NB-1 양성 대조: 유효 ASCII 속성이 뒤따르는 정상 인용값은 그대로 태그로 제거된다.
+        assert_eq!(
+            html_to_text(r#"<a title="a > b " class="x" data-id="1" hidden>본문</a>"#),
+            "본문"
+        );
+        // NB-2: 비인용 속성값 중간·연속 <?...?>·<!--...--> 리터럴도 > 를 누출하지 않되,
+        // 닫히지 않은 <?unclosed>본문...<?other?> 가 뒤쪽 태그·본문을 삼키지는 않는다.
+        assert_eq!(html_to_text("<a title=x<?pi?>y>본문</a>"), "본문");
+        assert_eq!(html_to_text("<a title=x<!--x-->y>본문</a>"), "본문");
+        assert_eq!(html_to_text("<a title=x<?pi?>>본문</a>"), "본문");
+        assert_eq!(html_to_text("<a title=x<!--x-->>본문</a>"), "본문");
+        assert_eq!(html_to_text("<a title=<!--a--><!--b-->>본문</a>"), "본문");
+        assert_eq!(html_to_text("<a title=<!--a--><?b?>>본문</a>"), "본문");
+        assert_eq!(html_to_text("<a title=<?a?><!--b-->>본문</a>"), "본문");
+        assert_eq!(html_to_text("<a title=<<?pi?>>>본문</a>"), ">본문");
+        assert_eq!(html_to_text("<a title=<?a >b?>>본문</a>"), "본문");
+        assert_eq!(html_to_text("<a title=<!--a >b-->>본문</a>"), "본문");
+        assert_eq!(
+            html_to_text("<a title=x<?unclosed>제1조 <p>본문</p><?other?><p>제2조</p>"),
+            "제1조 본문\n제2조"
+        );
+        // NB-3: 균형 잡힌 중첩 요소로 시작하거나 > 뒤 공백+닫힌 태그 리터럴만으로 끝나는
+        // 정상 인용값은 조각 누출 없이 제거되고, 닫히지 않은 인용 반례는 본문을 보존한다.
+        assert_eq!(
+            html_to_text(r#"<div data-tooltip="<b>굵게</b> x=1 > 설명">본문</div>"#),
+            "본문"
+        );
+        // BLK-1: script/style 시작 태그의 인용 속성값 안에 `</script …=…>`·`</style …=…>`
+        // 리터럴이 있어도 시작 태그가 그 리터럴 너머로 늘어나 실제 닫힘을 놓치지 않는다.
+        // 닫힘이 없는 (a) 단일 닫힌 태그 리터럴 꼬리 재현 입력은 base 와 같은 값으로 본문을 보존한다.
+        assert_eq!(
+            html_to_text(r#"<script data-x="a > </script x=1>">본문"#),
+            "\">본문"
+        );
+        assert_eq!(
+            html_to_text(r#"제1조 <script data-x="a > </script x=1>">제2조"#),
+            "제1조 \">제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<p>앞</p><script data-x="a > </script x=1>">뒤"#),
+            "앞\n\">뒤"
+        );
+        assert_eq!(
+            html_to_text(r#"<script data-x="a > </script x=1>">제1조 <p>본문</p>"#),
+            "\">제1조 본문"
+        );
+        assert_eq!(
+            html_to_text(r#"<style data-x="a > </style x=1>">제1조 <p>본문</p>"#),
+            "\">제1조 본문"
+        );
+        assert_eq!(
+            html_to_text(r#"<SCRIPT DATA-X="a > </SCRIPT X=1>">본문"#),
+            "\">본문"
+        );
+        assert_eq!(
+            html_to_text(r#"<script data-x="a > </script x=1>" data-y="b">본문"#),
+            "\" data-y=\"b\">본문"
+        );
+        // BLK-1 (b): `</style>`(inner 6바이트)은 길이 비교 `>= 7` 에서 빠지던 off-by-one.
+        assert_eq!(
+            html_to_text(r#"<style data-x="a > <b> </style>">본문"#),
+            "\">본문"
+        );
+        assert_eq!(
+            html_to_text(r#"제1조 <style data-x="a > <b> </style>">제2조"#),
+            "제1조 \">제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<style data-x="a > <b> </style>">제1조 <p>본문</p>"#),
+            "\">제1조 본문"
+        );
+        assert_eq!(
+            html_to_text(r#"<style data-x="a > <b></style>">본문"#),
+            "\">본문"
+        );
+        // 균형 잡힌 중첩 요소 뒤의 단일 `</style>` 꼬리(이름 5바이트)도 시작 태그로
+        // 삼키지 않는다.
+        assert_eq!(
+            html_to_text(r#"<style data-x="<b>제1조</b> > </style>">본문"#),
+            "\">본문"
+        );
+        // 일반 태그에서도 `</script …=…>`·`</style …=…>` 닫힘 리터럴 꼬리는 인정하지 않는다.
+        assert_eq!(
+            html_to_text(r#"<a title="a > </script x=1>">본문"#),
+            "\">본문"
+        );
+        assert_eq!(
+            html_to_text(r#"<a title="a > <b> </style>">본문"#),
+            "\">본문"
+        );
+        // BLK-1 양성 대조: 실제 닫힘 태그가 뒤따르면 그 사이·뒤 본문이 모두 살아남는다.
+        assert_eq!(
+            html_to_text(r#"<script data-x="a > </script x=1>">code</script>본문"#),
+            "\">code 본문"
+        );
+        assert_eq!(
+            html_to_text(r#"<style data-x="a > <b> </style>">.a{}</style>본문"#),
+            "\">.a{} 본문"
+        );
+        assert_eq!(
+            html_to_text(r#"<script data-x="a > </script>">code</script>본문"#),
+            "본문"
+        );
+        assert_eq!(
+            html_to_text(r#"<style data-x="a > </style>">.a{}</style>본문"#),
+            "본문"
+        );
+        // nb-1: HTML5 유효 속성명(`1x=1`·`한글=1`·`-x=1`·`.x=1`·`@x=1`)도 태그로 인식된다.
+        assert_eq!(html_to_text(r#"<a title="a > b" 1x=1>본문"#), "본문");
+        assert_eq!(html_to_text(r#"<a title="a > b" 한글=1>본문"#), "본문");
+        assert_eq!(html_to_text(r#"<a title="a > b" -x=1>본문"#), "본문");
+        assert_eq!(html_to_text(r#"<a title="a > b" .x=1>본문"#), "본문");
+        assert_eq!(html_to_text(r#"<a title="a > b" @x=1>본문"#), "본문");
+        assert_eq!(html_to_text(r#"<a title="a > b " 1x="1">본문"#), "본문");
+        assert_eq!(html_to_text(r#"<a title="a > b " 한글="1">본문"#), "본문");
+        // nb-1 음성 대조: 값 없는 비식별 속성명·고립 인용은 계속 폴백해 본문을 지킨다.
+        assert_eq!(
+            html_to_text(r#"<a title="unclosed>제1조 " 1>제2조"#),
+            "제1조 \" 1>제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<a title="unclosed>제1조 " a!>제2조"#),
+            "제1조 \" a!>제2조"
+        );
+        // nb-2: `>` 뒤 <tag>텍스트 꼬리도 정상 인용값이면 태그로 인정해 조각을 남기지 않는다.
+        assert_eq!(html_to_text(r#"<a title="a > <b>제1조">본문"#), "본문");
+        assert_eq!(html_to_text(r#"<a title="a > <i> x">본문"#), "본문");
+        assert_eq!(html_to_text(r#"<a title="a > <b> 제1조">본문"#), "본문");
+        assert_eq!(
+            html_to_text(r#"<a href="</style x=1><br>제2조">본문"#),
+            "본문"
+        );
+        assert_eq!(html_to_text(r#"<a title="u>제1조 > <b>x">제2조"#), "제2조");
+        // nb-2 음성 대조: 닫히지 않은 인용 뒤 속성·본문 조각은 계속 폴백한다.
+        assert_eq!(
+            html_to_text(r#"<a title="unclosed>제1조 <b>x" class="y">제2조</a>"#),
+            "제1조 x\" class=\"y\">제2조"
+        );
+        // nb-3: 비인용 속성값 '시작'의 <?...?>·<!--...--> 리터럴은 뒤에 태그가 섞여도 소비한다.
+        assert_eq!(html_to_text("<a title=<?a> <b?>>본문</a>"), "본문");
+        assert_eq!(html_to_text("<a title=<!--a> <b-->>본문</a>"), "본문");
+        assert_eq!(html_to_text("<a title=<?a>제1조 <b?>>본문</a>"), "본문");
+        assert_eq!(html_to_text("<a title=<?a> <b?> y=1>본문</a>"), "본문");
+        // nb-3 음성 대조(값 중간 리터럴이 태그를 가로지르는 경우)는 그대로 본문을 보존한다.
+        assert_eq!(
+            html_to_text("<a title=x<?unclosed>제1조 <p>본문</p><?other?><p>제2조</p>"),
+            "제1조 본문\n제2조"
+        );
+        assert_eq!(html_to_text(r#"<a title="a > <b> <i>">본문</a>"#), "본문");
+        assert_eq!(
+            html_to_text(r#"<span data-html="<b>제1조</b> <a href='/x'>링크</a>">본문</span>"#),
+            "본문"
+        );
+        // NB-3 음성 대조(본문 보존 우선): 짝 없는 > 뒤 본문이 있거나 중첩 요소가 깨진 닫히지 않은 인용은 폴백한다.
+        assert_eq!(
+            html_to_text(r#"<a title="unclosed><b>제1조</b> <a href='/x'>제2조</a>">제3조"#),
+            "제1조 제2조 \">제3조"
+        );
+        assert_eq!(
+            html_to_text(r#"<a title="unclosed>제1조 본문</a><br>">제2조"#),
+            "제1조 본문\n\">제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<a title="<b>제1조</b><p class="/c">제2조</p>"#),
+            "제1조 제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<script data-x="unclosed></script><br>">제2조"#),
+            "\"\u{003e}제2조"
+        );
+    }
+
+    #[test]
+    fn is_script_style_close_tag_matches_exact_name_boundary() {
+        use super::is_script_style_close_tag;
+        // `</style>` 는 inner 가 6바이트(`/style`)라 길이 비교 `>= 7` 에서 빠지던 경계.
+        assert!(is_script_style_close_tag(b"/style"));
+        assert!(is_script_style_close_tag(b"/STYLE"));
+        assert!(is_script_style_close_tag(b"/script"));
+        assert!(is_script_style_close_tag(b"/style x=1"));
+        assert!(is_script_style_close_tag(b"/style/"));
+        assert!(is_script_style_close_tag(b"/style "));
+        // 이름 경계가 다르면 닫힘 태그가 아니다.
+        assert!(!is_script_style_close_tag(b"/stylesheet"));
+        assert!(!is_script_style_close_tag(b"/scriptx"));
+        assert!(!is_script_style_close_tag(b"style"));
+        assert!(!is_script_style_close_tag(b"/b"));
     }
 
     #[test]
