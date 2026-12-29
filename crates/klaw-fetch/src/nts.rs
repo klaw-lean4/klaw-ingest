@@ -46,6 +46,39 @@ impl Default for NtsEndpointConfig {
     }
 }
 
+/// NTS 엔드포인트 URL 경계 검사 (`klaw-fetch`·`klaw-fetch-nts` 공용, #14, #61).
+/// 쿼리·조각·자격 증명이 붙은 주소는 요청 조립을 깨거나 민감 정보를 노출하므로 거부하고,
+/// 평문 `http://` 는 루프백(`localhost`, `127.0.0.0/8`, `::1`) 시험 서버에만 허용한다.
+/// 파싱 실패 오류 메시지에도 원문 URL을 싣지 않아 userinfo(비밀번호 등)가 평문으로 노출되지 않게 한다.
+pub fn validate_nts_endpoint_url(flag: &str, raw: &str) -> Result<String> {
+    let parsed = url::Url::parse(raw)
+        .map_err(|e| anyhow!("{flag} is not a valid URL (raw input omitted): {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(anyhow!("{flag} must not carry credentials (userinfo)"));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(anyhow!("{flag} must not carry a query or fragment"));
+    }
+    match parsed.scheme() {
+        "https" => {}
+        "http" => {
+            let loopback = match parsed.host() {
+                Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+            if !loopback {
+                return Err(anyhow!(
+                    "{flag} http:// is allowed only for loopback test servers; use https"
+                ));
+            }
+        }
+        other => return Err(anyhow!("unsupported {flag} scheme '{other}': use https")),
+    }
+    Ok(raw.to_string())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EvtInfo {
     pub kind_name: String,

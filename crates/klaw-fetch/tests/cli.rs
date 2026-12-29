@@ -724,3 +724,47 @@ fn nts_cli_scrape_and_scrape_cgm_exit_nonzero_on_non_ok_and_zero_on_ok() {
     );
     let _ = handle.join();
 }
+
+
+#[test]
+fn klaw_fetch_cli_enforces_nts_endpoint_url_symmetry_61() {
+    let dir = temp_dir("nts_url_sym_61");
+    let snap = dir.to_string_lossy().into_owned();
+    for ok_url in [
+        "https://taxlaw.nts.go.kr/action.do",
+        "http://127.0.0.1:18080/action.do",
+        "http://[::1]:18080/precInfoP.do",
+        "http://localhost:18080/action.do",
+    ] {
+        for flag in ["--nts-action-url", "--nts-law-prec-url"] {
+            let (code, stdout, stderr) = run(&["--snapshot", &snap, "--dry-run", "--targets", "law", flag, ok_url]);
+            assert_eq!(code, 0, "{stderr}");
+            assert!(stdout.contains("Selected 1 targets"), "{stdout}");
+        }
+    }
+    let pw = format!("https://:cli_pw_only_canary@taxlaw.nts.go.kr/action.do");
+    let mal = format!("https://user:cli_parse_fail_canary@host:99999/action.do");
+    for (bad_url, exp) in [
+        ("http://example.test/action.do", "loopback"),
+        ("http://localhost.evil.test/action.do", "loopback"),
+        ("http://evil-localhost/action.do", "loopback"),
+        ("https://www.law.go.kr/LSW/precInfoP.do?x=1", "query"),
+        ("https://www.law.go.kr/LSW/precInfoP.do#frag", "fragment"),
+        (pw.as_str(), "credentials"),
+        (mal.as_str(), "raw input omitted"),
+    ] {
+        for flag in ["--nts-action-url", "--nts-law-prec-url"] {
+            for extra in [&["--dry-run"][..], &["--oc", "DUMMY"][..]] {
+                let mut args = vec!["--snapshot", &snap, "--targets", "law", flag, bad_url];
+                args.extend_from_slice(extra);
+                let (code, stdout, stderr) = run(&args);
+                assert_ne!(code, 0, "{flag}={bad_url}");
+                assert!(stderr.contains(flag) && stderr.contains(exp), "{stderr}");
+                for c in ["cli_pw_only_canary", "cli_parse_fail_canary", "user:"] {
+                    assert!(!stderr.contains(c) && !stdout.contains(c), "leaked {c}");
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
