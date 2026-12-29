@@ -393,9 +393,13 @@ fn case_spec(kind: &str) -> Option<CaseSpec> {
             no_tags: &["의안번호"],
             date_tags: &["의결일", "의결일자"],
             org_tag: Some("기관명"),
-            secs: &[(&["결정요지"], "결정요지"), (&["주문"], "주문")],
+            secs: &[
+                (&["결정요지"], "결정요지"),
+                (&["주문"], "주문"),
+                (&["이유"], "이유"),
+            ],
             whole: None,
-            skip: &["이유", "별지"],
+            skip: &["별지"],
             extra: &["제목", "민원표시"],
             decc_clean: false,
         }),
@@ -404,9 +408,13 @@ fn case_spec(kind: &str) -> Option<CaseSpec> {
             no_tags: &["안건번호"],
             date_tags: &["의결일자", "의결연월일"],
             org_tag: Some("기관명"),
-            secs: &[(&["결정요지"], "결정요지"), (&["주문"], "주문")],
+            secs: &[
+                (&["결정요지"], "결정요지"),
+                (&["주문"], "주문"),
+                (&["이유"], "이유"),
+            ],
             whole: None,
-            skip: &["이유", "배경", "별지"],
+            skip: &["배경", "별지"],
             extra: &["안건명"],
             decc_clean: false,
         }),
@@ -426,9 +434,9 @@ fn case_spec(kind: &str) -> Option<CaseSpec> {
             no_tags: &["의결번호"],
             date_tags: &["의결일자"],
             org_tag: None,
-            secs: &[(&["주문"], "주문")],
+            secs: &[(&["주문"], "주문"), (&["이유"], "이유")],
             whole: None,
-            skip: &["이유", "당사자주장", "사실조사결과", "평가의견", "분쟁의경과"],
+            skip: &["당사자주장", "사실조사결과", "평가의견", "분쟁의경과"],
             extra: &["사건명", "사건의개요"],
             decc_clean: false,
         }),
@@ -437,9 +445,13 @@ fn case_spec(kind: &str) -> Option<CaseSpec> {
             no_tags: &["사건번호"],
             date_tags: &["의결일자"],
             org_tag: Some("기관명"),
-            secs: &[(&["개요"], "재결요지"), (&["주문"], "주문")],
+            secs: &[
+                (&["개요"], "재결요지"),
+                (&["주문"], "주문"),
+                (&["이유"], "이유"),
+            ],
             whole: None,
-            skip: &["청구취지", "이유"],
+            skip: &["청구취지"],
             extra: &["사건명", "사건의분류"],
             decc_clean: true,
         }),
@@ -459,9 +471,9 @@ fn case_spec(kind: &str) -> Option<CaseSpec> {
             no_tags: &["사건번호", "결정번호"],
             date_tags: &["의결일자", "결정일자"],
             org_tag: None,
-            secs: &[(&["주문", "시정권고사항"], "주문")],
+            secs: &[(&["주문", "시정권고사항"], "주문"), (&["이유"], "이유")],
             whole: None,
-            skip: &["신청취지", "이유", "시정권고이유", "의결문", "결정요지"],
+            skip: &["신청취지", "시정권고이유", "의결문", "결정요지"],
             extra: &["사건명", "시정권고참조법률", "법위반내용"],
             decc_clean: false,
         }),
@@ -470,9 +482,13 @@ fn case_spec(kind: &str) -> Option<CaseSpec> {
             no_tags: &["사건번호"],
             date_tags: &["의결일자"],
             org_tag: None,
-            secs: &[(&["쟁점"], "재결요지"), (&["주문"], "주문")],
+            secs: &[
+                (&["쟁점"], "재결요지"),
+                (&["주문"], "주문"),
+                (&["이유"], "이유"),
+            ],
             whole: None,
-            skip: &["청구취지", "이유"],
+            skip: &["청구취지"],
             extra: &["사건", "사건대분류"],
             decc_clean: true,
         }),
@@ -481,9 +497,9 @@ fn case_spec(kind: &str) -> Option<CaseSpec> {
             no_tags: &["사건번호", "안건번호"],
             date_tags: &["의결일자"],
             org_tag: Some("기관명"),
-            secs: &[(&["주문"], "주문")],
+            secs: &[(&["주문"], "주문"), (&["이유"], "이유")],
             whole: None,
-            skip: &["이유"],
+            skip: &[],
             extra: &["안건명"],
             decc_clean: false,
         }),
@@ -492,9 +508,13 @@ fn case_spec(kind: &str) -> Option<CaseSpec> {
             no_tags: &["사건번호"],
             date_tags: &["의결일자"],
             org_tag: Some("위원회명"),
-            secs: &[(&["판단요지", "결정요지"], "결정요지"), (&["주문", "주문요지"], "주문")],
+            secs: &[
+                (&["판단요지", "결정요지"], "결정요지"),
+                (&["주문", "주문요지"], "주문"),
+                (&["이유"], "이유"),
+            ],
             whole: None,
-            skip: &["이유", "결정례전문", "별지"],
+            skip: &["결정례전문", "별지"],
             extra: &["사건명"],
             decc_clean: false,
         }),
@@ -4401,6 +4421,65 @@ mod tests {
         assert_eq!(old_neg_nl.old_version, Some(false));
         assert!(rx().old_ver.is_match("구 「소송촉진 등에 관한 특례법」 제3조"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_m2_decision_reason_section_remaining_kinds_inv10() {
+        // M2 다음 슬라이스 (ingest#3): prec·detc·expc·decc(#44) 뒤에도 <이유>를
+        // skip 통계로 버리던 결정례 8종의 이유를 sec 19(no_sem·no_sem_paras)로 보존한다.
+        // nhrck <결정례전문>은 주문·이유를 다시 담은 전문이라 중복 방출을 피해 이번
+        // 슬라이스에서는 skip을 유지한다.
+        let dir = std::env::temp_dir().join(format!("klaw_kdocs_m2_decision_reason_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let codes_of = |law: &Law| -> Vec<Int> { law.articles.iter().map(|a| a.code.clone()).collect() };
+        // 이유에만 구법 언급을 둔다: 활성 섹션이 있으면 old_version을 오염시키면 안 된다(INV-05).
+        let reason = "구 「건축법」 제11조와 비교하여도 이 사건 처분은 위법하다.";
+        let cases: [(&str, String, Vec<Int>); 8] = [
+            ("acr", format!("<AcrService><결정문일련번호>3101</결정문일련번호><의안번호>제2025-1호</의안번호><의결일>20250301</의결일><결정요지>행정청은 처분을 취소하여야 한다.</결정요지><주문>처분을 취소할 것을 권고한다.</주문><이유>{reason}</이유><별지>첨부 목록이다.</별지></AcrService>"), vec![Int::Small(3 * SEC), Int::Small(SEC), Int::Small(19 * SEC)]),
+            ("ppc", format!("<PpcService><결정문일련번호>3102</결정문일련번호><안건번호>2025-3102</안건번호><의결일자>20250302</의결일자><결정요지>기관은 정보를 공개하여야 한다.</결정요지><주문>정보를 공개할 것을 권고한다.</주문><이유>{reason}</이유><배경>사건의 배경이다.</배경></PpcService>"), vec![Int::Small(3 * SEC), Int::Small(SEC), Int::Small(19 * SEC)]),
+            ("ecc", format!("<EccService><결정문일련번호>3103</결정문일련번호><의결번호>2025-3103</의결번호><의결일자>20250303</의결일자><주문>신청을 기각한다.</주문><이유>{reason}</이유><당사자주장>신청인의 주장이다.</당사자주장></EccService>"), vec![Int::Small(SEC), Int::Small(19 * SEC)]),
+            ("eiac", format!("<EiacService><결정문일련번호>3104</결정문일련번호><사건번호>2025-3104</사건번호><의결일자>20250304</의결일자><개요>사업자는 보상금을 지급하여야 한다.</개요><주문>보상금을 지급한다.</주문><이유>{reason}</이유><청구취지>보상금 지급을 구한다.</청구취지></EiacService>"), vec![Int::Small(4 * SEC), Int::Small(SEC), Int::Small(19 * SEC)]),
+            ("ftc", format!("<FtcService><결정문일련번호>3105</결정문일련번호><사건번호>2025-3105</사건번호><의결일자>20250305</의결일자><주문>시정명령을 한다.</주문><이유>{reason}</이유><결정요지>요지 문장이다.</결정요지></FtcService>"), vec![Int::Small(SEC), Int::Small(19 * SEC)]),
+            ("iaciac", format!("<IaciacService><결정문일련번호>3106</결정문일련번호><사건번호>2025-3106</사건번호><의결일자>20250306</의결일자><쟁점>사업자는 배상하여야 한다.</쟁점><주문>배상금을 지급한다.</주문><이유>{reason}</이유><청구취지>배상을 구한다.</청구취지></IaciacService>"), vec![Int::Small(4 * SEC), Int::Small(SEC), Int::Small(19 * SEC)]),
+            ("kcc", format!("<KccService><결정문일련번호>3107</결정문일련번호><사건번호>2025-3107</사건번호><의결일자>20250307</의결일자><주문>심의 결과를 통보한다.</주문><이유>{reason}</이유></KccService>"), vec![Int::Small(SEC), Int::Small(19 * SEC)]),
+            ("nhrck", format!("<NhrckService><결정문일련번호>3108</결정문일련번호><사건번호>25진정3108</사건번호><의결일자>20250308</의결일자><판단요지>기관은 재발방지대책을 마련하여야 한다.</판단요지><주문>재발방지대책을 마련할 것을 권고한다.</주문><이유>{reason}</이유><결정례전문>주문과 이유를 모두 담은 전문이다.</결정례전문></NhrckService>"), vec![Int::Small(3 * SEC), Int::Small(SEC), Int::Small(19 * SEC)]),
+        ];
+        for (kind, xml, want) in &cases {
+            let path = dir.join(format!("{kind}_reason.xml"));
+            std::fs::write(&path, xml).unwrap();
+            let law = parse_doc_xml(path.to_str().unwrap(), kind).unwrap().unwrap();
+            assert_eq!(&codes_of(&law), want, "{kind} 이유 sec19 보존");
+            let reason_art = law.articles.last().unwrap();
+            assert!(reason_art.no_sem && reason_art.no_sem_paras, "{kind} 이유 no_sem/no_sem_paras");
+            assert!(reason_art.paras.iter().any(|p| p.text.contains("위법하다.")), "{kind}");
+            assert!(!law.doc_stats.as_ref().unwrap().contains_key("skipped:이유"), "{kind}");
+            assert_eq!(law.old_version, Some(false), "{kind} 이유의 구법 언급 격리(INV-05)");
+        }
+        // 음성 대조 1: skip 유지 태그는 여전히 통계로만 남는다(결정례전문·별지·배경·당사자주장·청구취지·결정요지(ftc)).
+        for (kind, tag) in [("acr", "별지"), ("ppc", "배경"), ("ecc", "당사자주장"), ("eiac", "청구취지"), ("ftc", "결정요지"), ("iaciac", "청구취지"), ("nhrck", "결정례전문")] {
+            let path = dir.join(format!("{kind}_reason.xml"));
+            let law = parse_doc_xml(path.to_str().unwrap(), kind).unwrap().unwrap();
+            assert_eq!(law.doc_stats.as_ref().unwrap().get(&format!("skipped:{tag}")).copied(), Some(1), "{kind} {tag} skip 유지");
+        }
+        // 음성 대조 2: 빈 이유·주문과 동일 텍스트 이유는 sec19를 만들지 않는다.
+        let empty_p = dir.join("kcc_empty_reason.xml");
+        std::fs::write(&empty_p, "<KccService><결정문일련번호>3117</결정문일련번호><사건번호>2025-3117</사건번호><의결일자>20250317</의결일자><주문>심의 결과를 통보한다.</주문><이유>   </이유></KccService>").unwrap();
+        let empty = parse_doc_xml(empty_p.to_str().unwrap(), "kcc").unwrap().unwrap();
+        assert_eq!(codes_of(&empty), vec![Int::Small(SEC)]);
+        let dup_p = dir.join("acr_dup_reason.xml");
+        std::fs::write(&dup_p, "<AcrService><결정문일련번호>3118</결정문일련번호><의안번호>제2025-18호</의안번호><의결일>20250318</의결일><결정요지>행정청은 처분을 취소하여야 한다.</결정요지><주문>처분을 취소할 것을 권고한다.</주문><이유>처분을 취소할 것을 권고한다.</이유></AcrService>").unwrap();
+        let dup = parse_doc_xml(dup_p.to_str().unwrap(), "acr").unwrap().unwrap();
+        assert_eq!(codes_of(&dup), vec![Int::Small(3 * SEC), Int::Small(SEC)]);
+        // 양성 대조: 이유만 있는 문서는 emptyBody가 아니라 sec19로 생존하고,
+        // 활성 섹션이 없으므로 구법 언급이 old_version에 반영되는 기존 폴백을 유지한다.
+        let only_p = dir.join("ecc_reason_only.xml");
+        std::fs::write(&only_p, format!("<EccService><결정문일련번호>3119</결정문일련번호><의결번호>2025-3119</의결번호><의결일자>20250319</의결일자><이유>{reason}</이유></EccService>")).unwrap();
+        let only = parse_doc_xml(only_p.to_str().unwrap(), "ecc").unwrap().unwrap();
+        assert_eq!(codes_of(&only), vec![Int::Small(19 * SEC)]);
+        assert!(!only.doc_stats.as_ref().unwrap().contains_key("emptyBody"));
+        assert_eq!(only.old_version, Some(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
