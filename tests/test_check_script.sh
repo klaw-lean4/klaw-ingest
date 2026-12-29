@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # scripts/check.sh 환경 경계 시험 (#14 후속). 가짜 저장소·가짜 cargo·가짜
-# klaw-xml 로, 개발자 셸에 export 된 인증키(KLAW_OC/LAW_OC)가 check 의
+# klaw-xml 로, 개발자 셸에 export 된 인증키(KLAW_OC/LAW_OC,
+# KLAW_ASSEMBLY_KEY/KLAW_ASSEMBLY_KEY_FILE)가 check 의
 # cargo build/test 를 비롯한 어떤 자식 프로세스에도 닿지 않는지 확인한다.
 # 네트워크·실제 빌드는 쓰지 않는다.
 set -u
@@ -34,20 +35,20 @@ cp "$repo_src/scripts/check.sh" "$work/repo/scripts/check.sh"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$work/repo/scripts/fetch/dummy.sh"
 cat > "$work/repo/tests/test_fetch_wrappers.sh" <<'EOS'
 #!/usr/bin/env bash
-printf 'WRAPPER OC=[%s] LAW=[%s]\n' "${KLAW_OC:-}" "${LAW_OC:-}" >> "$CHECK_LOG"
+printf 'WRAPPER OC=[%s] LAW=[%s] ASM=[%s] ASMFILE=[%s]\n' "${KLAW_OC:-}" "${LAW_OC:-}" "${KLAW_ASSEMBLY_KEY:-}" "${KLAW_ASSEMBLY_KEY_FILE:-}" >> "$CHECK_LOG"
 EOS
 cat > "$work/repo/tests/test_check_script.sh" <<'EOS'
 #!/usr/bin/env bash
-printf 'CHECKTEST OC=[%s] LAW=[%s]\n' "${KLAW_OC:-}" "${LAW_OC:-}" >> "$CHECK_LOG"
+printf 'CHECKTEST OC=[%s] LAW=[%s] ASM=[%s] ASMFILE=[%s]\n' "${KLAW_OC:-}" "${LAW_OC:-}" "${KLAW_ASSEMBLY_KEY:-}" "${KLAW_ASSEMBLY_KEY_FILE:-}" >> "$CHECK_LOG"
 EOS
 # 가짜 cargo: 호출·환경을 기록하고 기대 위치에 가짜 klaw-xml 을 만든다.
 cat > "$work/fakebin/cargo" <<'EOS'
 #!/usr/bin/env bash
-printf 'CARGO %s OC=[%s] LAW=[%s]\n' "$*" "${KLAW_OC:-}" "${LAW_OC:-}" >> "$CHECK_LOG"
+printf 'CARGO %s OC=[%s] LAW=[%s] ASM=[%s] ASMFILE=[%s]\n' "$*" "${KLAW_OC:-}" "${LAW_OC:-}" "${KLAW_ASSEMBLY_KEY:-}" "${KLAW_ASSEMBLY_KEY_FILE:-}" >> "$CHECK_LOG"
 mkdir -p target/debug
 cat > target/debug/klaw-xml <<'EOB'
 #!/usr/bin/env bash
-printf 'XML %s OC=[%s] LAW=[%s]\n' "$*" "${KLAW_OC:-}" "${LAW_OC:-}" >> "$CHECK_LOG"
+printf 'XML %s OC=[%s] LAW=[%s] ASM=[%s] ASMFILE=[%s]\n' "$*" "${KLAW_OC:-}" "${LAW_OC:-}" "${KLAW_ASSEMBLY_KEY:-}" "${KLAW_ASSEMBLY_KEY_FILE:-}" >> "$CHECK_LOG"
 case "${1:-}" in
   emit-ast)
     out=""; prev=""
@@ -78,20 +79,29 @@ case "$out" in *"CHECK OK"*) pass "키 없는 환경 CHECK OK" ;; *) fail "키 �
 # 음성 대조: 셸에 export 된 키가 cargo build/test 등 자식에 닿지 않는다.
 : > "$work/check.log"
 rm -rf "$work/repo/target"
-out="$(run_check KLAW_OC=checkkey LAW_OC=lawkey)"; rc=$?
+out="$(run_check KLAW_OC=checkkey LAW_OC=lawkey KLAW_ASSEMBLY_KEY=assemblykey KLAW_ASSEMBLY_KEY_FILE=assembly-key-file)"; rc=$?
 if [ "$rc" -eq 0 ]; then pass "키 export 환경 check 통과"; else fail "키 export 환경 check 통과 (rc=$rc, out=$out)"; fi
 case "$out" in *"CHECK OK"*) pass "키 export 환경 CHECK OK" ;; *) fail "키 export 환경 CHECK OK (out=$out)" ;; esac
-if grep -q '^CARGO build --locked --workspace OC=\[\] LAW=\[\]$' "$work/check.log"; then
+if grep -q '^CARGO build --locked --workspace OC=\[\] LAW=\[\] ASM=\[\] ASMFILE=\[\]$' "$work/check.log"; then
   pass "cargo build 환경에 인증키 없음"
 else
   fail "cargo build 환경에 인증키 없음 (log=$(cat "$work/check.log"))"
 fi
-if grep -q '^CARGO test --locked --workspace OC=\[\] LAW=\[\]$' "$work/check.log"; then
+if grep -q '^CARGO test --locked --workspace OC=\[\] LAW=\[\] ASM=\[\] ASMFILE=\[\]$' "$work/check.log"; then
   pass "cargo test 환경에 인증키 없음"
 else
   fail "cargo test 환경에 인증키 없음 (log=$(cat "$work/check.log"))"
 fi
-if grep -q 'checkkey\|lawkey' "$work/check.log"; then
+# 공허 통과 방지(INV-03): 자식 시험·스모크 호출이 실제로 실행됐는지 고정한다.
+# check.sh 에서 호출 줄을 지우면 아래 단언이 실패해야 한다.
+for marker in WRAPPER CHECKTEST XML; do
+  if grep -q "^$marker " "$work/check.log"; then
+    pass "check 자식 호출 실행됨: $marker"
+  else
+    fail "check 자식 호출 실행됨: $marker (log=$(cat "$work/check.log"))"
+  fi
+done
+if grep -q 'checkkey\|lawkey\|assemblykey\|assembly-key-file' "$work/check.log"; then
   fail "check 자식 프로세스 어디에도 인증키 없음 (log=$(cat "$work/check.log"))"
 else
   pass "check 자식 프로세스 어디에도 인증키 없음"
