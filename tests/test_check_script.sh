@@ -10,10 +10,12 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_src="$(cd "$here/.." && pwd -P)"
 work="$(mktemp -d)" || { echo "FAIL mktemp 실패" >&2; exit 1; }
 [ -n "$work" ] && [ -d "$work" ] || { echo "FAIL mktemp 가 빈 경로를 냄" >&2; exit 1; }
+sentinel_dir="$(mktemp -d)" || { rm -rf -- "$work"; echo "FAIL sentinel mktemp 실패" >&2; exit 1; }
+[ -n "$sentinel_dir" ] && [ -d "$sentinel_dir" ] && [ "$sentinel_dir" != "$work" ] || { rm -rf -- "$work" "$sentinel_dir"; echo "FAIL sentinel mktemp 가 잘못된 경로를 냄" >&2; exit 1; }
 cleanup_work() {
   local st=$?
-  if ! rm -rf -- "$work"; then
-    echo "FAIL 임시 디렉터리 정리 실패: $work" >&2
+  if ! rm -rf -- "$work" "$sentinel_dir"; then
+    echo "FAIL 임시 디렉터리 정리 실패: $work $sentinel_dir" >&2
     [ "$st" -eq 0 ] && st=1
   fi
   exit "$st"
@@ -33,31 +35,35 @@ fail() { printf 'FAIL - %s\n' "$1" >&2; failures=$((failures + 1)); }
 mkdir -p "$work/repo/scripts/fetch" "$work/repo/tests" "$work/home" "$work/fakebin" "$work/tmp"
 cp "$repo_src/scripts/check.sh" "$work/repo/scripts/check.sh"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$work/repo/scripts/fetch/dummy.sh"
-cat > "$work/repo/tests/test_fetch_wrappers.sh" <<'EOS'
-#!/usr/bin/env bash
-printf 'WRAPPER OC=[%s] LAW=[%s] ASM=[%s] ASMFILE=[%s]\n' "${KLAW_OC:-}" "${LAW_OC:-}" "${KLAW_ASSEMBLY_KEY:-}" "${KLAW_ASSEMBLY_KEY_FILE:-}" >> "$CHECK_LOG"
+printf '#!/usr/bin/env bash\ncheck_log=%q\n' "$work/check.log" > "$work/repo/tests/test_fetch_wrappers.sh"
+cat >> "$work/repo/tests/test_fetch_wrappers.sh" <<'EOS'
+[ -z "${CHECK_LOG+x}" ] || printf 'LEAK CHECK_LOG=[%s]\n' "$CHECK_LOG" >> "$check_log"
+printf 'WRAPPER OC=[%s] LAW=[%s] ASM=[%s] ASMFILE=[%s]\n' "${KLAW_OC:-}" "${LAW_OC:-}" "${KLAW_ASSEMBLY_KEY:-}" "${KLAW_ASSEMBLY_KEY_FILE:-}" >> "$check_log"
 [ "${FAKE_WRAPPER_MODE:-}" = "fail" ] && exit 1
 exit 0
 EOS
-cat > "$work/repo/tests/test_check_script.sh" <<'EOS'
-#!/usr/bin/env bash
-printf 'CHECKTEST OC=[%s] LAW=[%s] ASM=[%s] ASMFILE=[%s]\n' "${KLAW_OC:-}" "${LAW_OC:-}" "${KLAW_ASSEMBLY_KEY:-}" "${KLAW_ASSEMBLY_KEY_FILE:-}" >> "$CHECK_LOG"
+printf '#!/usr/bin/env bash\ncheck_log=%q\n' "$work/check.log" > "$work/repo/tests/test_check_script.sh"
+cat >> "$work/repo/tests/test_check_script.sh" <<'EOS'
+[ -z "${CHECK_LOG+x}" ] || printf 'LEAK CHECK_LOG=[%s]\n' "$CHECK_LOG" >> "$check_log"
+printf 'CHECKTEST OC=[%s] LAW=[%s] ASM=[%s] ASMFILE=[%s]\n' "${KLAW_OC:-}" "${LAW_OC:-}" "${KLAW_ASSEMBLY_KEY:-}" "${KLAW_ASSEMBLY_KEY_FILE:-}" >> "$check_log"
 [ "${FAKE_CHECKTEST_MODE:-}" = "fail" ] && exit 1
 exit 0
 EOS
 # 가짜 cargo: 호출·환경을 기록하고 기대 위치에 가짜 klaw-xml 을 만든다.
-cat > "$work/fakebin/cargo" <<'EOS'
-#!/usr/bin/env bash
-printf 'CARGO %s OC=[%s] LAW=[%s] ASM=[%s] ASMFILE=[%s]\n' "$*" "${KLAW_OC:-}" "${LAW_OC:-}" "${KLAW_ASSEMBLY_KEY:-}" "${KLAW_ASSEMBLY_KEY_FILE:-}" >> "$CHECK_LOG"
+printf '#!/usr/bin/env bash\ncheck_log=%q\n' "$work/check.log" > "$work/fakebin/cargo"
+cat >> "$work/fakebin/cargo" <<'EOS'
+[ -z "${CHECK_LOG+x}" ] || printf 'LEAK CHECK_LOG=[%s]\n' "$CHECK_LOG" >> "$check_log"
+printf 'CARGO %s OC=[%s] LAW=[%s] ASM=[%s] ASMFILE=[%s]\n' "$*" "${KLAW_OC:-}" "${LAW_OC:-}" "${KLAW_ASSEMBLY_KEY:-}" "${KLAW_ASSEMBLY_KEY_FILE:-}" >> "$check_log"
 # 앞 단계 실패 전파 고정용 모드. 이전 정상 실행이 만든 가짜 klaw-xml 이
 # 남아 있으므로, cargo 실패를 || true 로 삼키면 스모크까지 진행해
 # CHECK OK 가 나와 아래 단언이 실패한다.
 [ "${FAKE_CARGO_MODE:-}" = "fail-build" ] && [ "${1:-}" = "build" ] && exit 1
 [ "${FAKE_CARGO_MODE:-}" = "fail-test" ] && [ "${1:-}" = "test" ] && exit 1
 mkdir -p target/debug
-cat > target/debug/klaw-xml <<'EOB'
-#!/usr/bin/env bash
-printf 'XML %s OC=[%s] LAW=[%s] ASM=[%s] ASMFILE=[%s]\n' "$*" "${KLAW_OC:-}" "${LAW_OC:-}" "${KLAW_ASSEMBLY_KEY:-}" "${KLAW_ASSEMBLY_KEY_FILE:-}" >> "$CHECK_LOG"
+printf '#!/usr/bin/env bash\ncheck_log=%q\n' "$check_log" > target/debug/klaw-xml
+cat >> target/debug/klaw-xml <<'EOB'
+[ -z "${CHECK_LOG+x}" ] || printf 'LEAK CHECK_LOG=[%s]\n' "$CHECK_LOG" >> "$check_log"
+printf 'XML %s OC=[%s] LAW=[%s] ASM=[%s] ASMFILE=[%s]\n' "$*" "${KLAW_OC:-}" "${LAW_OC:-}" "${KLAW_ASSEMBLY_KEY:-}" "${KLAW_ASSEMBLY_KEY_FILE:-}" >> "$check_log"
 case "${1:-}" in
   emit-ast)
     # 실패 전파 고정용 모드: FAKE_XML_MODE 로 각 스모크의 실패/수락을
@@ -102,7 +108,7 @@ EOX
   verify-ast)
     if [ "${2:-}" = "-" ]; then
       stdin_joined="$(cat | tr '\n' '|')"
-      printf 'XML-STDIN [%s]\n' "$stdin_joined" >> "$CHECK_LOG"
+      printf 'XML-STDIN [%s]\n' "$stdin_joined" >> "$check_log"
       [ "${FAKE_XML_MODE:-}" = "accept-truncated" ] && exit 0
       # 절단 스트림(첫 줄만)일 때만 실패한다. 빈 입력(head -n 0)이나
       # 전체 파일이 오면 성공으로 답하므로, check 의 오류 분기가
@@ -138,31 +144,42 @@ chmod +x "$work/fakebin/cargo"
 # 분기(그 변수가 있을 때만 최종 rm 실행 등)를 허용한다. sentinel
 # 경로는 가짜 스크립트 안에만 박히고 check 환경에는 나타나지
 # 않는다. 가짜 스크립트를 직접 읽는 의도적 탐지까지 막지는 못한다.
+# 로그 경로도 가짜 스텁 안에 직접 박아 CHECK_LOG 를 check.sh 환경에서
+# 제거하고, sentinel 은 $work 밖 별도 임시 디렉터리에 두어 TMPDIR/HOME
+# 부모 경로에서도 역산되지 않게 한다(#72 NB-3). 가짜 스크립트를 직접
+# 읽는 의도적 탐지까지 막지는 못한다.
 real_mktemp="$(command -v mktemp)"
 real_rm="$(command -v rm)"
-cat > "$work/fakebin/mktemp" <<EOS
-#!/usr/bin/env bash
-if [ -f "$work/fake-mktemp-fail" ]; then
-  printf 'MKTEMP %s =>\n' "\$*" >> "\$CHECK_LOG"
+printf '#!/usr/bin/env bash\ncheck_log=%q\nreal_mktemp=%q\nmktemp_fail_sentinel=%q\n' \
+  "$work/check.log" "$real_mktemp" "$sentinel_dir/fake-mktemp-fail" > "$work/fakebin/mktemp"
+cat >> "$work/fakebin/mktemp" <<'EOS'
+if [ -f "$mktemp_fail_sentinel" ]; then
+  printf 'MKTEMP %s => fail:\n' "$*" >> "$check_log"
   exit 1
 fi
-created="\$("$real_mktemp" "\$@")" || { printf 'MKTEMP %s =>\n' "\$*" >> "\$CHECK_LOG"; exit 1; }
-printf 'MKTEMP %s => %s\n' "\$*" "\$created" >> "\$CHECK_LOG"
-printf '%s\n' "\$created"
+created="$("$real_mktemp" "$@")" || { printf 'MKTEMP %s => fail:\n' "$*" >> "$check_log"; exit 1; }
+if [ -n "$created" ] && [ -d "$created" ] && [ ! -L "$created" ]; then
+  kind="dir"
+else
+  kind="non-dir"
+fi
+printf 'MKTEMP %s => %s:%s\n' "$*" "$kind" "$created" >> "$check_log"
+printf '%s\n' "$created"
 EOS
 chmod +x "$work/fakebin/mktemp"
-cat > "$work/fakebin/rm" <<EOS
-#!/usr/bin/env bash
-printf 'RM %s\n' "\$*" >> "\$CHECK_LOG"
-[ -f "$work/fake-rm-fail" ] && exit 1
-exec "$real_rm" "\$@"
+printf '#!/usr/bin/env bash\ncheck_log=%q\nreal_rm=%q\nrm_fail_sentinel=%q\n' \
+  "$work/check.log" "$real_rm" "$sentinel_dir/fake-rm-fail" > "$work/fakebin/rm"
+cat >> "$work/fakebin/rm" <<'EOS'
+printf 'RM %s\n' "$*" >> "$check_log"
+[ -f "$rm_fail_sentinel" ] && exit 1
+exec "$real_rm" "$@"
 EOS
 chmod +x "$work/fakebin/rm"
 : > "$work/check.log"
 
 run_check() { # 추가 환경변수...
   (cd "$work/repo" && env -i PATH="$work/fakebin:$PATH" HOME="$work/home" \
-    TMPDIR="$work/tmp" CHECK_LOG="$work/check.log" "$@" bash scripts/check.sh 2>&1)
+    TMPDIR="$work/tmp" "$@" bash scripts/check.sh 2>&1)
 }
 
 # 양성 대조: 키가 없는 평소 환경에서는 check 가 그대로 통과한다.
@@ -271,10 +288,13 @@ fi
 # 디렉터리로 바꾸면 호출이 없어 아래 단언이 실패한다. 만든 경로가
 # 스모크 디렉터리와 같아야 하고 dry-run(-u/--dry-run)이면 안 된다:
 # -du 뒤 mkdir -p 나 decoy mktemp 뒤 PID 디렉터리는 여기서 걸린다.
+# real mktemp 반환 직후(check.sh 로 복귀하기 전) 실제로 비심링크 디렉터리가
+# 생성됐는지(dir:<path>) 직접 확인하므로 --dry·-up$TMPDIR 같은 모든
+# dry-run 변형과 일반 파일 생성이 argv 정규식 없이 차단된다(#72 NB-1).
 mktemp_total="$(grep -c '^MKTEMP ' "$work/check.log" || true)"
-mktemp_created="$(sed -n 's/^MKTEMP .* => //p' "$work/check.log")"
-if [ "$mktemp_total" = "1" ] && grep -Eq '^MKTEMP( [^ ]+)* (-[a-zA-Z]*d[a-zA-Z]*|--directory)( [^ ]+)* =>' "$work/check.log" && ! grep -Eq '^MKTEMP( [^ ]+)* (-[a-zA-Z]*u[a-zA-Z]*|--dry-run)( [^ ]+)* =>' "$work/check.log" && [ -n "$mktemp_created" ] && [ "$mktemp_created" = "$smoke_dir2" ]; then
-  pass "스모크 임시 디렉터리를 mktemp -d 로 만듦 (생성 경로 일치·dry-run 아님)"
+mktemp_created="$(sed -n 's/^MKTEMP .* => dir://p' "$work/check.log")"
+if [ "$mktemp_total" = "1" ] && [ -n "$mktemp_created" ] && [ "$mktemp_created" = "$smoke_dir2" ]; then
+  pass "스모크 임시 디렉터리를 mktemp -d 로 만듦 (실제 디렉터리 생성·경로 일치·dry-run 아님)"
 else
   fail "스모크 임시 디렉터리를 mktemp -d 로 만듦 (count=$mktemp_total, created=$mktemp_created, dir=$smoke_dir2, log=$(cat "$work/check.log"))"
 fi
@@ -296,18 +316,23 @@ if grep -q 'checkkey\|lawkey\|assemblykey\|assembly-key-file' "$work/check.log";
 else
   pass "check 자식 프로세스 어디에도 인증키 없음"
 fi
+if grep -q '^LEAK ' "$work/check.log"; then
+  fail "check 자식 환경에 하네스 CHECK_LOG 미노출 (log=$(cat "$work/check.log"))"
+else
+  pass "check 자식 환경에 하네스 CHECK_LOG 미노출"
+fi
 
-# mktemp 실패를 고정 fallback 디렉터리로 삼키면 안 된다. 실패를 강제하면
-# check 가 스모크 전에 실패해야 한다.
+# mktemp 실패를 고정 fallback 디렉터리로 삼키면 안 되고, mktemp 성공 전에
+# 이른 EXIT trap 이 등록돼 빈 경로 rm 이 실행돼서도 안 된다(#72 NB-2).
 : > "$work/check.log"
-: > "$work/fake-mktemp-fail"
+: > "$sentinel_dir/fake-mktemp-fail"
 out="$(run_check)"; rc=$?
-rm -f "$work/fake-mktemp-fail"
+rm -f "$sentinel_dir/fake-mktemp-fail"
 case "$out" in
   *"CHECK OK"*) fail "mktemp 실패 전파 (rc=$rc, out=$out)" ;;
   *)
-    if [ "$rc" -ne 0 ] && grep -Eq '^MKTEMP( [^ ]+)* (-[a-zA-Z]*d[a-zA-Z]*|--directory)( [^ ]+)* =>' "$work/check.log" && ! grep -Eq '^MKTEMP( [^ ]+)* (-[a-zA-Z]*u[a-zA-Z]*|--dry-run)( [^ ]+)* =>' "$work/check.log" && ! grep -q '^XML ' "$work/check.log"; then
-      pass "mktemp 실패 전파 (고정 fallback 없음)"
+    if [ "$rc" -ne 0 ] && [ "$(grep -c '^MKTEMP ' "$work/check.log" || true)" = "1" ] && grep -Eq '^MKTEMP( [^ ]+)* (-[a-zA-Z]*d[a-zA-Z]*|--di[a-zA-Z]*)( [^ ]+)* => fail:$' "$work/check.log" && ! grep -Eq '^MKTEMP( [^ ]+)* (-[a-zA-Z]*u[^ ]*|--dr[^ ]*)( [^ ]+)* =>' "$work/check.log" && ! grep -q '^XML ' "$work/check.log" && ! grep -q '^RM ' "$work/check.log"; then
+      pass "mktemp 실패 전파 (고정 fallback·이른 trap rm 없음)"
     else
       fail "mktemp 실패 전파 (rc=$rc, out=$out, log=$(cat "$work/check.log"))"
     fi
@@ -317,23 +342,24 @@ esac
 # 경로의 최종 rm 이 set -e 로 check 를 실패시켜야 한다. 최종 rm 이
 # 죽은 코드이고 trap 만 정리하면 trap 의 rm 실패는 종료 코드를 바꾸지
 # 않아 CHECK OK 가 나와 아래 단언이 실패한다. rm -rf -- 나 들여쓰기
-# 같은 동등 변형은 가짜 rm 을 그대로 거치므로 통과한다. 스모크가
-# 실제로 돈 뒤의 실패여야 한다: 이른 rm 에서 죽으면 XML 이 없어
-# 아래 단언이 실패한다.
+# 같은 동등 변형은 가짜 rm 을 그대로 거치므로 통과한다. 스모크 3건이
+# 모두 돈 뒤 실제 스모크 디렉터리를 대상으로 rm 이 실패해 그 디렉터리가
+# 그대로 남아 있어야 한다(앞선 find -delete 우회 차단, #72 NB-2).
 : > "$work/check.log"
-: > "$work/fake-rm-fail"
+: > "$sentinel_dir/fake-rm-fail"
 out="$(run_check)"; rc=$?
-rm -f "$work/fake-rm-fail"
+rm -f "$sentinel_dir/fake-rm-fail"
 rm_fail_dir="$(sed -n 's/^XML emit-ast --out \([^ ]*\)\/ast\.jsonl .*/\1/p' "$work/check.log")"
+rm_fail_xml_total="$(grep -c '^XML ' "$work/check.log" || true)"
 rm_fail_rm_line="$(grep -n '^RM ' "$work/check.log" | head -n 1 | cut -d: -f1)"
 rm_fail_last_xml_line="$(grep -n '^XML ' "$work/check.log" | tail -n 1 | cut -d: -f1)"
 case "$out" in
   *"CHECK OK"*) fail "최종 rm -rf 실패 전파 (rc=$rc, out=$out)" ;;
   *)
-    if [ "$rc" -ne 0 ] && grep -q '^XML emit-ast ' "$work/check.log" && grep -q '^RM -rf ' "$work/check.log" && [ -n "$rm_fail_rm_line" ] && [ -n "$rm_fail_last_xml_line" ] && [ "$rm_fail_rm_line" -gt "$rm_fail_last_xml_line" ]; then
+    if [ "$rc" -ne 0 ] && [ "$rm_fail_xml_total" = "3" ] && [ -n "$rm_fail_dir" ] && [ -d "$rm_fail_dir" ] && { grep -Fqx "RM -rf $rm_fail_dir" "$work/check.log" || grep -Fqx "RM -rf -- $rm_fail_dir" "$work/check.log"; } && [ -n "$rm_fail_rm_line" ] && [ -n "$rm_fail_last_xml_line" ] && [ "$rm_fail_rm_line" -gt "$rm_fail_last_xml_line" ]; then
       pass "최종 rm -rf 실패 전파"
     else
-      fail "최종 rm -rf 실패 전파 (rc=$rc, out=$out, log=$(cat "$work/check.log"))"
+      fail "최종 rm -rf 실패 전파 (rc=$rc, xml_count=$rm_fail_xml_total, dir=$rm_fail_dir, out=$out, log=$(cat "$work/check.log"))"
     fi
     ;;
 esac
