@@ -351,38 +351,109 @@ fn unescape_html_entities(s: &str) -> String {
     amp.replace_all(&out, "&").into_owned()
 }
 
-/// `at` 의 `<` 에서 시작하는 태그의 닫는 `>` 위치. `=` 뒤 인용 속성값
-/// 안의 `>` 는 태그 끝이 아니고, 인용 없는 값의 아포스트로피
-/// (`title=don't`)는 인용 시작으로 보지 않는다. 인용이 닫히지 않으면
-/// `None` 이며, 호출자는 첫 `>` 로 폴백해 본문을 잃지 않는다.
+/// `at` 의 `<` 에서 시작하는 태그의 닫는 `>` 위치. 속성 이름·`=`·인용
+/// 속성값을 상태로 구분하므로 인용값 안의 `>` 는 태그 끝이 아니고,
+/// 인용 없는 값 안의 `="` 나 아포스트로피(`title=don't`)는 인용 시작으로
+/// 보지 않는다. 닫히지 않은 인용이 뒤쪽 본문·태그의 인용과 짝지어 본문을
+/// 삼키지 않도록, 인용 구간 안에 `>` 뒤 태그 시작(`<`+영문자·`/`·`!`)이
+/// 오거나 닫는 인용 뒤에 태그 밖 `<` 가 오면 `None` 을 돌려 호출자가
+/// 첫 `>` 로 폴백하게 한다.
 fn tag_end(bytes: &[u8], at: usize) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    let mut prev_non_ws = b'<';
     let mut i = at + 1;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            Some(q) => {
-                if b == q {
-                    quote = None;
-                    prev_non_ws = b;
+    if bytes.get(i) == Some(&b'/') {
+        i += 1;
+    }
+    // 태그 이름.
+    while bytes
+        .get(i)
+        .is_some_and(|b| !b.is_ascii_whitespace() && *b != b'/' && *b != b'>')
+    {
+        i += 1;
+    }
+    loop {
+        while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+            i += 1;
+        }
+        match bytes.get(i) {
+            None => return None,
+            Some(b'>') => return Some(i),
+            Some(b'/') => {
+                i += 1;
+                continue;
+            }
+            // 태그 밖 `<` 는 닫히지 않은 인용이 본문을 삼킨 신호다.
+            Some(b'<') => return None,
+            _ => {}
+        }
+        // 속성 이름.
+        while bytes.get(i).is_some_and(|b| {
+            !b.is_ascii_whitespace() && !matches!(b, b'=' | b'/' | b'>' | b'<')
+        }) {
+            i += 1;
+        }
+        while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            continue; // 값 없는 속성.
+        }
+        i += 1;
+        while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+            i += 1;
+        }
+        match bytes.get(i) {
+            Some(&q @ (b'"' | b'\'')) => {
+                i += 1;
+                let mut seen_gt = false;
+                let mut lt_after_gt: Option<usize> = None;
+                loop {
+                    let &b = bytes.get(i)?;
+                    if b == q {
+                        // 닫는 인용 뒤는 공백·`/`·`>`·문서 끝이어야 한다.
+                        // 아니면 본문 속 인용 부호로 보고 계속 찾는다.
+                        let after_ok = bytes.get(i + 1).is_none_or(|n| {
+                            n.is_ascii_whitespace() || *n == b'/' || *n == b'>'
+                        });
+                        if after_ok {
+                            // `>` 뒤 태그 시작이 있고 그 뒤에 또 다른 태그나
+                            // 속성 `=` 가 이어지면, 닫히지 않은 인용이 뒤쪽
+                            // 태그의 인용과 짝지은 것으로 보고 폴백한다.
+                            // `data-x="a > </script>"` 처럼 태그 리터럴 하나로
+                            // 끝나는 정상 인용값은 그대로 인정한다.
+                            if let Some(lt) = lt_after_gt {
+                                let seg = &bytes[lt..i];
+                                if seg[1..].contains(&b'<') || seg.contains(&b'=') {
+                                    return None;
+                                }
+                            }
+                            i += 1;
+                            break;
+                        }
+                    } else if b == b'>' {
+                        seen_gt = true;
+                    } else if b == b'<'
+                        && seen_gt
+                        && lt_after_gt.is_none()
+                        && bytes.get(i + 1).is_some_and(|n| {
+                            n.is_ascii_alphabetic() || *n == b'/' || *n == b'!'
+                        })
+                    {
+                        lt_after_gt = Some(i);
+                    }
+                    i += 1;
                 }
             }
-            None => {
-                if b == b'>' {
-                    return Some(i);
-                }
-                if (b == b'"' || b == b'\'') && prev_non_ws == b'=' {
-                    quote = Some(b);
-                }
-                if !b.is_ascii_whitespace() {
-                    prev_non_ws = b;
+            _ => {
+                // 인용 없는 값: 공백·`>` 전까지가 값이고 인용 부호는 리터럴이다.
+                while bytes
+                    .get(i)
+                    .is_some_and(|b| !b.is_ascii_whitespace() && *b != b'>')
+                {
+                    i += 1;
                 }
             }
         }
-        i += 1;
     }
-    None
 }
 
 /// 인용 인식 태그 끝. 인용이 닫히지 않은 태그는 첫 `>` 에서 끝난 것으로 본다.
@@ -1553,6 +1624,39 @@ mod tests {
         assert_eq!(html_to_text("<a title=don't>본문</a>"), "본문");
         // 인용이 닫히지 않은 태그도 본문을 잃지 않는다.
         assert_eq!(html_to_text(r#"<a title="<?>본문"#), "본문");
+        // 닫히지 않은 인용이 뒤쪽 태그·본문의 인용과 짝지어 본문을
+        // 삼키지 않는다 (리뷰 BLK-1).
+        assert_eq!(
+            html_to_text(r#"<a title="unclosed>제1조 본문</a><p class="c">제2조</p>"#),
+            "제1조 본문 제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<a title="unclosed>제1조 "정의" 이 법에서</a>"#),
+            "제1조 \"정의\" 이 법에서"
+        );
+        assert_eq!(
+            html_to_text(
+                r#"<style data-x="unclosed>.a{}</style>제1조 본문<p class="c">제2조</p>"#
+            ),
+            "제1조 본문 제2조"
+        );
+        // 인용 없는 URL 값 안의 =" 도 인용 시작으로 보지 않는다 (리뷰 BLK-1).
+        assert_eq!(
+            html_to_text(
+                r#"<a href=https://example.com?q="test>제1조 본문</a><p class="c">제2조</p>"#
+            ),
+            "제1조 본문 제2조"
+        );
+        // 뒤에 다른 작은따옴표가 있어도 don't 의 아포스트로피는 리터럴이다.
+        assert_eq!(
+            html_to_text("<a title=don't>제1조</a><a title='x'>제2조</a>"),
+            "제1조 제2조"
+        );
+        // script 속성값 안의 > 뒤 </script> 리터럴이 본문을 조기 종료하지 않는다.
+        assert_eq!(
+            html_to_text(r#"<script data-x="a > </script>">code</script>본문"#),
+            "본문"
+        );
     }
 
     #[test]
