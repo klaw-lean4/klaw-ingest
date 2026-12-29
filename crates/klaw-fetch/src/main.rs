@@ -101,11 +101,11 @@ struct Cli {
     #[arg(long)]
     nts_staging: Option<PathBuf>,
 
-    /// taxlaw.nts.go.kr action.do URL
+    /// taxlaw.nts.go.kr action.do URL (http:// 는 루프백 시험 서버에만 허용)
     #[arg(long, default_value = nts::DEFAULT_ACTION_URL)]
     nts_action_url: String,
 
-    /// law.go.kr precInfoP.do URL for prec -> ntstDcmId redirect lookup
+    /// law.go.kr precInfoP.do URL for prec -> ntstDcmId redirect lookup (http:// 는 루프백만 허용)
     #[arg(long, default_value = nts::DEFAULT_LAW_PREC_URL)]
     nts_law_prec_url: String,
 }
@@ -292,6 +292,8 @@ fn validate_args(cli: &Cli) -> Result<()> {
         }
     }
     validate_base_url(&cli.base_url)?;
+    nts::validate_nts_endpoint_url("--nts-action-url", &cli.nts_action_url)?;
+    nts::validate_nts_endpoint_url("--nts-law-prec-url", &cli.nts_law_prec_url)?;
     Ok(())
 }
 
@@ -383,8 +385,8 @@ async fn main() -> Result<()> {
         nts_limit: cli.nts_limit,
         nts_staging: cli.nts_staging.clone(),
         nts_endpoints: nts::NtsEndpointConfig {
-            action_url: cli.nts_action_url.clone(),
-            law_prec_url: cli.nts_law_prec_url.clone(),
+            action_url: nts::validate_nts_endpoint_url("--nts-action-url", &cli.nts_action_url)?,
+            law_prec_url: nts::validate_nts_endpoint_url("--nts-law-prec-url", &cli.nts_law_prec_url)?,
         },
     };
 
@@ -691,5 +693,50 @@ mod tests {
             "law"
         );
         assert!(resolve_oc(None, None, None, None).is_err());
+    }
+
+    #[test]
+    fn validate_args_enforces_nts_endpoint_url_symmetry_61() {
+        let snap = std::env::temp_dir().join("klaw_61_cli_snap").to_string_lossy().into_owned();
+        for ok_url in [
+            nts::DEFAULT_ACTION_URL,
+            nts::DEFAULT_LAW_PREC_URL,
+            "http://127.0.0.1:18080/action.do",
+            "http://127.255.0.1:18080/action.do",
+            "http://[::1]:18080/precInfoP.do",
+            "http://localhost:18080/action.do",
+        ] {
+            for flag in ["--nts-action-url", "--nts-law-prec-url"] {
+                let cli = cli_from(&["klaw-fetch", "--snapshot", &snap, flag, ok_url]);
+                assert!(validate_args(&cli).is_ok(), "{flag}={ok_url}");
+            }
+        }
+        let c1 = format!("https://user:secret_pw@taxlaw.nts.go.kr/action.do");
+        let c2 = format!("https://user@taxlaw.nts.go.kr/action.do");
+        let c3 = format!("https://:only_pass_token@taxlaw.nts.go.kr/action.do");
+        let m1 = format!("https://user:leak_canary_alpha@host:99999/action.do");
+        let m2 = format!("https://:leak_canary_beta@host:99999/action.do");
+        let m3 = format!("http://admin:leak_canary_gamma@[::1:bad/action.do");
+        for bad_url in [
+            "http://example.test/action.do",
+            "http://localhost.evil.test/action.do",
+            "http://evil-localhost/action.do",
+            "http://127.0.0.1.evil.test/action.do",
+            "https://taxlaw.nts.go.kr/action.do?x=1",
+            "https://taxlaw.nts.go.kr/action.do?",
+            "https://taxlaw.nts.go.kr/action.do#frag",
+            c1.as_str(), c2.as_str(), c3.as_str(),
+            "ftp://taxlaw.nts.go.kr/action.do", "not a url", "",
+            m1.as_str(), m2.as_str(), m3.as_str(),
+        ] {
+            for flag in ["--nts-action-url", "--nts-law-prec-url"] {
+                let cli = cli_from(&["klaw-fetch", "--snapshot", &snap, flag, bad_url]);
+                let err = validate_args(&cli).expect_err(bad_url).to_string();
+                assert!(err.contains(flag), "{err}");
+                for c in ["secret_pw", "only_pass_token", "leak_canary_alpha", "leak_canary_beta", "leak_canary_gamma", "admin:", "user:"] {
+                    assert!(!err.contains(c), "leaked {c}: {err}");
+                }
+            }
+        }
     }
 }
