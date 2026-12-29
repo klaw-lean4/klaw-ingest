@@ -332,7 +332,8 @@ fn unescape_html_entities(s: &str) -> String {
                 .parse::<u32>()
                 .ok()
                 .and_then(char::from_u32)
-                .map(|c| c.to_string())
+                // 숫자 참조 탭(&#9;)은 셀 경계 탭으로 둔갑하지 않게 공백으로 접는다.
+                .map(|c| if c == '\t' { " ".to_string() } else { c.to_string() })
                 .unwrap_or_else(|| caps[0].to_string())
         })
         .into_owned();
@@ -342,7 +343,7 @@ fn unescape_html_entities(s: &str) -> String {
             u32::from_str_radix(&caps[1], 16)
                 .ok()
                 .and_then(char::from_u32)
-                .map(|c| c.to_string())
+                .map(|c| if c == '\t' { " ".to_string() } else { c.to_string() })
                 .unwrap_or_else(|| caps[0].to_string())
         })
         .into_owned();
@@ -391,10 +392,23 @@ fn strip_script_style(html: &str) -> String {
         };
         let body_start = at + open_rel + 1;
         let close_needle = format!("</{name}");
-        let Some(close_rel) = lower[body_start..].find(&close_needle) else {
-            return out;
+        // `</scriptx>` 처럼 이름이 확장된 닫힘은 짝이 아니므로 건너뛰고 계속 찾는다.
+        let mut search_from = body_start;
+        let close_at = loop {
+            let Some(close_rel) = lower[search_from..].find(&close_needle) else {
+                return out;
+            };
+            let at = search_from + close_rel;
+            let after = at + close_needle.len();
+            if bytes
+                .get(after)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+            {
+                search_from = after;
+                continue;
+            }
+            break at;
         };
-        let close_at = body_start + close_rel;
         let Some(close_end_rel) = lower[close_at..].find('>') else {
             return out;
         };
@@ -425,11 +439,12 @@ pub fn html_to_text(html: &str) -> String {
     });
     let rx_ws = RX_WS.get_or_init(|| Regex::new(r"[ \u{00a0}]+").unwrap());
 
-    let s = strip_script_style(html);
+    // 주석·PI 를 먼저 걷어, 주석 안의 <script> 토큰이 문서 뒤쪽을 자르지 않게 한다.
+    let s = rx_comment.replace_all(html, " ");
+    let s = rx_pi.replace_all(&s, " ");
+    let s = strip_script_style(&s);
     // 원본 탭은 셀 경계와 섞이지 않게 공백으로 접는다.
     let s = s.replace('\t', " ");
-    let s = rx_comment.replace_all(&s, " ");
-    let s = rx_pi.replace_all(&s, " ");
     let s = rx_br.replace_all(&s, "\n");
     let s = rx_cell.replace_all(&s, "\t");
     let s = rx_block.replace_all(&s, "\n");
@@ -1348,6 +1363,12 @@ mod tests {
         );
         // 음성: 이중 이스케이프는 한 번만 풀고, 모르는 엔티티는 그대로 둔다.
         assert_eq!(html_to_text("<p>&amp;LT; &unknown;</p>"), "&LT; &unknown;");
+        // 숫자 참조 탭은 셀 경계로 둔갑하지 않는다 (리뷰 BLK-1).
+        assert_eq!(html_to_text("<p>a&#9;b&#x9;c</p>"), "a b c");
+        assert_eq!(
+            html_to_text("<table><tr><td>a&#9;b</td><td>c</td></tr></table>"),
+            "a b\tc"
+        );
     }
 
     #[test]
@@ -1367,6 +1388,12 @@ mod tests {
         );
         // <scriptx> 는 script 가 아니므로 본문이 남는다.
         assert_eq!(html_to_text("<scriptx>본문</scriptx>"), "본문");
+        // 이름 확장 닫힘 </scriptx> 도 짝이 아니므로 본문이 새지 않는다 (리뷰 NB-1).
+        assert_eq!(html_to_text("<script>a</scriptx>누출</script>뒤"), "뒤");
+        assert_eq!(html_to_text("<style>a</stylex>누출</style>뒤"), "뒤");
+        // 주석 안의 script 토큰은 문서 뒤쪽을 자르지 않는다 (리뷰 NB-2).
+        assert_eq!(html_to_text("<!-- <script> -->본문"), "본문");
+        assert_eq!(html_to_text("앞<!-- <style> -->본문"), "앞 본문");
     }
 
     #[test]
