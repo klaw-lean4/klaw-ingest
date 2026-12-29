@@ -302,16 +302,29 @@ pub fn normalize_yyyymmdd(raw: &str) -> String {
 }
 
 fn unescape_html_entities(s: &str) -> String {
+    static NAMED: OnceLock<Regex> = OnceLock::new();
+    static AMP: OnceLock<Regex> = OnceLock::new();
     static NUM_DEC: OnceLock<Regex> = OnceLock::new();
     static NUM_HEX: OnceLock<Regex> = OnceLock::new();
-    let mut out = s
-        .replace("&nbsp;", "\u{00a0}")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&middot;", "·");
+    // 이름 엔티티는 대소문자를 가리지 않는다 (`&AMP;`·`&LT;` 포함, #14).
+    // `&amp;` 는 마지막에 풀어 `&amp;lt;` 가 `<` 로 이중 해제되지 않게 한다.
+    let named = NAMED.get_or_init(|| {
+        Regex::new(r"(?i)&(nbsp|lt|gt|quot|apos|middot);").unwrap()
+    });
+    let mut out = named
+        .replace_all(s, |caps: &regex::Captures| {
+            match caps[1].to_ascii_lowercase().as_str() {
+                "nbsp" => "\u{00a0}",
+                "lt" => "<",
+                "gt" => ">",
+                "quot" => "\"",
+                "apos" => "'",
+                _ => "·",
+            }
+            .to_string()
+        })
+        .into_owned()
+        .replace("&#39;", "'");
     let dec = NUM_DEC.get_or_init(|| Regex::new(r"&#(\d+);").unwrap());
     out = dec
         .replace_all(&out, |caps: &regex::Captures| {
@@ -319,7 +332,8 @@ fn unescape_html_entities(s: &str) -> String {
                 .parse::<u32>()
                 .ok()
                 .and_then(char::from_u32)
-                .map(|c| c.to_string())
+                // 숫자 참조 탭(&#9;)은 셀 경계 탭으로 둔갑하지 않게 공백으로 접는다.
+                .map(|c| if c == '\t' { " ".to_string() } else { c.to_string() })
                 .unwrap_or_else(|| caps[0].to_string())
         })
         .into_owned();
@@ -329,44 +343,144 @@ fn unescape_html_entities(s: &str) -> String {
             u32::from_str_radix(&caps[1], 16)
                 .ok()
                 .and_then(char::from_u32)
-                .map(|c| c.to_string())
+                .map(|c| if c == '\t' { " ".to_string() } else { c.to_string() })
                 .unwrap_or_else(|| caps[0].to_string())
         })
         .into_owned();
-    out.replace("&amp;", "&")
+    let amp = AMP.get_or_init(|| Regex::new(r"(?i)&amp;").unwrap());
+    amp.replace_all(&out, "&").into_owned()
+}
+
+/// 주석·PI·`<script>`·`<style>` 을 좌→우 단일 패스로 제거한다 (#14).
+/// 주석 안의 `<script>` 토큰과 script 안의 `<!--` 토큰이 서로를 삼키지 않도록
+/// 먼저 만난 구간을 통째로 건너뛴다. script/style 닫힘이 없으면 문서 끝까지가
+/// 본문이고, 짝이 틀린 닫힘(`</style>`, `</scriptx>`, `</script.foo>`)은
+/// 본문을 끝내지 않는다.
+fn strip_script_style(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    // 태그 이름 경계: 이름 뒤는 공백·`/`·`>`·문서 끝만 허용한다.
+    let name_boundary = |after: usize| {
+        bytes
+            .get(after)
+            .is_none_or(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
+    };
+    let mut out = String::with_capacity(html.len());
+    let mut pos = 0usize;
+    loop {
+        // 다음 구간 후보: 주석, PI, script, style 중 가장 먼저 오는 것.
+        let mut found: Option<(usize, &'static str)> = None;
+        for (needle, kind) in [
+            ("<!--", "comment"),
+            ("<?", "pi"),
+            ("<script", "script"),
+            ("<style", "style"),
+        ] {
+            let mut from = pos;
+            while let Some(rel) = lower[from..].find(needle) {
+                let at = from + rel;
+                if (kind == "script" || kind == "style")
+                    && !name_boundary(at + needle.len())
+                {
+                    from = at + needle.len();
+                    continue;
+                }
+                if found.is_none_or(|(best, _)| at < best) {
+                    found = Some((at, kind));
+                }
+                break;
+            }
+        }
+        let Some((at, kind)) = found else {
+            out.push_str(&html[pos..]);
+            return out;
+        };
+        out.push_str(&html[pos..at]);
+        out.push(' ');
+        match kind {
+            "comment" => {
+                let Some(rel) = lower[at + 4..].find("-->") else {
+                    return out;
+                };
+                pos = at + 4 + rel + 3;
+            }
+            "pi" => {
+                let Some(rel) = lower[at + 2..].find("?>") else {
+                    return out;
+                };
+                pos = at + 2 + rel + 2;
+            }
+            name => {
+                let Some(open_rel) = lower[at..].find('>') else {
+                    return out;
+                };
+                let body_start = at + open_rel + 1;
+                let close_needle = format!("</{name}");
+                let mut search_from = body_start;
+                let close_at = loop {
+                    let Some(close_rel) = lower[search_from..].find(&close_needle) else {
+                        return out;
+                    };
+                    let cand = search_from + close_rel;
+                    if !name_boundary(cand + close_needle.len()) {
+                        search_from = cand + close_needle.len();
+                        continue;
+                    }
+                    break cand;
+                };
+                let Some(close_end_rel) = lower[close_at..].find('>') else {
+                    return out;
+                };
+                pos = close_at + close_end_rel + 1;
+            }
+        }
+    }
 }
 
 pub fn html_to_text(html: &str) -> String {
-    static RX_SCRIPT: OnceLock<Regex> = OnceLock::new();
-    static RX_COMMENT: OnceLock<Regex> = OnceLock::new();
-    static RX_PI: OnceLock<Regex> = OnceLock::new();
     static RX_BR: OnceLock<Regex> = OnceLock::new();
+    static RX_CELL: OnceLock<Regex> = OnceLock::new();
     static RX_BLOCK: OnceLock<Regex> = OnceLock::new();
     static RX_TAG: OnceLock<Regex> = OnceLock::new();
     static RX_WS: OnceLock<Regex> = OnceLock::new();
 
-    let rx_script = RX_SCRIPT
-        .get_or_init(|| Regex::new(r"(?is)<(script|style)[^>]*>.*?</(script|style)>").unwrap());
-    let rx_comment = RX_COMMENT.get_or_init(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
-    let rx_pi = RX_PI.get_or_init(|| Regex::new(r"<\?[^?]*\?>").unwrap());
-    let rx_br = RX_BR.get_or_init(|| Regex::new(r"(?i)<br\s*/?>").unwrap());
-    let rx_block = RX_BLOCK.get_or_init(|| Regex::new(r"(?i)</(p|div|tr|li|h\d)>").unwrap());
+    // 속성이 붙은 `<br class=...>` 도 줄바꿈이다 (#14). `<brx>` 는 아니다.
+    let rx_br = RX_BR.get_or_init(|| Regex::new(r"(?i)<br(?:\s[^>]*)?/?>").unwrap());
+    // 표 셀 경계는 탭으로 남긴다. 빈 셀도 열 위치를 지키도록 탭이 연속될 수 있다.
+    let rx_cell = RX_CELL.get_or_init(|| Regex::new(r"(?i)</t[dh]\s*>").unwrap());
+    let rx_block =
+        RX_BLOCK.get_or_init(|| Regex::new(r"(?i)</(p|div|tr|li|h\d)\s*>").unwrap());
     // ASCII 영문자·! 로 시작하는 HTML 태그만 제거하고 <주문>, <별표 1> 같은 한글 꺾쇠 표기는 보존한다.
     let rx_tag = RX_TAG.get_or_init(|| {
-        Regex::new(r"</?[A-Za-z!][A-Za-z0-9:_-]*(?:\s[^>]*)?/?>").unwrap()
+        Regex::new(r"</?[A-Za-z!][A-Za-z0-9:._-]*(?:\s[^>]*)?/?>").unwrap()
     });
-    let rx_ws = RX_WS.get_or_init(|| Regex::new(r"[ \t\u{00a0}]+").unwrap());
+    let rx_ws = RX_WS.get_or_init(|| Regex::new(r"[ \u{00a0}]+").unwrap());
 
-    let s = rx_script.replace_all(html, " ");
-    let s = rx_comment.replace_all(&s, " ");
-    let s = rx_pi.replace_all(&s, " ");
+    // 주석·PI·script/style 은 단일 패스로 걷어 서로의 토큰을 삼키지 않게 한다.
+    let s = strip_script_style(html);
+    // 원본 탭은 셀 경계와 섞이지 않게 공백으로 접는다.
+    let s = s.replace('\t', " ");
     let s = rx_br.replace_all(&s, "\n");
+    let s = rx_cell.replace_all(&s, "\t");
     let s = rx_block.replace_all(&s, "\n");
     let s = rx_tag.replace_all(&s, " ");
     let s = unescape_html_entities(&s);
     s.split('\n')
-        .map(|ln| rx_ws.replace_all(ln, " ").trim().to_string())
-        .filter(|ln| !ln.is_empty())
+        .map(|ln| {
+            let mut line = rx_ws
+                .replace_all(ln, " ")
+                .split('\t')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join("\t");
+            // 마지막 셀의 닫힘 태그가 남긴 탭 하나만 걷는다. 마지막 셀이
+            // 비어 있으면 탭이 하나 더 남아 빈 열이 보존된다.
+            if line.ends_with('\t') {
+                line.pop();
+            }
+            line
+        })
+        .filter(|ln| !ln.trim_matches(['\t', ' ']).is_empty())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1238,6 +1352,86 @@ mod tests {
     fn html_to_text_strips_tags_and_entities() {
         let html = "<style>.a{color:red}</style><p>제1조 &amp; 제2조<br/>판결&nbsp;요지</p><div>&#65;&#x42;</div>";
         assert_eq!(html_to_text(html), "제1조 & 제2조\n판결 요지\nAB");
+    }
+
+    #[test]
+    fn html_to_text_keeps_br_attrs_and_table_cell_boundaries() {
+        // 양성: 속성 붙은 <br> 은 줄바꿈, 셀 경계는 탭, 빈 셀은 열 위치를 지킨다 (#14).
+        let html = "<p>첫줄<br class=\"x\">둘째줄<BR/>셋째줄</p>\
+            <table><tr><td>가 나</td><td></td><th>다</th></tr>\
+            <tr><td></td><td>2</td><td>3</td></tr>\
+            <tr><td>7</td><td></td></tr></table>";
+        assert_eq!(
+            html_to_text(html),
+            "첫줄\n둘째줄\n셋째줄\n가 나\t\t다\n\t2\t3\n7\t"
+        );
+        // 음성: <brx> 는 줄바꿈이 아니고, 원본 탭은 셀 경계로 승격되지 않는다.
+        assert_eq!(html_to_text("<p>가<brx>나\t다</p>"), "가 나 다");
+    }
+
+    #[test]
+    fn html_to_text_unescapes_uppercase_entities_once() {
+        // 양성: 대문자 이름 엔티티도 푼다 (#14).
+        assert_eq!(
+            html_to_text("<p>&LT;주문&GT; &AMP; &QUOT;인용&QUOT;&NBSP;끝</p>"),
+            "<주문> & \"인용\" 끝"
+        );
+        // 음성: 이중 이스케이프는 한 번만 풀고, 모르는 엔티티는 그대로 둔다.
+        assert_eq!(html_to_text("<p>&amp;LT; &unknown;</p>"), "&LT; &unknown;");
+        // 숫자 참조 탭은 셀 경계로 둔갑하지 않는다 (리뷰 BLK-1).
+        assert_eq!(html_to_text("<p>a&#9;b&#x9;c</p>"), "a b c");
+        assert_eq!(
+            html_to_text("<table><tr><td>a&#9;b</td><td>c</td></tr></table>"),
+            "a b\tc"
+        );
+    }
+
+    #[test]
+    fn html_to_text_strips_unclosed_and_mismatched_script_style() {
+        // 양성: 짝 맞는 script/style 은 본문째 사라지고 뒤 본문은 남는다.
+        assert_eq!(
+            html_to_text("<script>var a=1;</script>본문<style>.a{}</style>끝"),
+            "본문 끝"
+        );
+        // 음성(누출 금지): 닫히지 않은 script 본문은 텍스트로 남지 않는다 (#14).
+        assert_eq!(html_to_text("앞<script>var secret=1;"), "앞");
+        assert_eq!(html_to_text("앞<style>.a{color:red}"), "앞");
+        // 짝이 틀린 닫힘은 본문을 끝내지 않는다: </style> 뒤도 script 본문이다.
+        assert_eq!(
+            html_to_text("앞<script>코드</style>누출</script>뒤"),
+            "앞 뒤"
+        );
+        // <scriptx> 는 script 가 아니므로 본문이 남는다.
+        assert_eq!(html_to_text("<scriptx>본문</scriptx>"), "본문");
+        // 이름 확장 닫힘 </scriptx> 도 짝이 아니므로 본문이 새지 않는다 (리뷰 NB-1).
+        assert_eq!(html_to_text("<script>a</scriptx>누출</script>뒤"), "뒤");
+        assert_eq!(html_to_text("<style>a</stylex>누출</style>뒤"), "뒤");
+        // 주석 안의 script 토큰은 문서 뒤쪽을 자르지 않는다 (리뷰 NB-2).
+        assert_eq!(html_to_text("<!-- <script> -->본문"), "본문");
+        assert_eq!(html_to_text("앞<!-- <style> -->본문"), "앞 본문");
+        // PI 안의 script 토큰도 마찬가지다 (리뷰 R2 NB-2).
+        assert_eq!(html_to_text("<?pi <script> ?>본문"), "본문");
+        // script 안의 닫히지 않은 <!-- 가 뒤쪽 --> 와 한 주석으로 삼켜져
+        // 본문 전체가 유실되지 않는다 (리뷰 R2 BLK-1).
+        assert_eq!(
+            html_to_text("<script>\n<!--\nvar a=1;\n</script>\n<p>본문</p>\n<!-- footer -->"),
+            "본문"
+        );
+        assert_eq!(
+            html_to_text("<style>\n<!--\n.a{}\n</style>\n<p>본문</p>\n<!-- footer -->"),
+            "본문"
+        );
+        assert_eq!(
+            html_to_text("<p>앞</p><!-- a --><script><!--</script><p>본문</p><!-- b -->"),
+            "앞\n본문"
+        );
+        assert_eq!(
+            html_to_text("<script>var s = \"<!--\";</script><p>본문</p><!-- footer -->"),
+            "본문"
+        );
+        // 구두점 확장 닫힘·열림도 짝이 아니다 (리뷰 R2 NB-1).
+        assert_eq!(html_to_text("<script>a</script.foo>누출</script>뒤"), "뒤");
+        assert_eq!(html_to_text("<script.foo>본문</script.foo>"), "본문");
     }
 
     #[test]
