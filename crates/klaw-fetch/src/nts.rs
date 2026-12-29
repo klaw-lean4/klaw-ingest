@@ -190,27 +190,77 @@ pub fn xml_escape(s: &str) -> String {
     out
 }
 
+fn valid_calendar_date(y: u32, m: u32, d: u32) -> bool {
+    if y == 0 || !(1..=12).contains(&m) || d == 0 {
+        return false;
+    }
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    d <= days
+}
+
+fn format_valid_date(y: u32, m: u32, d: u32) -> String {
+    if valid_calendar_date(y, m, d) {
+        format!("{y:04}{m:02}{d:02}")
+    } else {
+        String::new()
+    }
+}
+
+/// Normalize a source date to `YYYYMMDD`, or return an empty string when the
+/// value is not a real calendar date. Invalid or non-date source values must
+/// not be copied into a date field or salvaged by taking arbitrary digits:
+/// a bogus date silently corrupts downstream date comparisons, while an
+/// empty field is the existing representation of a missing date.
 pub fn normalize_yyyymmdd(raw: &str) -> String {
-    static SEP_DATE: OnceLock<Regex> = OnceLock::new();
-    let sep = SEP_DATE
-        .get_or_init(|| Regex::new(r"(\d{4})[.\-/년\s]+(\d{1,2})[.\-/월\s]+(\d{1,2})").unwrap());
-    if let Some(c) = sep.captures(raw) {
-        if let (Ok(y), Ok(m), Ok(d)) = (
-            c[1].parse::<u32>(),
-            c[2].parse::<u32>(),
-            c[3].parse::<u32>(),
-        ) {
-            if (1..=12).contains(&m) && (1..=31).contains(&d) {
-                return format!("{y:04}{m:02}{d:02}");
+    let raw = raw.trim();
+    // Compact `YYYYMMDD` / `YYYYMMDDHHMMSS` only; any other digit string is
+    // not a date merely because its first eight digits look like one.
+    if raw.bytes().all(|b| b.is_ascii_digit()) && (raw.len() == 8 || raw.len() == 14) {
+        if raw.len() == 14 {
+            let (hh, mm, ss) = (
+                raw[8..10].parse::<u32>().unwrap_or(99),
+                raw[10..12].parse::<u32>().unwrap_or(99),
+                raw[12..14].parse::<u32>().unwrap_or(99),
+            );
+            if hh >= 24 || mm >= 60 || ss >= 60 {
+                return String::new();
             }
         }
+        return format_valid_date(
+            raw[0..4].parse().unwrap_or(0),
+            raw[4..6].parse().unwrap_or(0),
+            raw[6..8].parse().unwrap_or(0),
+        );
     }
-    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() >= 8 {
-        digits[..8].to_string()
-    } else {
-        raw.trim().to_string()
+    static SEP_DATE: OnceLock<Regex> = OnceLock::new();
+    let sep = SEP_DATE.get_or_init(|| {
+        Regex::new(
+            r"^(\d{4})[.\-/년]\s*(\d{1,2})[.\-/월]\s*(\d{1,2})일?(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$",
+        )
+        .unwrap()
+    });
+    if let Some(c) = sep.captures(raw) {
+        if let Some(hh) = c.get(4) {
+            let hh: u32 = hh.as_str().parse().unwrap_or(99);
+            let mm: u32 = c[5].parse().unwrap_or(99);
+            let ss: u32 = c.get(6).map_or(0, |v| v.as_str().parse().unwrap_or(99));
+            if hh >= 24 || mm >= 60 || ss >= 60 {
+                return String::new();
+            }
+        }
+        return format_valid_date(
+            c[1].parse().unwrap_or(0),
+            c[2].parse().unwrap_or(0),
+            c[3].parse().unwrap_or(0),
+        );
     }
+    String::new()
 }
 
 fn unescape_html_entities(s: &str) -> String {
@@ -1161,6 +1211,48 @@ mod tests {
         assert_eq!(normalize_yyyymmdd("2022년 8월 5일"), "20220805");
         assert_eq!(normalize_yyyymmdd("20250119123456"), "20250119");
         assert_eq!(normalize_yyyymmdd("2025-05-24"), "20250524");
+        // Positive controls: real leap days survive in both shapes.
+        assert_eq!(normalize_yyyymmdd("2024.02.29"), "20240229");
+        assert_eq!(normalize_yyyymmdd("20000229"), "20000229");
+    }
+
+    #[test]
+    fn normalize_yyyymmdd_rejects_nonexistent_and_non_dates() {
+        // Nonexistent calendar dates must not reach a date field.
+        for raw in [
+            "2026.02.30",
+            "2023-02-29",
+            "1900-02-29",
+            "2026-04-31",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-01-00",
+            "0000.01.01",
+            "20260230",
+            "20261301",
+            "00000101",
+            "99999999",
+            // Invalid time components invalidate the whole timestamp.
+            "20250119246060",
+            "2025-01-19 24:00:00",
+            "2025-01-19 12:60:00",
+        ] {
+            assert_eq!(normalize_yyyymmdd(raw), "", "raw={raw}");
+        }
+        // Arbitrary digit strings and non-date text are not salvaged.
+        for raw in [
+            "미정",
+            "",
+            "123456789",
+            "1234567",
+            "사건20250119호",
+            "12022.02.15",
+            "2022.02.150",
+            "2022.02.15abc",
+            "2022년8월5일6",
+        ] {
+            assert_eq!(normalize_yyyymmdd(raw), "", "raw={raw}");
+        }
     }
 
     #[test]
