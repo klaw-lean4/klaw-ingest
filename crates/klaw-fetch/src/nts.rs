@@ -357,7 +357,8 @@ fn unescape_html_entities(s: &str) -> String {
 /// 보지 않는다. 닫히지 않은 인용이 뒤쪽 본문·태그의 인용과 짝지어 본문을
 /// 삼키지 않도록, 인용 구간 안에 `>` 뒤 태그 시작(`<`+영문자·`/`·`!`)이
 /// 오거나 닫는 인용 뒤에 태그 밖 `<` 가 오면 `None` 을 돌려 호출자가
-/// 첫 `>` 로 폴백하게 한다.
+/// 첫 `>` 로 폴백하게 한다. 다만 닫히지 않은 인용 뒤 본문 인용구가
+/// 공백·`/`·`>` 를 동반하면 정상 인용값과 구문상 구분하지 못한다.
 fn tag_end(bytes: &[u8], at: usize) -> Option<usize> {
     let mut i = at + 1;
     if bytes.get(i) == Some(&b'/') {
@@ -429,9 +430,7 @@ fn tag_end(bytes: &[u8], at: usize) -> Option<usize> {
                             // 끝나는 정상 인용값은 그대로 인정한다.
                             if let Some(lt) = lt_after_gt {
                                 let seg = &bytes[lt..i];
-                                if seg[1..].contains(&b'<')
-                                    || seg.trim_ascii_end().ends_with(b"=")
-                                {
+                                if seg[1..].contains(&b'<') || seg.contains(&b'=') {
                                     return None;
                                 }
                             }
@@ -456,21 +455,26 @@ fn tag_end(bytes: &[u8], at: usize) -> Option<usize> {
             }
             _ => {
                 // 인용 없는 값: 공백·`>` 전까지가 값이고 인용 부호는
-                // 리터럴이다. 값 안 `<...>` 구간은 통째로 값으로 삼켜
-                // 닫는 `>` 가 본문으로 새지 않게 한다.
-                while let Some(&b) = bytes.get(i) {
-                    if b.is_ascii_whitespace() || b == b'>' {
+                // 리터럴이다. 값이 `<?...?>`·`<!--...-->` 로 시작하면
+                // 그 구간만 값으로 삼켜 닫는 `>` 가 본문으로 새지 않게
+                // 하고, 값 중간 `<` 뒤 첫 `>` 에서는 태그를 끝낸다.
+                let rest = &bytes[i..];
+                for (open, close) in [(b"<?".as_slice(), b"?>".as_slice()), (b"<!--", b"-->")] {
+                    if rest.starts_with(open) {
+                        if let Some(rel) = rest[open.len()..]
+                            .windows(close.len())
+                            .position(|w| w == close)
+                        {
+                            i += open.len() + rel + close.len();
+                        }
                         break;
                     }
+                }
+                while bytes
+                    .get(i)
+                    .is_some_and(|b| !b.is_ascii_whitespace() && *b != b'>')
+                {
                     i += 1;
-                    if b == b'<' {
-                        while bytes.get(i).is_some_and(|n| *n != b'>') {
-                            i += 1;
-                        }
-                        if bytes.get(i) == Some(&b'>') {
-                            i += 1;
-                        }
-                    }
                 }
             }
         }
@@ -1697,6 +1701,18 @@ mod tests {
         // 비인용 값 안 <?·<!-- 구간 뒤 > 가 본문으로 새지 않는다.
         assert_eq!(html_to_text("<a title=<?pi?>>본문"), "본문");
         assert_eq!(html_to_text("<a title=<!--x-->>본문"), "본문");
+        // 비인용 값 중간 < 뒤 첫 > 에서는 태그가 끝나 본문이 남는다.
+        assert_eq!(html_to_text("<a title=x<b>본문 >제2조"), "본문 >제2조");
+        assert_eq!(
+            html_to_text("<table><tr><td id=a<b>셀 >다음</td><td>끝</td></tr></table>"),
+            "셀 >다음\t끝"
+        );
+        // > 뒤 <tag> ... x=y 꼬리의 닫히지 않은 인용도 본문을 삼키지 않는다.
+        assert_eq!(
+            html_to_text(r#"<a title="u>제1조 <b> a=b">제2조"#),
+            "제1조 a=b\">제2조"
+        );
+        assert_eq!(html_to_text("<a title='u>가 <b> a=b'>나"), "가 a=b'>나");
     }
 
     #[test]
