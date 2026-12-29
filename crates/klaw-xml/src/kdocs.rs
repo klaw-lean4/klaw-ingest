@@ -1089,9 +1089,26 @@ fn has_pred_end(s: &str) -> bool {
     t.ends_with('다') || t.ends_with('라') || t.ends_with('함') || t.ends_with('됨') || t.ends_with('음') || t.ends_with('임') || t.ends_with("사례")
 }
 
+const DOC_STAT_CLEANED_HEADER: &str = "cleanedHeader";
+
+fn add_cleaned_header_stat(st: &mut BTreeMap<String, i64>, dropped: i64) {
+    if dropped > 0 {
+        *st.entry(DOC_STAT_CLEANED_HEADER.to_string()).or_insert(0) += dropped;
+    }
+}
+
 fn clean_case_blocks(kind: &str, decc_clean: bool, raw_blocks: Vec<String>) -> Vec<String> {
+    clean_case_blocks_with_stats(kind, decc_clean, raw_blocks).0
+}
+
+fn clean_case_blocks_with_stats(
+    kind: &str,
+    decc_clean: bool,
+    raw_blocks: Vec<String>,
+) -> (Vec<String>, i64) {
     let r = rx();
     let mut out = Vec::with_capacity(raw_blocks.len());
+    let mut dropped: i64 = 0;
     for blk in raw_blocks {
         let mut s = blk.trim();
         if s.is_empty() {
@@ -1108,31 +1125,34 @@ fn clean_case_blocks(kind: &str, decc_clean: bool, raw_blocks: Vec<String>) -> V
             } else if let Some(m) = r.decc_date_end.find(s) {
                 s = s[m.end()..].trim();
             } else if !has_pred_end(s) {
+                dropped += 1;
                 continue;
             }
         }
         if s.is_empty() {
+            dropped += 1;
             continue;
         }
         if kind == "detc" {
             if let Some(m) = r.detc_party_tail.find(s) {
                 let tail = s[m.start() + 1..].trim();
                 if !has_pred_end(tail) {
+                    // 선행 trim된 블록에서 '.' 포함 앞부분(또는 내부 '\n' 앞 비공백)이 남으므로 s는 비지 않는다.
                     s = s[..m.start() + 1].trim();
                 }
             }
         }
-        if s.is_empty() {
-            continue;
-        }
         if (decc_clean || kind == "detc") && !has_pred_end(s) {
-            if r.case_party_head.is_match(s) || (r.case_addr_line.is_match(s) && s.split_whitespace().count() <= 20) {
+            if r.case_party_head.is_match(s)
+                || (r.case_addr_line.is_match(s) && s.split_whitespace().count() <= 20)
+            {
+                dropped += 1;
                 continue;
             }
         }
         out.push(s.to_string());
     }
-    out
+    (out, dropped)
 }
 
 fn is_trty_heading(s: &str) -> bool {
@@ -1242,7 +1262,8 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
             if !has_meaningful_text(&t) {
                 continue;
             }
-            let blks = clean_case_blocks(kind, spec.decc_clean, blocks(&t));
+            let (blks, dropped) = clean_case_blocks_with_stats(kind, spec.decc_clean, blocks(&t));
+            add_cleaned_header_stat(&mut st, dropped);
             if !blks.is_empty() {
                 chosen_blks = blks;
                 break;
@@ -1270,9 +1291,11 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
         let mut emitted_order = false;
         if let Some((j, iyu_raw)) = split_jumun_and_iyu(&full) {
             if !j.is_empty() {
-                let jblks = clean_case_blocks(kind, spec.decc_clean, blocks(&j));
+                let (jblks, j_dropped) =
+                    clean_case_blocks_with_stats(kind, spec.decc_clean, blocks(&j));
                 if !jblks.is_empty() {
                     emitted_order = true;
+                    add_cleaned_header_stat(&mut st, j_dropped);
                     let j_raw_sig = jblks.join("\n");
                     let j_style_sig =
                         clean_case_blocks(kind, spec.decc_clean, blocks(&plain_style(&j)))
@@ -1286,8 +1309,9 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
 
                     let iyu_styled = plain_style(&iyu_raw);
                     if has_meaningful_text(&iyu_styled) {
-                        let iblks =
-                            clean_case_blocks(kind, spec.decc_clean, blocks(&iyu_styled));
+                        let (iblks, i_dropped) =
+                            clean_case_blocks_with_stats(kind, spec.decc_clean, blocks(&iyu_styled));
+                        add_cleaned_header_stat(&mut st, i_dropped);
                         if !iblks.is_empty() {
                             let isig = iblks.join("\n");
                             if !seen_texts.contains_key(&isig) {
@@ -1303,7 +1327,9 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
             *st.entry("noOrder".to_string()).or_insert(0) += 1;
             let full_styled = plain_style(&full);
             if has_meaningful_text(&full_styled) {
-                let fblks = clean_case_blocks(kind, spec.decc_clean, blocks(&full_styled));
+                let (fblks, f_dropped) =
+                    clean_case_blocks_with_stats(kind, spec.decc_clean, blocks(&full_styled));
+                add_cleaned_header_stat(&mut st, f_dropped);
                 if !fblks.is_empty() {
                     let fsig = fblks.join("\n");
                     if !seen_texts.contains_key(&fsig) {
@@ -4480,6 +4506,290 @@ mod tests {
         assert_eq!(codes_of(&only), vec![Int::Small(19 * SEC)]);
         assert!(!only.doc_stats.as_ref().unwrap().contains_key("emptyBody"));
         assert_eq!(only.old_version, Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn test_m2_clean_case_blocks_header_drop_stats_inv10() {
+        // ingest#78 valid NB-1 후속 (#3): clean_case_blocks가 비규범 사건표·당사자·주소 헤더 블록을
+        // 제거할 때 침묵 삭제하지 않고 doc_stats["cleanedHeader"]에 제거된 블록 수를 기록한다(INV-02/05/10).
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_kdocs_m2_cleaned_header_stats_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let codes_of = |law: &Law| -> Vec<Int> {
+            law.articles.iter().map(|a| a.code.clone()).collect()
+        };
+
+        // 1) 양성 대조 P5a (eiac·iaciac·decc): 술어 종결 없는 decc 헤더 단독 <이유>는
+        //    sec 19를 오염시키지 않되 cleanedHeader 카운터로 명시 집계된다.
+        let eiac_p5a = dir.join("eiac_p5a.xml");
+        std::fs::write(
+            &eiac_p5a,
+            "<EiacService><결정문일련번호>3201</결정문일련번호><사건번호>2025-3201</사건번호><의결일자>20250304</의결일자><주문>보상금을 지급한다.</주문><이유>사건명 보상금 사건</이유></EiacService>",
+        )
+        .unwrap();
+        let eiac = parse_doc_xml(eiac_p5a.to_str().unwrap(), "eiac").unwrap().unwrap();
+        assert_eq!(codes_of(&eiac), vec![Int::Small(SEC)]);
+        assert_eq!(
+            eiac.doc_stats.as_ref().unwrap().get("cleanedHeader").copied(),
+            Some(1),
+            "P5a: eiac 헤더 단독 이유 제거 시 cleanedHeader=1 집계"
+        );
+        assert!(!eiac.doc_stats.as_ref().unwrap().contains_key("emptyBody"));
+
+        let iaciac_p5a = dir.join("iaciac_p5a.xml");
+        std::fs::write(
+            &iaciac_p5a,
+            "<IaciacService><결정문일련번호>3202</결정문일련번호><사건번호>2025-3202</사건번호><의결일자>20250306</의결일자><쟁점>사업자는 배상하여야 한다.</쟁점><주문>배상금을 지급한다.</주문><이유>사건 요양 불승인 처분 취소\n1. 사건번호 2025-3202</이유></IaciacService>",
+        )
+        .unwrap();
+        let iaciac = parse_doc_xml(iaciac_p5a.to_str().unwrap(), "iaciac").unwrap().unwrap();
+        assert_eq!(codes_of(&iaciac), vec![Int::Small(4 * SEC), Int::Small(SEC)]);
+        assert_eq!(
+            iaciac.doc_stats.as_ref().unwrap().get("cleanedHeader").copied(),
+            Some(2),
+            "iaciac 다중 헤더 블록 제거 수 정확 집계"
+        );
+
+        // 2) 양성 대조 (혼합 블록 + 당사자/주소 블록):
+        //    헤더 블록은 제거·집계하고 실제 이유 문단은 sec 19(no_sem=true)로 보존한다.
+        let mixed_p = dir.join("eiac_mixed.xml");
+        std::fs::write(
+            &mixed_p,
+            "<EiacService><결정문일련번호>3203</결정문일련번호><사건번호>2025-3203</사건번호><의결일자>20250304</의결일자><주문>보상금을 지급한다.</주문><이유>1. 사건명 보상금 사건\n2. 청구인 주장\n3. 서울특별시 중구 세종대로 110\n4. 이 사건 처분은 비례원칙에 위배되어 위법하다.</이유></EiacService>",
+        )
+        .unwrap();
+        let mixed = parse_doc_xml(mixed_p.to_str().unwrap(), "eiac").unwrap().unwrap();
+        assert_eq!(codes_of(&mixed), vec![Int::Small(SEC), Int::Small(19 * SEC)]);
+        assert_eq!(mixed.articles[1].paras.len(), 1);
+        assert!(mixed.articles[1].paras[0].text.contains("비례원칙에 위배되어 위법하다."));
+        assert!(mixed.articles[1].no_sem && mixed.articles[1].no_sem_paras);
+        assert_eq!(
+            mixed.doc_stats.as_ref().unwrap().get("cleanedHeader").copied(),
+            Some(3),
+            "사건명 + 청구인 + 주소 3개 비규범 헤더 블록 집계"
+        );
+
+        // 3) 기존 decc 정상 동작 보존 대조:
+        //    재결결과 앞 머리말만 잘라내고 본문이 남은 블록은 보존(미집계)하되,
+        //    재결결과/재결일자 스트립 후 본문이 비어 통째로 버려진 블록은 cleanedHeader로 집계한다.
+        let decc_p = dir.join("decc_strip_vs_drop.xml");
+        std::fs::write(
+            &decc_p,
+            "<DeccService><행정심판례일련번호>3204</행정심판례일련번호><사건번호>2025-3204</사건번호><의결일자>20250304</의결일자><재결요지>사건명 처분 취소청구 사건번호 2025-3204 재결일자 2025. 3. 4. 재결결과 기각 처분청의 처분은 적법하다.</재결요지><주문>청구를 기각한다.</주문><이유>사건명 처분 취소청구 재결결과 기각</이유></DeccService>",
+        )
+        .unwrap();
+        let decc = parse_doc_xml(decc_p.to_str().unwrap(), "decc").unwrap().unwrap();
+        assert_eq!(codes_of(&decc), vec![Int::Small(4 * SEC), Int::Small(SEC)]);
+        assert_eq!(decc.articles[0].paras[0].text, "처분청의 처분은 적법하다.");
+        assert_eq!(
+            decc.doc_stats.as_ref().unwrap().get("cleanedHeader").copied(),
+            Some(1),
+            "본문이 남은 prefix strip은 제외하고, 스트립 후 빈 블록만 1건 집계"
+        );
+
+        let decc_clean_body_p = dir.join("decc_prefix_only.xml");
+        std::fs::write(
+            &decc_clean_body_p,
+            "<DeccService><행정심판례일련번호>3205</행정심판례일련번호><사건번호>2025-3205</사건번호><의결일자>20250305</의결일자><재결요지>사건명 처분 취소청구 사건번호 2025-3205 재결일자 2025. 3. 5. 재결결과 기각 처분청의 처분은 적법하다.</재결요지><주문>청구를 기각한다.</주문><이유>이 사건 처분은 적법하다.</이유></DeccService>",
+        )
+        .unwrap();
+        let decc_clean_body = parse_doc_xml(decc_clean_body_p.to_str().unwrap(), "decc").unwrap().unwrap();
+        assert_eq!(
+            codes_of(&decc_clean_body),
+            vec![Int::Small(4 * SEC), Int::Small(SEC), Int::Small(19 * SEC)]
+        );
+        assert!(
+            !decc_clean_body.doc_stats.as_ref().unwrap().contains_key("cleanedHeader"),
+            "버려진 블록이 없으면 cleanedHeader 키를 만들지 않는다"
+        );
+
+        // 4) 음성 대조:
+        //    (a) 사건명·청구인으로 시작하더라도 술어 종결(has_pred_end)이 있는 실제 문장은 보존되고 미집계.
+        //    (b) 공백·구분선만 있는 이유는 미집계.
+        //    (c) decc_clean=false 유형(acr)은 decc 헤더 패턴을 제거·집계하지 않는다.
+        let pred_p = dir.join("eiac_pred_sentence.xml");
+        std::fs::write(
+            &pred_p,
+            "<EiacService><결정문일련번호>3206</결정문일련번호><사건번호>2025-3206</사건번호><의결일자>20250306</의결일자><주문>보상금을 지급한다.</주문><이유>1. 사건명 표기 착오만으로는 이 사건 처분이 위법하다고 볼 수 없다.\n2. 청구인 역시 그 경위를 다투지 아니한다.</이유></EiacService>",
+        )
+        .unwrap();
+        let pred = parse_doc_xml(pred_p.to_str().unwrap(), "eiac").unwrap().unwrap();
+        assert_eq!(codes_of(&pred), vec![Int::Small(SEC), Int::Small(19 * SEC)]);
+        assert_eq!(pred.articles[1].paras.len(), 2);
+        assert!(!pred.doc_stats.as_ref().unwrap().contains_key("cleanedHeader"));
+
+        let blank_p = dir.join("eiac_blank_reason.xml");
+        std::fs::write(
+            &blank_p,
+            "<EiacService><결정문일련번호>3207</결정문일련번호><사건번호>2025-3207</사건번호><의결일자>20250307</의결일자><주문>보상금을 지급한다.</주문><이유>   ---   </이유></EiacService>",
+        )
+        .unwrap();
+        let blank = parse_doc_xml(blank_p.to_str().unwrap(), "eiac").unwrap().unwrap();
+        assert_eq!(codes_of(&blank), vec![Int::Small(SEC)]);
+        assert!(!blank.doc_stats.as_ref().unwrap().contains_key("cleanedHeader"));
+
+        let acr_p = dir.join("acr_non_decc_clean.xml");
+        std::fs::write(
+            &acr_p,
+            "<AcrService><결정문일련번호>3208</결정문일련번호><의안번호>제2025-8호</의안번호><의결일>20250308</의결일><주문>처분을 취소할 것을 권고한다.</주문><이유>사건명 보상금 사건</이유></AcrService>",
+        )
+        .unwrap();
+        let acr = parse_doc_xml(acr_p.to_str().unwrap(), "acr").unwrap().unwrap();
+        assert_eq!(codes_of(&acr), vec![Int::Small(SEC), Int::Small(19 * SEC)]);
+        assert_eq!(acr.articles[1].paras[0].text, "사건명 보상금 사건");
+        assert!(!acr.doc_stats.as_ref().unwrap().contains_key("cleanedHeader"));
+
+        // 5) spec.whole(detc) 이중 집계 방지 대조:
+        //    (a) 주문 내 당사자 블록 제거 시 j_style_sig 보조 정규화가 중복 집계하지 않는다(1+1=2).
+        //    (b) 주문이 당사자 헤더뿐이라 빈 주문이 되어 noOrder 전문 폴백으로 넘어갈 때 이중 집계하지 않는다(1).
+        let detc_order_p = dir.join("detc_order_party.xml");
+        std::fs::write(
+            &detc_order_p,
+            "<DetcService><헌재결정례일련번호>3209</헌재결정례일련번호><사건번호>2025헌마3209</사건번호><종국일자>20250309</종국일자><전문>【주 문】\n1. 이 사건 심판청구를 기각한다.\n2. 청 구 인 박 ○ 오\n【이 유】\n1. 제청법원 서울중앙지방법원\n2. 법률은 헌법에 위반되지 아니한다.</전문></DetcService>",
+        )
+        .unwrap();
+        let detc_order = parse_doc_xml(detc_order_p.to_str().unwrap(), "detc").unwrap().unwrap();
+        assert_eq!(codes_of(&detc_order), vec![Int::Small(SEC), Int::Small(19 * SEC)]);
+        assert_eq!(
+            detc_order.doc_stats.as_ref().unwrap().get("cleanedHeader").copied(),
+            Some(2),
+            "detc 주문(1)+이유(1) 당사자 블록 제거 정확히 2건 집계(j_style_sig 이중 집계 차단)"
+        );
+
+        let detc_fallback_p = dir.join("detc_noorder_party.xml");
+        std::fs::write(
+            &detc_fallback_p,
+            "<DetcService><헌재결정례일련번호>3210</헌재결정례일련번호><사건번호>2025헌마3210</사건번호><종국일자>20250310</종국일자><전문>【주 문】\n1. 청 구 인 박 ○ 오\n【이 유】\n1. 법률은 헌법에 위반되지 아니한다.</전문></DetcService>",
+        )
+        .unwrap();
+        let detc_fallback = parse_doc_xml(detc_fallback_p.to_str().unwrap(), "detc").unwrap().unwrap();
+        assert_eq!(codes_of(&detc_fallback), vec![Int::Small(20 * SEC)]);
+        assert_eq!(detc_fallback.doc_stats.as_ref().unwrap().get("noOrder").copied(), Some(1));
+        assert_eq!(
+            detc_fallback.doc_stats.as_ref().unwrap().get("cleanedHeader").copied(),
+            Some(1),
+            "빈 주문 폴백(noOrder) 시 전문 재스캔에서 당사자 블록 이중 집계 차단"
+        );
+
+        // (c) 주문은 정상이고 이유가 당사자 헤더 블록만으로 완전히 비는 경우에도 i_dropped가 누락 없이 집계된다 (NB-1 / M7).
+        let detc_iyu_only_p = dir.join("detc_empty_iyu_header_only.xml");
+        std::fs::write(
+            &detc_iyu_only_p,
+            "<DetcService><헌재결정례일련번호>3211</헌재결정례일련번호><사건번호>2025헌가3211</사건번호><종국일자>20250311</종국일자><전문>【주 문】\n1. 이 사건 심판청구를 기각한다.\n【이 유】\n1. 제청법원 서울중앙지방법원</전문></DetcService>",
+        )
+        .unwrap();
+        let detc_iyu_only = parse_doc_xml(detc_iyu_only_p.to_str().unwrap(), "detc")
+            .unwrap()
+            .unwrap();
+        assert_eq!(codes_of(&detc_iyu_only), vec![Int::Small(SEC)]);
+        assert_eq!(
+            detc_iyu_only
+                .doc_stats
+                .as_ref()
+                .unwrap()
+                .get("cleanedHeader")
+                .copied(),
+            Some(1),
+            "detc 이유가 헤더 블록만으로 비어도 cleanedHeader=1 집계"
+        );
+
+        // (d) detc_party_tail 술어 종결 가드 양·음성 대조 (NB-3 / M19·M20):
+        //     꼬리에 술어 종결이 있으면 본문 문장으로 보존하고, 술어 종결이 없으면 꼬리만 부분 스트립(미집계)한다.
+        let detc_tail_pred_p = dir.join("detc_party_tail_pred_keep.xml");
+        std::fs::write(
+            &detc_tail_pred_p,
+            "<DetcService><헌재결정례일련번호>3212</헌재결정례일련번호><사건번호>2025헌마3212</사건번호><종국일자>20250312</종국일자><전문>【주 문】\n1. 이 사건 심판청구를 기각한다. 청 구 인 홍길동은 위헌이라고 주장한다.\n【이 유】\n1. 법률은 헌법에 위반되지 아니한다.</전문></DetcService>",
+        )
+        .unwrap();
+        let detc_tail_pred = parse_doc_xml(detc_tail_pred_p.to_str().unwrap(), "detc")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detc_tail_pred.articles[0].paras[0].text,
+            "이 사건 심판청구를 기각한다. 청 구 인 홍길동은 위헌이라고 주장한다."
+        );
+        assert!(!detc_tail_pred
+            .doc_stats
+            .as_ref()
+            .unwrap()
+            .contains_key("cleanedHeader"));
+
+        let detc_tail_strip_p = dir.join("detc_party_tail_nonpred_strip.xml");
+        std::fs::write(
+            &detc_tail_strip_p,
+            "<DetcService><헌재결정례일련번호>3213</헌재결정례일련번호><사건번호>2025헌마3213</사건번호><종국일자>20250313</종국일자><전문>【주 문】\n1. 이 사건 심판청구를 기각한다. 청 구 인 박 ○ 오 대리인 변호사 김 창 국\n【이 유】\n1. 법률은 헌법에 위반되지 아니한다.</전문></DetcService>",
+        )
+        .unwrap();
+        let detc_tail_strip = parse_doc_xml(detc_tail_strip_p.to_str().unwrap(), "detc")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detc_tail_strip.articles[0].paras[0].text,
+            "이 사건 심판청구를 기각한다."
+        );
+        assert!(!detc_tail_strip
+            .doc_stats
+            .as_ref()
+            .unwrap()
+            .contains_key("cleanedHeader"));
+
+        // 6) case_addr_line 20단어 상한 경계 양·음성 대조 (NB-2 / M13·M14):
+        //    20단어 이하 비술어 주소 블록은 제거·집계하고, 21단어 이상 블록은 본문으로 보존·미집계한다.
+        let addr_20 = "서울특별시 중구 세종대로 110 본관 2층 201호 민원실 행정팀 담당석 우편함 제1호 제2호 제3호 제4호 제5호 제6호 제7호 제8호 제9호";
+        let addr_21 = "서울특별시 중구 세종대로 110 본관 2층 201호 민원실 행정팀 담당석 우편함 제1호 제2호 제3호 제4호 제5호 제6호 제7호 제8호 제9호 제10호";
+        assert_eq!(addr_20.split_whitespace().count(), 20);
+        assert_eq!(addr_21.split_whitespace().count(), 21);
+
+        let addr20_p = dir.join("eiac_addr_20_drop.xml");
+        std::fs::write(
+            &addr20_p,
+            format!(
+                "<EiacService><결정문일련번호>3214</결정문일련번호><사건번호>2025-3214</사건번호><의결일자>20250314</의결일자><주문>보상금을 지급한다.</주문><이유>{addr_20}</이유></EiacService>"
+            ),
+        )
+        .unwrap();
+        let eiac_addr20 = parse_doc_xml(addr20_p.to_str().unwrap(), "eiac")
+            .unwrap()
+            .unwrap();
+        assert_eq!(codes_of(&eiac_addr20), vec![Int::Small(SEC)]);
+        assert_eq!(
+            eiac_addr20
+                .doc_stats
+                .as_ref()
+                .unwrap()
+                .get("cleanedHeader")
+                .copied(),
+            Some(1),
+            "20단어 상한 주소 블록은 제거되어 cleanedHeader=1 집계"
+        );
+
+        let addr21_p = dir.join("eiac_addr_21_keep.xml");
+        std::fs::write(
+            &addr21_p,
+            format!(
+                "<EiacService><결정문일련번호>3215</결정문일련번호><사건번호>2025-3215</사건번호><의결일자>20250315</의결일자><주문>보상금을 지급한다.</주문><이유>{addr_21}</이유></EiacService>"
+            ),
+        )
+        .unwrap();
+        let eiac_addr21 = parse_doc_xml(addr21_p.to_str().unwrap(), "eiac")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            codes_of(&eiac_addr21),
+            vec![Int::Small(SEC), Int::Small(19 * SEC)]
+        );
+        assert_eq!(eiac_addr21.articles[1].paras[0].text, addr_21);
+        assert!(
+            !eiac_addr21
+                .doc_stats
+                .as_ref()
+                .unwrap()
+                .contains_key("cleanedHeader"),
+            "21단어 주소 포함 블록은 보존되고 cleanedHeader 미집계"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
