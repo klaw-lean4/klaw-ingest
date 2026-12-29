@@ -127,22 +127,34 @@ chmod +x "$work/fakebin/cargo"
 # 가짜 mktemp·rm: 호출을 로그에 남기고 실제 명령으로 위임한다.
 # 신선도(경로가 실행마다 다름)만으로는 PID·$RANDOM 파생 예측 가능
 # 디렉터리와 mkdir -p 심링크 추종을 막지 못하므로, mktemp -d 호출
-# 자체를 행동으로 고정한다. 최종 rm -rf 도 원문 줄 고정은 죽은 코드로
-# 우회되고 동등한 변형(rm -rf --, 들여쓰기)을 막으므로, 호출 로그와
-# 아래 강제 실패 전파로 실행 자체를 고정한다.
+# 자체를 행동으로 고정한다. argv 만으로는 부족하다: -du(dry-run) 뒤
+# mkdir -p 로 만들거나 decoy mktemp 뒤 PID 디렉터리를 써도 argv
+# 검사는 통과하므로, 실제로 만든 경로까지 로그에 남겨 스모크
+# 디렉터리와 대조하고 dry-run 토큰은 거부한다. 최종 rm -rf 도 원문
+# 줄 고정은 죽은 코드로 우회되고 동등한 변형(rm -rf --, 들여쓰기)을
+# 막으므로, 호출 로그와 아래 강제 실패 전파로 실행 자체를 고정한다.
+# 강제 실패는 환경변수가 아니라 하네스만 아는 sentinel 파일로 켠다.
+# FAKE_*_MODE 환경변수는 check.sh 에 그대로 보여 테스트 인지형
+# 분기(그 변수가 있을 때만 최종 rm 실행 등)를 허용한다. sentinel
+# 경로는 가짜 스크립트 안에만 박히고 check 환경에는 나타나지
+# 않는다. 가짜 스크립트를 직접 읽는 의도적 탐지까지 막지는 못한다.
 real_mktemp="$(command -v mktemp)"
 real_rm="$(command -v rm)"
 cat > "$work/fakebin/mktemp" <<EOS
 #!/usr/bin/env bash
-printf 'MKTEMP %s\n' "\$*" >> "\$CHECK_LOG"
-[ "\${FAKE_MKTEMP_MODE:-}" = "fail" ] && exit 1
-exec "$real_mktemp" "\$@"
+if [ -f "$work/fake-mktemp-fail" ]; then
+  printf 'MKTEMP %s =>\n' "\$*" >> "\$CHECK_LOG"
+  exit 1
+fi
+created="\$("$real_mktemp" "\$@")" || { printf 'MKTEMP %s =>\n' "\$*" >> "\$CHECK_LOG"; exit 1; }
+printf 'MKTEMP %s => %s\n' "\$*" "\$created" >> "\$CHECK_LOG"
+printf '%s\n' "\$created"
 EOS
 chmod +x "$work/fakebin/mktemp"
 cat > "$work/fakebin/rm" <<EOS
 #!/usr/bin/env bash
 printf 'RM %s\n' "\$*" >> "\$CHECK_LOG"
-[ "\${FAKE_RM_MODE:-}" = "fail" ] && exit 1
+[ -f "$work/fake-rm-fail" ] && exit 1
 exec "$real_rm" "\$@"
 EOS
 chmod +x "$work/fakebin/rm"
@@ -256,21 +268,28 @@ else
   fail "두 번째 실행 뒤에도 임시 디렉터리 정리됨 (dir=$smoke_dir2)"
 fi
 # mktemp -d 호출 자체를 고정한다(위 두 번째 실행 로그). 예측 가능
-# 디렉터리로 바꾸면 호출이 없어 아래 단언이 실패한다.
+# 디렉터리로 바꾸면 호출이 없어 아래 단언이 실패한다. 만든 경로가
+# 스모크 디렉터리와 같아야 하고 dry-run(-u/--dry-run)이면 안 된다:
+# -du 뒤 mkdir -p 나 decoy mktemp 뒤 PID 디렉터리는 여기서 걸린다.
 mktemp_total="$(grep -c '^MKTEMP ' "$work/check.log" || true)"
-if [ "$mktemp_total" = "1" ] && grep -Eq '^MKTEMP( [^ ]+)* (-[a-zA-Z]*d[a-zA-Z]*|--directory)( [^ ]+)*$' "$work/check.log"; then
-  pass "스모크 임시 디렉터리를 mktemp -d 로 만듦"
+mktemp_created="$(sed -n 's/^MKTEMP .* => //p' "$work/check.log")"
+if [ "$mktemp_total" = "1" ] && grep -Eq '^MKTEMP( [^ ]+)* (-[a-zA-Z]*d[a-zA-Z]*|--directory)( [^ ]+)* =>' "$work/check.log" && ! grep -Eq '^MKTEMP( [^ ]+)* (-[a-zA-Z]*u[a-zA-Z]*|--dry-run)( [^ ]+)* =>' "$work/check.log" && [ -n "$mktemp_created" ] && [ "$mktemp_created" = "$smoke_dir2" ]; then
+  pass "스모크 임시 디렉터리를 mktemp -d 로 만듦 (생성 경로 일치·dry-run 아님)"
 else
-  fail "스모크 임시 디렉터리를 mktemp -d 로 만듦 (count=$mktemp_total, log=$(cat "$work/check.log"))"
+  fail "스모크 임시 디렉터리를 mktemp -d 로 만듦 (count=$mktemp_total, created=$mktemp_created, dir=$smoke_dir2, log=$(cat "$work/check.log"))"
 fi
-# 최종 rm -rf 는 성공 경로에서 정확히 1회, 스모크 디렉터리를 대상으로
-# 실행돼야 한다. trap - EXIT 를 빼면 trap 의 rm 이 두 번째로 찍히고,
-# 최종 rm 을 지우면 trap rm 만 남아도 아래 강제 실패 단언이 잡는다.
+# 최종 rm -rf 는 성공 경로에서 정확히 1회, 스모크 디렉터리를 대상으로,
+# 스모크(XML 호출) 뒤에 실행돼야 한다. trap - EXIT 를 빼면 trap 의
+# rm 이 두 번째로 찍히고, 최종 rm 을 지우면 trap rm 만 남아도 아래
+# 강제 실패 단언이 잡는다. 순서까지 고정하지 않으면 trap 직후 이른
+# rm+재생성 뒤 최종 정리를 find -delete 로 바꿔도 통과한다.
 rm_total="$(grep -c '^RM ' "$work/check.log" || true)"
-if [ "$rm_total" = "1" ] && { grep -Fqx "RM -rf $smoke_dir2" "$work/check.log" || grep -Fqx "RM -rf -- $smoke_dir2" "$work/check.log"; }; then
-  pass "최종 rm -rf 가 성공 경로에서 정확히 1회 실행됨"
+rm_line="$(grep -n '^RM ' "$work/check.log" | head -n 1 | cut -d: -f1)"
+last_xml_line="$(grep -n '^XML ' "$work/check.log" | tail -n 1 | cut -d: -f1)"
+if [ "$rm_total" = "1" ] && { grep -Fqx "RM -rf $smoke_dir2" "$work/check.log" || grep -Fqx "RM -rf -- $smoke_dir2" "$work/check.log"; } && [ -n "$rm_line" ] && [ -n "$last_xml_line" ] && [ "$rm_line" -gt "$last_xml_line" ]; then
+  pass "최종 rm -rf 가 스모크 뒤 성공 경로에서 정확히 1회 실행됨"
 else
-  fail "최종 rm -rf 가 성공 경로에서 정확히 1회 실행됨 (count=$rm_total, dir=$smoke_dir2, log=$(cat "$work/check.log"))"
+  fail "최종 rm -rf 가 스모크 뒤 성공 경로에서 정확히 1회 실행됨 (count=$rm_total, dir=$smoke_dir2, rm_line=$rm_line, last_xml_line=$last_xml_line, log=$(cat "$work/check.log"))"
 fi
 if grep -q 'checkkey\|lawkey\|assemblykey\|assembly-key-file' "$work/check.log"; then
   fail "check 자식 프로세스 어디에도 인증키 없음 (log=$(cat "$work/check.log"))"
@@ -281,11 +300,13 @@ fi
 # mktemp 실패를 고정 fallback 디렉터리로 삼키면 안 된다. 실패를 강제하면
 # check 가 스모크 전에 실패해야 한다.
 : > "$work/check.log"
-out="$(run_check FAKE_MKTEMP_MODE=fail)"; rc=$?
+: > "$work/fake-mktemp-fail"
+out="$(run_check)"; rc=$?
+rm -f "$work/fake-mktemp-fail"
 case "$out" in
   *"CHECK OK"*) fail "mktemp 실패 전파 (rc=$rc, out=$out)" ;;
   *)
-    if [ "$rc" -ne 0 ] && grep -Eq '^MKTEMP( [^ ]+)* (-[a-zA-Z]*d[a-zA-Z]*|--directory)( [^ ]+)*$' "$work/check.log" && ! grep -q '^XML ' "$work/check.log"; then
+    if [ "$rc" -ne 0 ] && grep -Eq '^MKTEMP( [^ ]+)* (-[a-zA-Z]*d[a-zA-Z]*|--directory)( [^ ]+)* =>' "$work/check.log" && ! grep -Eq '^MKTEMP( [^ ]+)* (-[a-zA-Z]*u[a-zA-Z]*|--dry-run)( [^ ]+)* =>' "$work/check.log" && ! grep -q '^XML ' "$work/check.log"; then
       pass "mktemp 실패 전파 (고정 fallback 없음)"
     else
       fail "mktemp 실패 전파 (rc=$rc, out=$out, log=$(cat "$work/check.log"))"
@@ -296,14 +317,20 @@ esac
 # 경로의 최종 rm 이 set -e 로 check 를 실패시켜야 한다. 최종 rm 이
 # 죽은 코드이고 trap 만 정리하면 trap 의 rm 실패는 종료 코드를 바꾸지
 # 않아 CHECK OK 가 나와 아래 단언이 실패한다. rm -rf -- 나 들여쓰기
-# 같은 동등 변형은 가짜 rm 을 그대로 거치므로 통과한다.
+# 같은 동등 변형은 가짜 rm 을 그대로 거치므로 통과한다. 스모크가
+# 실제로 돈 뒤의 실패여야 한다: 이른 rm 에서 죽으면 XML 이 없어
+# 아래 단언이 실패한다.
 : > "$work/check.log"
-out="$(run_check FAKE_RM_MODE=fail)"; rc=$?
+: > "$work/fake-rm-fail"
+out="$(run_check)"; rc=$?
+rm -f "$work/fake-rm-fail"
 rm_fail_dir="$(sed -n 's/^XML emit-ast --out \([^ ]*\)\/ast\.jsonl .*/\1/p' "$work/check.log")"
+rm_fail_rm_line="$(grep -n '^RM ' "$work/check.log" | head -n 1 | cut -d: -f1)"
+rm_fail_last_xml_line="$(grep -n '^XML ' "$work/check.log" | tail -n 1 | cut -d: -f1)"
 case "$out" in
   *"CHECK OK"*) fail "최종 rm -rf 실패 전파 (rc=$rc, out=$out)" ;;
   *)
-    if [ "$rc" -ne 0 ] && grep -q '^RM -rf ' "$work/check.log"; then
+    if [ "$rc" -ne 0 ] && grep -q '^XML emit-ast ' "$work/check.log" && grep -q '^RM -rf ' "$work/check.log" && [ -n "$rm_fail_rm_line" ] && [ -n "$rm_fail_last_xml_line" ] && [ "$rm_fail_rm_line" -gt "$rm_fail_last_xml_line" ]; then
       pass "최종 rm -rf 실패 전파"
     else
       fail "최종 rm -rf 실패 전파 (rc=$rc, out=$out, log=$(cat "$work/check.log"))"
