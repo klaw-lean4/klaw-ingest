@@ -273,8 +273,13 @@ pub fn normalize_yyyymmdd(raw: &str) -> String {
     }
     static SEP_DATE: OnceLock<Regex> = OnceLock::new();
     let sep = SEP_DATE.get_or_init(|| {
+        // Separated dates may carry the Korean trailing period after the day
+        // (`2025.01.19.`, `2024. 2. 29.`); `klaw-xml` `kdocs::doc_date`
+        // normalizes the same shape, and an ntsCgmExpc catalog `해석일자`
+        // such as `2024.3.5.` reaches the `meta.eff` date fallback verbatim.
+        // At most one trailing period, and compact digit strings stay exact.
         Regex::new(
-            r"^(\d{4})[.\-/년]\s*(\d{1,2})[.\-/월]\s*(\d{1,2})일?(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$",
+            r"^(\d{4})[.\-/년]\s*(\d{1,2})[.\-/월]\s*(\d{1,2})일?\.?(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$",
         )
         .unwrap()
     });
@@ -1247,6 +1252,11 @@ mod tests {
         // Positive controls: real leap days survive in both shapes.
         assert_eq!(normalize_yyyymmdd("2024.02.29"), "20240229");
         assert_eq!(normalize_yyyymmdd("20000229"), "20000229");
+        // Korean trailing-period dates (same shape `kdocs::doc_date` accepts).
+        assert_eq!(normalize_yyyymmdd("2025.01.19."), "20250119");
+        assert_eq!(normalize_yyyymmdd("2024. 2. 29."), "20240229");
+        assert_eq!(normalize_yyyymmdd("2025년 1월 19일."), "20250119");
+        assert_eq!(normalize_yyyymmdd("2025. 1. 19. 12:30"), "20250119");
     }
 
     #[test]
@@ -1265,10 +1275,14 @@ mod tests {
             "20261301",
             "00000101",
             "99999999",
+            // The trailing period does not excuse a nonexistent date.
+            "2026.02.30.",
+            "2025.02.29.",
             // Invalid time components invalidate the whole timestamp.
             "20250119246060",
             "2025-01-19 24:00:00",
             "2025-01-19 12:60:00",
+            "2025.01.19. 24:00:00",
         ] {
             assert_eq!(normalize_yyyymmdd(raw), "", "raw={raw}");
         }
@@ -1278,11 +1292,22 @@ mod tests {
             "",
             "123456789",
             "1234567",
+            // Digit strings longer than the exact compact shapes are not
+            // dates even when their first eight digits are a real date.
+            "202501191234567",
+            "2025011912345",
+            "202501191234567890",
             "사건20250119호",
             "12022.02.15",
             "2022.02.150",
             "2022.02.15abc",
             "2022년8월5일6",
+            // Only separated dates take a trailing period: at most one, and
+            // compact digit strings never do.
+            "20250119.",
+            "2025.01.19..",
+            "2025.01.19.abc",
+            "2025.01.19.12:30",
         ] {
             assert_eq!(normalize_yyyymmdd(raw), "", "raw={raw}");
         }
