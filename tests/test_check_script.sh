@@ -75,9 +75,24 @@ case "${1:-}" in
     # 입력 XML 이 실제로 있어야 하고 출력 파일이 실제로 써져야 한다.
     # 경로를 다른 디렉터리로 바꾸는 변형이 여기서 걸린다.
     [ -f "$input" ] || exit 1
+dir_sig_of() {
+      local d="$1" raw meta btime
+      if raw="$(stat -c '%d:%i:%a|%w' "$d" 2>/dev/null)"; then
+        meta="${raw%%|*}"; btime="${raw#*|}"
+      elif raw="$(stat -f '%d:%i:%Lp|%B' "$d" 2>/dev/null)"; then
+        meta="${raw%%|*}"; btime="${raw#*|}"
+      else
+        printf 'unknown\n'; return
+      fi
+      case "$meta" in ""|*[![:digit:]:]*) printf 'unknown\n'; return ;; esac
+      case "$btime" in
+        ""|"-"|"0"|"-1"|"?") printf 'unknown\n' ;;
+        *) printf '%s:%s\n' "$meta" "$btime" ;;
+      esac
+    }
     out_dir="${out%/*}"
     if [ -n "$out" ] && [ -d "$out_dir" ] && [ ! -L "$out_dir" ]; then
-      emit_sig="$(stat -c '%d:%i:%a:%w' "$out_dir" 2>/dev/null || stat -f '%d:%i:%Lp:%B' "$out_dir" 2>/dev/null || printf 'unknown')"
+      emit_sig="$(dir_sig_of "$out_dir")"
     else
       emit_sig="non-dir"
     fi
@@ -165,9 +180,24 @@ if [ -f "$mktemp_fail_sentinel" ]; then
   exit 1
 fi
 created="$("$real_mktemp" "$@")" || { printf 'MKTEMP %s => fail:\n' "$*" >> "$check_log"; exit 1; }
+dir_sig_of() {
+  local d="$1" raw meta btime
+  if raw="$(stat -c '%d:%i:%a|%w' "$d" 2>/dev/null)"; then
+    meta="${raw%%|*}"; btime="${raw#*|}"
+  elif raw="$(stat -f '%d:%i:%Lp|%B' "$d" 2>/dev/null)"; then
+    meta="${raw%%|*}"; btime="${raw#*|}"
+  else
+    printf 'unknown\n'; return
+  fi
+  case "$meta" in ""|*[![:digit:]:]*) printf 'unknown\n'; return ;; esac
+  case "$btime" in
+    ""|"-"|"0"|"-1"|"?") printf 'unknown\n' ;;
+    *) printf '%s:%s\n' "$meta" "$btime" ;;
+  esac
+}
 if [ -n "$created" ] && [ -d "$created" ] && [ ! -L "$created" ]; then
   kind="dir"
-  dir_sig="$(stat -c '%d:%i:%a:%w' "$created" 2>/dev/null || stat -f '%d:%i:%Lp:%B' "$created" 2>/dev/null || printf 'unknown')"
+  dir_sig="$(dir_sig_of "$created")"
 else
   kind="non-dir"
   dir_sig="-"
@@ -179,9 +209,24 @@ chmod +x "$work/fakebin/mktemp"
 printf '#!/usr/bin/env bash\ncheck_log=%q\nreal_rm=%q\nrm_fail_sentinel=%q\n' \
   "$work/check.log" "$real_rm" "$sentinel_dir/fake-rm-fail" > "$work/fakebin/rm"
 cat >> "$work/fakebin/rm" <<'EOS'
+dir_sig_of() {
+  local d="$1" raw meta btime
+  if raw="$(stat -c '%d:%i:%a|%w' "$d" 2>/dev/null)"; then
+    meta="${raw%%|*}"; btime="${raw#*|}"
+  elif raw="$(stat -f '%d:%i:%Lp|%B' "$d" 2>/dev/null)"; then
+    meta="${raw%%|*}"; btime="${raw#*|}"
+  else
+    printf 'unknown\n'; return
+  fi
+  case "$meta" in ""|*[![:digit:]:]*) printf 'unknown\n'; return ;; esac
+  case "$btime" in
+    ""|"-"|"0"|"-1"|"?") printf 'unknown\n' ;;
+    *) printf '%s:%s\n' "$meta" "$btime" ;;
+  esac
+}
 rm_target="${@: -1}"
 if [ -n "$rm_target" ] && [ -d "$rm_target" ] && [ ! -L "$rm_target" ]; then
-  rm_sig="$(stat -c '%d:%i:%a:%w' "$rm_target" 2>/dev/null || stat -f '%d:%i:%Lp:%B' "$rm_target" 2>/dev/null || printf 'unknown')"
+  rm_sig="$(dir_sig_of "$rm_target")"
 else
   rm_sig="-"
 fi
@@ -359,6 +404,27 @@ if grep -q '^LEAK ' "$work/check.log"; then
 else
   pass "check 자식 환경에 하네스 CHECK_LOG 미노출"
 fi
+
+# btime 미지원 파일시스템(stat %w = '-' / %B = '0' 또는 '-1') 음성 대조(#74 nb-1):
+# dev:ino:mode:- 끼리 같아서 inode 재사용 + mkdir -m 700 재생성이 공허 통과하지 않고
+# unknown 으로 정규화돼 정체성 단언이 거부하는지 고정한다.
+for bad_btime in "-" "" "0" "-1" "?"; do
+  cat > "$work/fakebin/stat" <<EOF
+#!/usr/bin/env bash
+printf '2050:424242:700|%s\n' "$bad_btime"
+EOF
+  chmod +x "$work/fakebin/stat"
+  : > "$work/check.log"
+  run_check >/dev/null
+  rm -f "$work/fakebin/stat"
+  nb_mk_sig="$(sed -n 's/^MKTEMP .* => dir:[^ ]* sig=\[\(.*\)\]$/\1/p' "$work/check.log")"
+  nb_em_sig="$(sed -n 's/^XML-DIR [^ ]* sig=\[\(.*\)\]$/\1/p' "$work/check.log")"
+  nb_rm_sig="$(sed -n 's/^RM-DIR [^ ]* sig=\[\(.*\)\]$/\1/p' "$work/check.log")"
+  if [ "$nb_mk_sig" != "unknown" ] || [ "$nb_em_sig" != "unknown" ] || [ "$nb_rm_sig" != "unknown" ]; then
+    fail "btime 미지원($bad_btime) 서명 unknown 거부 (mk=$nb_mk_sig, em=$nb_em_sig, rm=$nb_rm_sig)"
+  fi
+done
+pass "btime 미지원(-/빈값/0/-1/?) 서명 unknown 정규화·공허 일치 차단"
 
 # mktemp 실패를 고정 fallback 디렉터리로 삼키면 안 되고, mktemp 성공 전에
 # 이른 EXIT trap 이 등록돼 빈 경로 rm 이 실행돼서도 안 된다(#72 NB-2).
