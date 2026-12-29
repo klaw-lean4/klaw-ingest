@@ -351,11 +351,53 @@ fn unescape_html_entities(s: &str) -> String {
     amp.replace_all(&out, "&").into_owned()
 }
 
+/// `at` 의 `<` 에서 시작하는 태그의 닫는 `>` 위치. `=` 뒤 인용 속성값
+/// 안의 `>` 는 태그 끝이 아니고, 인용 없는 값의 아포스트로피
+/// (`title=don't`)는 인용 시작으로 보지 않는다. 인용이 닫히지 않으면
+/// `None` 이며, 호출자는 첫 `>` 로 폴백해 본문을 잃지 않는다.
+fn tag_end(bytes: &[u8], at: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let mut prev_non_ws = b'<';
+    let mut i = at + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                    prev_non_ws = b;
+                }
+            }
+            None => {
+                if b == b'>' {
+                    return Some(i);
+                }
+                if (b == b'"' || b == b'\'') && prev_non_ws == b'=' {
+                    quote = Some(b);
+                }
+                if !b.is_ascii_whitespace() {
+                    prev_non_ws = b;
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 인용 인식 태그 끝. 인용이 닫히지 않은 태그는 첫 `>` 에서 끝난 것으로 본다.
+fn tag_end_or_first_gt(lower: &str, at: usize) -> Option<usize> {
+    tag_end(lower.as_bytes(), at)
+        .or_else(|| lower[at..].find('>').map(|rel| at + rel))
+}
+
 /// 주석·PI·`<script>`·`<style>` 을 좌→우 단일 패스로 제거한다 (#14).
 /// 주석 안의 `<script>` 토큰과 script 안의 `<!--` 토큰이 서로를 삼키지 않도록
-/// 먼저 만난 구간을 통째로 건너뛴다. script/style 닫힘이 없으면 문서 끝까지가
-/// 본문이고, 짝이 틀린 닫힘(`</style>`, `</scriptx>`, `</script.foo>`)은
-/// 본문을 끝내지 않는다.
+/// 먼저 만난 구간을 통째로 건너뛴다. 일반 태그는 속성 인용을 인식해 통째로
+/// 복사하므로 속성값 안의 `<!--`·`<?`·`<script>` 리터럴이 구간 시작으로
+/// 오인되지 않는다. script/style 닫힘이 없으면 문서 끝까지가 본문이고,
+/// 짝이 틀린 닫힘(`</style>`, `</scriptx>`, `</script.foo>`)은 본문을
+/// 끝내지 않는다.
 fn strip_script_style(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -367,103 +409,150 @@ fn strip_script_style(html: &str) -> String {
     };
     let mut out = String::with_capacity(html.len());
     let mut pos = 0usize;
-    loop {
-        // 다음 구간 후보: 주석, PI, script, style 중 가장 먼저 오는 것.
-        let mut found: Option<(usize, &'static str)> = None;
-        for (needle, kind) in [
-            ("<!--", "comment"),
-            ("<?", "pi"),
-            ("<script", "script"),
-            ("<style", "style"),
-        ] {
-            let mut from = pos;
-            while let Some(rel) = lower[from..].find(needle) {
-                let at = from + rel;
-                if (kind == "script" || kind == "style")
-                    && !name_boundary(at + needle.len())
-                {
-                    from = at + needle.len();
+    while pos < html.len() {
+        let Some(rel) = lower[pos..].find('<') else {
+            out.push_str(&html[pos..]);
+            break;
+        };
+        let at = pos + rel;
+        out.push_str(&html[pos..at]);
+        let rest = &lower[at..];
+        if rest.starts_with("<!--") {
+            out.push(' ');
+            let Some(rel) = lower[at + 4..].find("-->") else {
+                return out;
+            };
+            pos = at + 4 + rel + 3;
+        } else if rest.starts_with("<?") {
+            out.push(' ');
+            let Some(rel) = lower[at + 2..].find("?>") else {
+                return out;
+            };
+            pos = at + 2 + rel + 2;
+        } else if let Some(name) = ["script", "style"].into_iter().find(|name| {
+            rest.starts_with(&format!("<{name}")) && name_boundary(at + 1 + name.len())
+        }) {
+            out.push(' ');
+            let Some(open_end) = tag_end_or_first_gt(&lower, at) else {
+                return out;
+            };
+            let close_needle = format!("</{name}");
+            let mut search_from = open_end + 1;
+            let close_at = loop {
+                let Some(close_rel) = lower[search_from..].find(&close_needle) else {
+                    return out;
+                };
+                let cand = search_from + close_rel;
+                if !name_boundary(cand + close_needle.len()) {
+                    search_from = cand + close_needle.len();
                     continue;
                 }
-                if found.is_none_or(|(best, _)| at < best) {
-                    found = Some((at, kind));
+                break cand;
+            };
+            let Some(close_end) = tag_end_or_first_gt(&lower, close_at) else {
+                return out;
+            };
+            pos = close_end + 1;
+        } else if bytes
+            .get(at + 1)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'!' || *b == b'/')
+        {
+            // 일반 태그는 인용 인식으로 통째 복사해 뒤 단계(br·셀·태그
+            // 제거)가 처리하게 한다. 닫는 `>` 가 없으면 나머지를 그대로 둔다.
+            match tag_end_or_first_gt(&lower, at) {
+                Some(end) => {
+                    out.push_str(&html[at..=end]);
+                    pos = end + 1;
                 }
-                break;
+                None => {
+                    out.push_str(&html[at..]);
+                    break;
+                }
             }
-        }
-        let Some((at, kind)) = found else {
-            out.push_str(&html[pos..]);
-            return out;
-        };
-        out.push_str(&html[pos..at]);
-        out.push(' ');
-        match kind {
-            "comment" => {
-                let Some(rel) = lower[at + 4..].find("-->") else {
-                    return out;
-                };
-                pos = at + 4 + rel + 3;
-            }
-            "pi" => {
-                let Some(rel) = lower[at + 2..].find("?>") else {
-                    return out;
-                };
-                pos = at + 2 + rel + 2;
-            }
-            name => {
-                let Some(open_rel) = lower[at..].find('>') else {
-                    return out;
-                };
-                let body_start = at + open_rel + 1;
-                let close_needle = format!("</{name}");
-                let mut search_from = body_start;
-                let close_at = loop {
-                    let Some(close_rel) = lower[search_from..].find(&close_needle) else {
-                        return out;
-                    };
-                    let cand = search_from + close_rel;
-                    if !name_boundary(cand + close_needle.len()) {
-                        search_from = cand + close_needle.len();
-                        continue;
-                    }
-                    break cand;
-                };
-                let Some(close_end_rel) = lower[close_at..].find('>') else {
-                    return out;
-                };
-                pos = close_at + close_end_rel + 1;
-            }
+        } else {
+            // 태그가 아닌 `<` (예: `<주문>`, `a < b`)는 그대로 둔다.
+            out.push('<');
+            pos = at + 1;
         }
     }
+    out
+}
+
+/// 남은 태그를 인용 인식으로 걷어낸다 (#14). 속성이 붙은 `<br class=...>` 는
+/// 줄바꿈, 표 셀 닫힘(`</td>`·`</th>`)은 탭 경계, 블록 닫힘은 줄바꿈,
+/// 그 밖의 태그는 공백이 된다. 속성값 안의 `>` 에서 태그가 끝나지 않으므로
+/// `title="<!-- x -->"` 같은 값의 조각이 텍스트로 남지 않는다. ASCII
+/// 영문자·`!` 로 시작하는 태그만 제거하고 `<주문>` 같은 한글 꺾쇠 표기는
+/// 보존한다.
+fn strip_tags(s: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut pos = 0usize;
+    while pos < s.len() {
+        let Some(rel) = lower[pos..].find('<') else {
+            out.push_str(&s[pos..]);
+            break;
+        };
+        let at = pos + rel;
+        out.push_str(&s[pos..at]);
+        let mut i = at + 1;
+        let closing = bytes.get(i) == Some(&b'/');
+        if closing {
+            i += 1;
+        }
+        let name_start = i;
+        if bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'!')
+        {
+            i += 1;
+            while bytes.get(i).is_some_and(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-')
+            }) {
+                i += 1;
+            }
+        }
+        let name = &lower[name_start..i];
+        // 이름 뒤 경계(공백·`/`·`>`)가 없으면 태그가 아니다.
+        let boundary = bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>');
+        let Some(end) = boundary.then(|| tag_end_or_first_gt(&lower, at)).flatten() else {
+            out.push('<');
+            pos = at + 1;
+            continue;
+        };
+        // 셀·블록 닫힘은 이름 뒤가 공백뿐일 때만 경계로 친다.
+        let bare_close = closing && bytes[i..end].iter().all(|b| b.is_ascii_whitespace());
+        let is_heading =
+            name.len() == 2 && name.starts_with('h') && name.as_bytes()[1].is_ascii_digit();
+        if !closing && name == "br" {
+            out.push('\n');
+        } else if bare_close && (name == "td" || name == "th") {
+            out.push('\t');
+        } else if bare_close
+            && (matches!(name, "p" | "div" | "tr" | "li") || is_heading)
+        {
+            out.push('\n');
+        } else {
+            out.push(' ');
+        }
+        pos = end + 1;
+    }
+    out
 }
 
 pub fn html_to_text(html: &str) -> String {
-    static RX_BR: OnceLock<Regex> = OnceLock::new();
-    static RX_CELL: OnceLock<Regex> = OnceLock::new();
-    static RX_BLOCK: OnceLock<Regex> = OnceLock::new();
-    static RX_TAG: OnceLock<Regex> = OnceLock::new();
     static RX_WS: OnceLock<Regex> = OnceLock::new();
-
-    // 속성이 붙은 `<br class=...>` 도 줄바꿈이다 (#14). `<brx>` 는 아니다.
-    let rx_br = RX_BR.get_or_init(|| Regex::new(r"(?i)<br(?:\s[^>]*)?/?>").unwrap());
-    // 표 셀 경계는 탭으로 남긴다. 빈 셀도 열 위치를 지키도록 탭이 연속될 수 있다.
-    let rx_cell = RX_CELL.get_or_init(|| Regex::new(r"(?i)</t[dh]\s*>").unwrap());
-    let rx_block =
-        RX_BLOCK.get_or_init(|| Regex::new(r"(?i)</(p|div|tr|li|h\d)\s*>").unwrap());
-    // ASCII 영문자·! 로 시작하는 HTML 태그만 제거하고 <주문>, <별표 1> 같은 한글 꺾쇠 표기는 보존한다.
-    let rx_tag = RX_TAG.get_or_init(|| {
-        Regex::new(r"</?[A-Za-z!][A-Za-z0-9:._-]*(?:\s[^>]*)?/?>").unwrap()
-    });
     let rx_ws = RX_WS.get_or_init(|| Regex::new(r"[ \u{00a0}]+").unwrap());
 
     // 주석·PI·script/style 은 단일 패스로 걷어 서로의 토큰을 삼키지 않게 한다.
     let s = strip_script_style(html);
     // 원본 탭은 셀 경계와 섞이지 않게 공백으로 접는다.
     let s = s.replace('\t', " ");
-    let s = rx_br.replace_all(&s, "\n");
-    let s = rx_cell.replace_all(&s, "\t");
-    let s = rx_block.replace_all(&s, "\n");
-    let s = rx_tag.replace_all(&s, " ");
+    // br·셀·블록 경계를 남기며 태그를 인용 인식으로 걷어낸다.
+    let s = strip_tags(&s);
     let s = unescape_html_entities(&s);
     s.split('\n')
         .map(|ln| {
@@ -1432,6 +1521,38 @@ mod tests {
         // 구두점 확장 닫힘·열림도 짝이 아니다 (리뷰 R2 NB-1).
         assert_eq!(html_to_text("<script>a</script.foo>누출</script>뒤"), "뒤");
         assert_eq!(html_to_text("<script.foo>본문</script.foo>"), "본문");
+    }
+
+    #[test]
+    fn html_to_text_ignores_comment_pi_literals_in_attribute_values() {
+        // 양성: 속성값 안의 <!-- · <? 리터럴은 주석·PI 구간이 아니므로
+        // 속성 조각이 남거나 뒤 본문이 잘리지 않는다 (#14 후속 NB-1).
+        assert_eq!(html_to_text(r#"<a title="<?">본문</a>"#), "본문");
+        assert_eq!(html_to_text(r#"<a title="<!--">본문</a>"#), "본문");
+        assert_eq!(html_to_text("<a title='<?'>본문</a>"), "본문");
+        assert_eq!(html_to_text("<a title='<!--'>본문</a>"), "본문");
+        // 닫힘 토큰까지 속성값 안에 있어도 구간으로 삼키지 않는다.
+        assert_eq!(html_to_text(r#"<a title="<!-- x -->">본문</a>"#), "본문");
+        assert_eq!(html_to_text(r#"<a title="<?pi?>">본문</a>"#), "본문");
+        // = 둘레 공백이 있어도 인용 속성값으로 인식한다.
+        assert_eq!(html_to_text(r#"<a title = " <? " >본문</a>"#), "본문");
+        // 같은 계열: 속성값 안의 <script> 리터럴도 script 구간이 아니다.
+        assert_eq!(html_to_text(r#"<div title="<script>">본문</div>"#), "본문");
+        // script 여는 태그의 속성값 안 닫힘 리터럴이 본문을 조기 종료하지 않는다.
+        assert_eq!(
+            html_to_text(r#"<script data-x="</script>">code</script>본문"#),
+            "본문"
+        );
+        // 음성: 태그 밖의 실제 주석·PI·script 는 여전히 제거된다.
+        assert_eq!(html_to_text("앞<!-- c -->본문<?pi x?>끝"), "앞 본문 끝");
+        assert_eq!(
+            html_to_text(r#"<a title="<?">본문</a><!-- c -->끝<script>x</script>마침"#),
+            "본문 끝 마침"
+        );
+        // 인용 없는 속성값의 아포스트로피가 인용 시작으로 오인되지 않는다.
+        assert_eq!(html_to_text("<a title=don't>본문</a>"), "본문");
+        // 인용이 닫히지 않은 태그도 본문을 잃지 않는다.
+        assert_eq!(html_to_text(r#"<a title="<?>본문"#), "본문");
     }
 
     #[test]
