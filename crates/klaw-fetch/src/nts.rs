@@ -406,6 +406,7 @@ fn tag_end(bytes: &[u8], at: usize) -> Option<usize> {
                 i += 1;
                 let mut seen_gt = false;
                 let mut lt_after_gt: Option<usize> = None;
+                let mut skipped_quote_after_gt = false;
                 loop {
                     let &b = bytes.get(i)?;
                     if b == q {
@@ -415,6 +416,12 @@ fn tag_end(bytes: &[u8], at: usize) -> Option<usize> {
                             n.is_ascii_whitespace() || *n == b'/' || *n == b'>'
                         });
                         if after_ok {
+                            // `>` 를 지난 뒤 본문 인용 부호를 건너뛴 적이
+                            // 있으면 이 후보는 본문 인용의 짝일 수 있어
+                            // 닫는 인용으로 인정하지 않고 폴백한다.
+                            if skipped_quote_after_gt {
+                                return None;
+                            }
                             // `>` 뒤 태그 시작이 있고 그 뒤에 또 다른 태그나
                             // 속성 `=` 가 이어지면, 닫히지 않은 인용이 뒤쪽
                             // 태그의 인용과 짝지은 것으로 보고 폴백한다.
@@ -422,12 +429,16 @@ fn tag_end(bytes: &[u8], at: usize) -> Option<usize> {
                             // 끝나는 정상 인용값은 그대로 인정한다.
                             if let Some(lt) = lt_after_gt {
                                 let seg = &bytes[lt..i];
-                                if seg[1..].contains(&b'<') || seg.contains(&b'=') {
+                                if seg[1..].contains(&b'<')
+                                    || seg.trim_ascii_end().ends_with(b"=")
+                                {
                                     return None;
                                 }
                             }
                             i += 1;
                             break;
+                        } else if seen_gt {
+                            skipped_quote_after_gt = true;
                         }
                     } else if b == b'>' {
                         seen_gt = true;
@@ -444,12 +455,22 @@ fn tag_end(bytes: &[u8], at: usize) -> Option<usize> {
                 }
             }
             _ => {
-                // 인용 없는 값: 공백·`>` 전까지가 값이고 인용 부호는 리터럴이다.
-                while bytes
-                    .get(i)
-                    .is_some_and(|b| !b.is_ascii_whitespace() && *b != b'>')
-                {
+                // 인용 없는 값: 공백·`>` 전까지가 값이고 인용 부호는
+                // 리터럴이다. 값 안 `<...>` 구간은 통째로 값으로 삼켜
+                // 닫는 `>` 가 본문으로 새지 않게 한다.
+                while let Some(&b) = bytes.get(i) {
+                    if b.is_ascii_whitespace() || b == b'>' {
+                        break;
+                    }
                     i += 1;
+                    if b == b'<' {
+                        while bytes.get(i).is_some_and(|n| *n != b'>') {
+                            i += 1;
+                        }
+                        if bytes.get(i) == Some(&b'>') {
+                            i += 1;
+                        }
+                    }
                 }
             }
         }
@@ -585,8 +606,10 @@ fn strip_tags(s: &str) -> String {
             }
         }
         let name = &lower[name_start..i];
-        // 이름 뒤 경계(공백·`/`·`>`)가 없으면 태그가 아니다.
-        let boundary = bytes
+        // 이름이 비면(`< b >`, `<>`) 태그가 아닌 일반 텍스트다.
+        // 이름 뒤 경계(공백·`/`·`>`)가 없어도 태그가 아니다.
+        let boundary = !name.is_empty()
+            && bytes
             .get(i)
             .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>');
         let Some(end) = boundary.then(|| tag_end_or_first_gt(&lower, at)).flatten() else {
@@ -1657,6 +1680,37 @@ mod tests {
             html_to_text(r#"<script data-x="a > </script>">code</script>본문"#),
             "본문"
         );
+        // > 뒤 본문 인용 부호를 건너뛴 닫히지 않은 인용도 본문을
+        // 삼키지 않는다 (리뷰 R2 BLK-1).
+        assert_eq!(
+            html_to_text(r#"<a title="unclosed>제1조 "정의" 서술>제2조"#),
+            "제1조 \"정의\" 서술>제2조"
+        );
+        assert_eq!(
+            html_to_text("<a title='abc>제1조 '정의' 서술>제2조"),
+            "제1조 '정의' 서술>제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<td title="unclosed>셀 "인용" 내용>다음"#),
+            "셀 \"인용\" 내용>다음"
+        );
+        // 비인용 값 안 <?·<!-- 구간 뒤 > 가 본문으로 새지 않는다.
+        assert_eq!(html_to_text("<a title=<?pi?>>본문"), "본문");
+        assert_eq!(html_to_text("<a title=<!--x-->>본문"), "본문");
+    }
+
+    #[test]
+    fn html_to_text_preserves_angle_bracket_text() {
+        // 양성: < 뒤 공백·숫자·한글은 태그가 아닌 일반 텍스트다 (리뷰 R2 BLK-2).
+        assert_eq!(html_to_text("<p>a < b > c</p>"), "a < b > c");
+        assert_eq!(html_to_text("<p>기준 10 < 20 > 5 적용</p>"), "기준 10 < 20 > 5 적용");
+        assert_eq!(html_to_text("a <> b"), "a <> b");
+        assert_eq!(
+            html_to_text("<table><tr><td>a < b > c</td><td>d</td></tr></table>"),
+            "a < b > c\td"
+        );
+        // 음성: 실제 태그는 여전히 제거된다.
+        assert_eq!(html_to_text("a <b> c"), "a c");
     }
 
     #[test]
