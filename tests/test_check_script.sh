@@ -75,6 +75,13 @@ case "${1:-}" in
     # 입력 XML 이 실제로 있어야 하고 출력 파일이 실제로 써져야 한다.
     # 경로를 다른 디렉터리로 바꾸는 변형이 여기서 걸린다.
     [ -f "$input" ] || exit 1
+    out_dir="${out%/*}"
+    if [ -n "$out" ] && [ -d "$out_dir" ] && [ ! -L "$out_dir" ]; then
+      emit_sig="$(stat -c '%d:%i:%a:%w' "$out_dir" 2>/dev/null || stat -f '%d:%i:%Lp:%B' "$out_dir" 2>/dev/null || printf 'unknown')"
+    else
+      emit_sig="non-dir"
+    fi
+    printf 'XML-DIR %s sig=[%s]\n' "$out_dir" "$emit_sig" >> "$check_log"
     # 입력 XML 존재만으로는 부족하다: 픽스처 전체를 바이트 단위로
     # 정확히 대조한다. 핵심 줄 부분집합 grep 이면 고정되지 않은
     # 래퍼·호 블록을 지우거나 루트 뒤에 쓰레기 줄을 붙여도 통과한다.
@@ -160,17 +167,26 @@ fi
 created="$("$real_mktemp" "$@")" || { printf 'MKTEMP %s => fail:\n' "$*" >> "$check_log"; exit 1; }
 if [ -n "$created" ] && [ -d "$created" ] && [ ! -L "$created" ]; then
   kind="dir"
+  dir_sig="$(stat -c '%d:%i:%a:%w' "$created" 2>/dev/null || stat -f '%d:%i:%Lp:%B' "$created" 2>/dev/null || printf 'unknown')"
 else
   kind="non-dir"
+  dir_sig="-"
 fi
-printf 'MKTEMP %s => %s:%s\n' "$*" "$kind" "$created" >> "$check_log"
+printf 'MKTEMP %s => %s:%s sig=[%s]\n' "$*" "$kind" "$created" "$dir_sig" >> "$check_log"
 printf '%s\n' "$created"
 EOS
 chmod +x "$work/fakebin/mktemp"
 printf '#!/usr/bin/env bash\ncheck_log=%q\nreal_rm=%q\nrm_fail_sentinel=%q\n' \
   "$work/check.log" "$real_rm" "$sentinel_dir/fake-rm-fail" > "$work/fakebin/rm"
 cat >> "$work/fakebin/rm" <<'EOS'
+rm_target="${@: -1}"
+if [ -n "$rm_target" ] && [ -d "$rm_target" ] && [ ! -L "$rm_target" ]; then
+  rm_sig="$(stat -c '%d:%i:%a:%w' "$rm_target" 2>/dev/null || stat -f '%d:%i:%Lp:%B' "$rm_target" 2>/dev/null || printf 'unknown')"
+else
+  rm_sig="-"
+fi
 printf 'RM %s\n' "$*" >> "$check_log"
+printf 'RM-DIR %s sig=[%s]\n' "$rm_target" "$rm_sig" >> "$check_log"
 [ -f "$rm_fail_sentinel" ] && exit 1
 exec "$real_rm" "$@"
 EOS
@@ -206,10 +222,11 @@ fi
 # 공허 통과 방지(INV-03): 자식 시험·스모크 호출이 실제로 실행됐는지 고정한다.
 # check.sh 에서 호출 줄을 지우면 아래 단언이 실패해야 한다.
 for marker in WRAPPER CHECKTEST; do
-  if grep -q "^$marker " "$work/check.log"; then
-    pass "check 자식 호출 실행됨: $marker"
+  marker_n="$(grep -c "^$marker OC=\[\] LAW=\[\] ASM=\[\] ASMFILE=\[\]$" "$work/check.log" || true)"
+  if [ "$marker_n" = "1" ]; then
+    pass "check 자식 호출 실행됨·인증키 없음: $marker"
   else
-    fail "check 자식 호출 실행됨: $marker (log=$(cat "$work/check.log"))"
+    fail "check 자식 호출 실행됨·인증키 없음: $marker (count=$marker_n, log=$(cat "$work/check.log"))"
   fi
 done
 # klaw-xml 스모크는 마커 존재만으로는 부족하다: 세 호출 중 하나를 지워도
@@ -270,6 +287,24 @@ case "$smoke_dir1" in
     ;;
   *) fail "스모크 임시 디렉터리 TMPDIR 아래 (dir=$smoke_dir1)" ;;
 esac
+if grep -q 'checkkey\|lawkey\|assemblykey\|assembly-key-file' "$work/check.log"; then
+  fail "키 export 실행에서 check 자식 프로세스 어디에도 인증키 없음 (log=$(cat "$work/check.log"))"
+else
+  pass "키 export 실행에서 check 자식 프로세스 어디에도 인증키 없음"
+fi
+if grep -q '^LEAK ' "$work/check.log"; then
+  fail "키 export 실행에서 check 자식 환경에 하네스 CHECK_LOG 미노출 (log=$(cat "$work/check.log"))"
+else
+  pass "키 export 실행에서 check 자식 환경에 하네스 CHECK_LOG 미노출"
+fi
+mktemp_sig1="$(sed -n 's/^MKTEMP .* => dir:[^ ]* sig=\[\(.*\)\]$/\1/p' "$work/check.log")"
+emit_sig1="$(sed -n 's/^XML-DIR [^ ]* sig=\[\(.*\)\]$/\1/p' "$work/check.log")"
+rm_sig1="$(sed -n 's/^RM-DIR [^ ]* sig=\[\(.*\)\]$/\1/p' "$work/check.log")"
+if [ -n "$mktemp_sig1" ] && [ "$mktemp_sig1" != "unknown" ] && [ "$mktemp_sig1" != "-" ] && [ "$mktemp_sig1" = "$emit_sig1" ] && [ "$mktemp_sig1" = "$rm_sig1" ]; then
+  pass "키 export 실행 스모크 디렉터리 생성 정체성 유지 (삭제 후 mkdir -p 재생성 없음)"
+else
+  fail "키 export 실행 스모크 디렉터리 생성 정체성 유지 (mktemp_sig=$mktemp_sig1, emit_sig=$emit_sig1, rm_sig=$rm_sig1, log=$(cat "$work/check.log"))"
+fi
 : > "$work/check.log"
 out="$(run_check)"; rc=$?
 emit_out2="$(sed -n 's/^XML emit-ast --out \([^ ]*\) .*/\1/p' "$work/check.log")"
@@ -292,11 +327,14 @@ fi
 # 생성됐는지(dir:<path>) 직접 확인하므로 --dry·-up$TMPDIR 같은 모든
 # dry-run 변형과 일반 파일 생성이 argv 정규식 없이 차단된다(#72 NB-1).
 mktemp_total="$(grep -c '^MKTEMP ' "$work/check.log" || true)"
-mktemp_created="$(sed -n 's/^MKTEMP .* => dir://p' "$work/check.log")"
-if [ "$mktemp_total" = "1" ] && [ -n "$mktemp_created" ] && [ "$mktemp_created" = "$smoke_dir2" ]; then
-  pass "스모크 임시 디렉터리를 mktemp -d 로 만듦 (실제 디렉터리 생성·경로 일치·dry-run 아님)"
+mktemp_created="$(sed -n 's/^MKTEMP .* => dir:\([^ ]*\) sig=\[.*\]$/\1/p' "$work/check.log")"
+mktemp_sig2="$(sed -n 's/^MKTEMP .* => dir:[^ ]* sig=\[\(.*\)\]$/\1/p' "$work/check.log")"
+emit_sig2="$(sed -n 's/^XML-DIR [^ ]* sig=\[\(.*\)\]$/\1/p' "$work/check.log")"
+rm_sig2="$(sed -n 's/^RM-DIR [^ ]* sig=\[\(.*\)\]$/\1/p' "$work/check.log")"
+if [ "$mktemp_total" = "1" ] && [ -n "$mktemp_created" ] && [ "$mktemp_created" = "$smoke_dir2" ] && [ -n "$mktemp_sig2" ] && [ "$mktemp_sig2" != "unknown" ] && [ "$mktemp_sig2" != "-" ] && [ "$mktemp_sig2" = "$emit_sig2" ] && [ "$mktemp_sig2" = "$rm_sig2" ]; then
+  pass "스모크 임시 디렉터리를 mktemp -d 로 만듦 (실제 디렉터리 생성·경로 및 정체성 유지·dry-run/재생성 아님)"
 else
-  fail "스모크 임시 디렉터리를 mktemp -d 로 만듦 (count=$mktemp_total, created=$mktemp_created, dir=$smoke_dir2, log=$(cat "$work/check.log"))"
+  fail "스모크 임시 디렉터리를 mktemp -d 로 만듦 (count=$mktemp_total, created=$mktemp_created, dir=$smoke_dir2, mktemp_sig=$mktemp_sig2, emit_sig=$emit_sig2, rm_sig=$rm_sig2, log=$(cat "$work/check.log"))"
 fi
 # 최종 rm -rf 는 성공 경로에서 정확히 1회, 스모크 디렉터리를 대상으로,
 # 스모크(XML 호출) 뒤에 실행돼야 한다. trap - EXIT 를 빼면 trap 의
