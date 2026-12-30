@@ -1,6 +1,6 @@
 # klaw-ingest Specification
 
-- Pinned `klaw-spec` tag: `v0.1.0` (`https://github.com/klaw-lean4/klaw-spec`)
+- Pinned `klaw-spec` tag: `v1.0.0` (`https://github.com/klaw-lean4/klaw-spec`)
 - Rust toolchain pin: `1.100.1` (`rust-toolchain.toml`)
 
 ## Provides
