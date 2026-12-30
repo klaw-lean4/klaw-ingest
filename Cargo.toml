@@ -8,12 +8,12 @@ chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 encoding_rs = "0.8"
 hex = "0.4"
-klaw-spec = { git = "https://github.com/klaw-lean4/klaw-spec.git", tag = "v0.1.1" }
+klaw-spec = { git = "https://github.com/klaw-lean4/klaw-spec.git", tag = "v0.1.2" }
 klaw-xml = { path = "crates/klaw-xml" }
 libc = "0.2"
 md-5 = "0.11"
 memchr = "2"
-quick-xml = "0.42"
+quick-xml = "0.43"
 rayon = "1"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "deflate", "gzip", "rustls-tls", "stream"] }
