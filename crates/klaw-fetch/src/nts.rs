@@ -488,6 +488,8 @@ fn is_html5_attr_name_byte(b: u8) -> bool {
 /// 닫히지 않은 인용이 뒤쪽 본문·태그의 인용과 짝지어 본문을 삼키지 않도록:
 /// - 속성 이름은 ASCII 식별자(`[A-Za-z_:][A-Za-z0-9_.:-]*`)를 허용하고, 그 밖의
 ///   HTML5 속성명(`1x`·`한글`·`-x`·`.x`·`@x` 등)은 `=` 가 뒤따를 때만 인정한다.
+///   HTML5 파싱 오류인 빈 속성명(`="a"`·`='a'`·`=a`)도 `=` 가 뒤따르는 값 있는
+///   속성으로 인정해 base 와 같은 태그 끝을 찾는다(nb-4).
 ///   닫는 인용 뒤 한글 본문·고립 인용 부호(`" 정의 ">`)·태그 밖 `<`·비식별 무값
 ///   속성 조각(`" 1>`)이 오면 `None` 으로 폴백한다.
 /// - 인용값 앞부분의 균형 잡힌 중첩 요소(`<b>...</b>`, `<a href='/x'>...</a>`)는
@@ -562,6 +564,10 @@ fn tag_end(bytes: &[u8], at: usize) -> Option<usize> {
                 }
                 i = eq;
             }
+            // HTML5 파싱 오류인 빈 속성명(`="a"`·`='a'`·`=a`)은 base 와 같이
+            // `=` 뒤 값을 속성값으로 인정한다. 여기서 거부하면 `tag_end` 가 첫 `>`
+            // (인용값 안의 `>`)로 폴백해 `c">제1조` 같은 잔여 조각이 본문에 남는다(nb-4).
+            Some(&b'=') => {}
             _ => return None,
         }
         while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
@@ -2152,6 +2158,111 @@ mod tests {
         assert_eq!(
             html_to_text(r#"<script data-x="unclosed></script><br>">제2조"#),
             "\"\u{003e}제2조"
+        );
+    }
+
+    #[test]
+    fn html_to_text_accepts_empty_attribute_name_like_base() {
+        // nb-4: 빈 속성명(`="a"`·`='a'`·`=a`) 뒤 인용값 안에 `>` 가 있어도
+        // base(7e5a8a6)처럼 태그 끝을 찾아 잔여 속성 조각(`c">`)을 본문에 남기지 않는다.
+        assert_eq!(
+            html_to_text(r#"<div ="a" y="b > c">제1조</div>제2조"#),
+            "제1조\n제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<div data-x="<script>a" ="a" y="b > c">제1조</div>제2조"#),
+            "제1조\n제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<div ='a' y='b > c'>제1조</div>제2조"#),
+            "제1조\n제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<p ="a" title="x > y">제1조</p>제2조"#),
+            "제1조\n제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<div ="a" y="b > c">제1조 <b>강조</b></div>제2조"#),
+            "제1조 강조\n제2조"
+        );
+        // 비인용 값·공백·빈 문자열·연속 `=` 변형과 다른 태그에서도 base 와 같다.
+        assert_eq!(
+            html_to_text(r#"<div =a y="b > c">제1조</div>제2조"#),
+            "제1조\n제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<div = "a" y="b > c">제1조</div>제2조"#),
+            "제1조\n제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<div ="" y="b > c">제1조</div>제2조"#),
+            "제1조\n제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<div =="a" y="b > c">제1조</div>제2조"#),
+            "제1조\n제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<div == y="b > c">제1조</div>제2조"#),
+            "제1조\n제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<span ="x" data-v="<b>1</b>">제1조</span>제2조"#),
+            "제1조 제2조"
+        );
+        // 닫히지 않은 빈 속성명 인용은 base 처럼 첫 `>` 로 폴백해 본문을 지킨다.
+        assert_eq!(
+            html_to_text(r#"<div ='a" y="b > c">제1조</div>제2조"#),
+            "c\">제1조\n제2조"
+        );
+    }
+
+    #[test]
+    fn html_to_text_attribute_name_byte_guards_hold() {
+        // P-M4(nts.rs:480) 사멸용: `is_html5_attr_name_byte` 가 속성명 시작에서
+        // 인용 부호·`<`·`>`·`/`·제어문자·공백을 거부해야 폴백 경로(본문 보존 우선)가
+        // 유지된다. 각 제외 항목을 하나씩 풀면 아래 출력이 달라진다.
+        assert_eq!(
+            html_to_text(r#"<a title="unclosed>제1조 " "x=1">제2조"#),
+            "제1조 \" \"x=1\">제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<div '=2 y="b > c">제1조</div>제2조"#),
+            "c\">제1조\n제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<div <=2 y="b > c">제1조</div>제2조"#),
+            "c\">제1조\n제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<div 1x>=1 y="b > c">제1조</div>제2조"#),
+            "=1 y=\"b > c\">제1조\n제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<div 1x/y=1 y="b > c">제1조</div>제2조"#),
+            "c\">제1조\n제2조"
+        );
+        assert_eq!(
+            html_to_text("<div a=\"1\" \u{0001}x=1 y=\"b > c\">제1조</div>제2조"),
+            "c\">제1조\n제2조"
+        );
+        assert_eq!(
+            html_to_text(r#"<div 1 x=1 y="b > c">제1조</div>제2조"#),
+            "c\">제1조\n제2조"
+        );
+    }
+
+    #[test]
+    fn html_to_text_inner_elem_scan_excludes_script_and_style() {
+        // P-M6(nts.rs:436) 사멸용: 인용값 안 중첩 요소 스캔이 `script`/`style` 을
+        // 제외해야 그 안의 `>` 를 본문 경계로 오인해 조각을 통째로 삼키지 않는다.
+        assert_eq!(
+            html_to_text(r#"<a title="<style>.a{}</style> a > b" class="c">본문</a>제1조"#),
+            ".a{} a > b\" class=\"c\">본문 제1조"
+        );
+        assert_eq!(
+            html_to_text(r#"<a title="<script>x</script> a > b" class="c">본문</a>제1조"#),
+            "x a > b\" class=\"c\">본문 제1조"
         );
     }
 
