@@ -474,7 +474,7 @@ fn exp_expand(lo: &Ref3, hi: Option<&Ref3>, arts: &[&Art]) -> Vec<Ref3> {
     set.into_iter().collect()
 }
 
-fn exp_marks(text: &str, only_whole: bool) -> Vec<String> {
+fn exp_marks(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for c in rx().amend_mark.captures_iter(text) {
         let full = c.get(0).unwrap().as_str();
@@ -484,9 +484,6 @@ fn exp_marks(text: &str, only_whole: bool) -> Vec<String> {
         chars.next();
         let k = chars.as_str();
         if k.starts_with("제목개정") {
-            continue;
-        }
-        if only_whole && !(k.starts_with("전문개정") || k.starts_with("본조신설")) {
             continue;
         }
         let inner = c.get(1).map_or("", |g| g.as_str());
@@ -550,7 +547,7 @@ fn exp_last_mark(tgt: &Ref3, arts: &[&Art], notes: &BTreeMap<Int, String>) -> (S
                 }
             }
             for t in scope {
-                marks.extend(exp_marks(t, false));
+                marks.extend(exp_marks(t));
                 moves.extend(exp_move_dates(t));
             }
             continue;
@@ -570,9 +567,9 @@ fn exp_last_mark(tgt: &Ref3, arts: &[&Art], notes: &BTreeMap<Int, String>) -> (S
         let mut whole = body.join(" ");
         whole.push(' ');
         whole.push_str(note);
-        marks.extend(exp_marks(&whole, false));
-        marks.extend(exp_marks(&a.text, false));
-        marks.extend(exp_marks(note, false));
+        marks.extend(exp_marks(&whole));
+        marks.extend(exp_marks(&a.text));
+        marks.extend(exp_marks(note));
         moves.extend(exp_move_dates(&whole));
     }
     (marks.into_iter().max().unwrap_or_default(), moves.into_iter().max().unwrap_or_default())
