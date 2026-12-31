@@ -2699,6 +2699,92 @@ mod tests {
     }
 
     #[test]
+    fn is_valid_nts_staged_xml_empty_and_nested_identity_guards() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_14_staged_empty_nested_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, body: &str| {
+            let p = dir.join(name);
+            fs::write(&p, body).unwrap();
+            p
+        };
+
+        // [P9] 빈 신원요소: 기대 serial 이 "" 이어도 빈 신원요소는 인정하지 않는다.
+        // `is_valid_nts_staged_xml` 의 `!got.is_empty()` 가드를 고정한다.
+        let empty = write(
+            "empty.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecService><판례정보일련번호></판례정보일련번호><사건명>A</사건명></PrecService>",
+        );
+        assert!(fs::metadata(&empty).unwrap().len() >= 40);
+        assert!(!is_valid_nts_staged_xml(
+            &empty,
+            "PrecService",
+            "판례정보일련번호",
+            ""
+        ));
+        let self_closed = write(
+            "self.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecService><판례정보일련번호/><사건명>A</사건명></PrecService>",
+        );
+        assert!(!is_valid_nts_staged_xml(
+            &self_closed,
+            "PrecService",
+            "판례정보일련번호",
+            ""
+        ));
+        // 양성 대조(INV-10): 빈 요소가 아닌 신원값은 그대로 인정한다.
+        let ok = write(
+            "ok.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecService><판례정보일련번호>101</판례정보일련번호><사건명>A</사건명></PrecService>",
+        );
+        assert!(is_valid_nts_staged_xml(
+            &ok,
+            "PrecService",
+            "판례정보일련번호",
+            "101"
+        ));
+
+        // [P10] 중첩 신원요소: 신원 태그가 신원 태그 안에 중첩되면 인정하지 않는다.
+        // `root_direct_child_text` 의 `active && stack.len() >= 2` 깊이 가드를 고정한다.
+        let nested_text_first = write(
+            "nested_text_first.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecService><판례정보일련번호>101<판례정보일련번호>202</판례정보일련번호></판례정보일련번호><사건명>A</사건명></PrecService>",
+        );
+        assert!(fs::metadata(&nested_text_first).unwrap().len() >= 40);
+        assert!(!is_valid_nts_staged_xml(
+            &nested_text_first,
+            "PrecService",
+            "판례정보일련번호",
+            "101"
+        ));
+        let nested_empty_inner = write(
+            "nested_empty_inner.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecService><판례정보일련번호>101<판례정보일련번호/></판례정보일련번호><사건명>A</사건명></PrecService>",
+        );
+        assert!(!is_valid_nts_staged_xml(
+            &nested_empty_inner,
+            "PrecService",
+            "판례정보일련번호",
+            "101"
+        ));
+        let nested_text_inner = write(
+            "nested_text_inner.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecService><판례정보일련번호><판례정보일련번호>101</판례정보일련번호></판례정보일련번호><사건명>A</사건명></PrecService>",
+        );
+        assert!(!is_valid_nts_staged_xml(
+            &nested_text_inner,
+            "PrecService",
+            "판례정보일련번호",
+            "101"
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn is_valid_nts_xml_bytes_entity_and_char_refs() {
         // 양성: 사전정의 엔티티와 유효한 문자 참조는 통과한다.
         let ok = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><a>1 &amp; 2 &lt; 3 &#65;&#x42;</a></PrecService>"#.as_bytes();
