@@ -1127,6 +1127,96 @@ pub fn is_valid_nts_xml_bytes(bytes: &[u8], expected_root: &str) -> bool {
         && has_child_element
 }
 
+/// 루트의 직계 자식 `tag` 요소에 담긴 텍스트를 돌려준다 (#14, 스테이징 XML 신원 대조).
+/// 요소가 없거나, 비어 있거나, 중첩 요소를 품고 있으면 `None`.
+fn root_direct_child_text(bytes: &[u8], tag: &str) -> Option<String> {
+    let mut trimmed = bytes;
+    if trimmed.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        trimmed = &trimmed[3..];
+    }
+    let mut reader = Reader::from_reader(trimmed);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut active = false;
+    let mut text = String::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = e.name().as_ref().to_owned();
+                if stack.len() == 1 && !active && name == tag {
+                    active = true;
+                    text.clear();
+                } else if active && stack.len() >= 2 {
+                    return None;
+                }
+                stack.push(name);
+            }
+            Ok(Event::Empty(e)) => {
+                let name = e.name().as_ref().to_owned();
+                if stack.len() == 1 && !active && name == tag {
+                    return Some(String::new());
+                }
+                if active && !stack.is_empty() {
+                    return None;
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if active && stack.len() == 2 {
+                    let s: &str = t.as_ref();
+                    text.push_str(s);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if active && stack.len() == 2 {
+                    match resolve_general_ref(&r) {
+                        Ok(s) => text.push_str(&s),
+                        Err(_) => return None,
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if active && stack.len() == 2 {
+                    let s: &str = e.as_ref();
+                    text.push_str(s);
+                }
+            }
+            Ok(Event::End(_)) => {
+                stack.pop();
+                if active && stack.len() == 1 {
+                    return Some(text.trim().to_string());
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => return None,
+            _ => {}
+        }
+        buf.clear();
+    }
+    None
+}
+
+/// 이미 있는 NTS 스테이징 XML 을 완료로 보고 건너뛰어도 되는지 검증한다 (#14).
+/// 루트 이름과 자식 존재만 보던 종전 검사에 더해, 루트 직계 자식인 일련번호 태그
+/// (`serial_tag`)의 값이 요청한 `expected_serial` 과 같아야 한다. 다른 사건의 본문이
+/// 요청 serial 이름으로 저장된 것을 완료로 세면 침묵 오염이 남는다(INV-03, INV-04).
+#[allow(dead_code)]
+pub fn is_valid_nts_staged_xml(
+    path: &Path,
+    expected_root: &str,
+    serial_tag: &str,
+    expected_serial: &str,
+) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    if !is_valid_nts_xml_bytes(&bytes, expected_root) {
+        return false;
+    }
+    root_direct_child_text(&bytes, serial_tag)
+        .is_some_and(|got| !got.is_empty() && got == expected_serial.trim())
+}
+
 fn looks_like_error_html(body: &str) -> bool {
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -2475,6 +2565,48 @@ mod tests {
         assert!(!is_valid_nts_xml_bytes(empty_pair, "PrecService"));
         let multi_root = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><a>1</a></PrecService><PrecService><a>2</a></PrecService>"#.as_bytes();
         assert!(!is_valid_nts_xml_bytes(multi_root, "PrecService"));
+    }
+
+    #[test]
+    fn is_valid_nts_staged_xml_requires_matching_serial() {
+        let dir = std::env::temp_dir().join(format!("klaw_14_staged_id_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let prec = dir.join("101.xml");
+        fs::write(
+            &prec,
+            r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>101</판례정보일련번호><사건명><![CDATA[A]]></사건명></PrecService>"#,
+        )
+        .unwrap();
+        // 양성 대조(INV-10): 루트·직계 신원 태그가 모두 맞으면 재사용한다.
+        assert!(is_valid_nts_staged_xml(&prec, "PrecService", "판례정보일련번호", "101"));
+        // 음성 대조: 다른 사건의 본문(일련번호 불일치)·루트 불일치는 재사용하면 안 된다.
+        assert!(!is_valid_nts_staged_xml(&prec, "PrecService", "판례정보일련번호", "102"));
+        assert!(!is_valid_nts_staged_xml(&prec, "CgmExpcService", "판례정보일련번호", "101"));
+        // 신원 태그가 없거나 비었거나 중첩 요소 안에 있으면 인정하지 않는다.
+        for (name, body) in [
+            ("missing.xml", "<PrecService><사건명>A</사건명></PrecService>"),
+            ("empty.xml", "<PrecService><판례정보일련번호></판례정보일련번호><사건명>A</사건명></PrecService>"),
+            ("self.xml", "<PrecService><판례정보일련번호/><사건명>A</사건명></PrecService>"),
+            ("nested.xml", "<PrecService><기본정보><판례정보일련번호>101</판례정보일련번호></기본정보></PrecService>"),
+        ] {
+            let p = dir.join(name);
+            fs::write(&p, format!(r#"<?xml version="1.0" encoding="UTF-8"?>{} "#, body)).unwrap();
+            assert!(
+                !is_valid_nts_staged_xml(&p, "PrecService", "판례정보일련번호", "101"),
+                "{name} must not be accepted as serial 101"
+            );
+        }
+        // 법령해석(CgmExpcService)은 법령해석일련번호로 대조한다.
+        let cgm = dir.join("620001.xml");
+        fs::write(
+            &cgm,
+            r#"<?xml version="1.0" encoding="UTF-8"?><CgmExpcService><법령해석일련번호>620001</법령해석일련번호><안건명><![CDATA[A]]></안건명></CgmExpcService>"#,
+        )
+        .unwrap();
+        assert!(is_valid_nts_staged_xml(&cgm, "CgmExpcService", "법령해석일련번호", "620001"));
+        assert!(!is_valid_nts_staged_xml(&cgm, "CgmExpcService", "법령해석일련번호", "620002"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use chrono::Local;
 use clap::{Parser, Subcommand};
 use fsutil::{is_safe_serial, safe_body_path};
 use nts::{
-    extract_dcm_id, is_valid_nts_xml, load_prec_evt_map_from_list_dir, make_nts_client,
+    extract_dcm_id, is_valid_nts_staged_xml, load_prec_evt_map_from_list_dir, make_nts_client,
     scrape_cgm_expc_one, scrape_prec_one, validate_nts_endpoint_url, write_xml_atomic, CgmMeta, EvtInfo, NtsEndpointConfig,
     RETRY_BACKOFF_SECS, SOURCE_NTS, STATUS_EMPTY, STATUS_NO_DCM_ID, STATUS_OK,
 };
@@ -210,7 +210,7 @@ fn load_cgm_items(
             ));
         }
         let dst = staging_xml_path(staging, &serial)?;
-        if is_valid_nts_xml(&dst, "CgmExpcService") {
+        if is_valid_nts_staged_xml(&dst, "CgmExpcService", "법령해석일련번호", &serial) {
             continue;
         }
         let link_opt = d
@@ -434,7 +434,7 @@ async fn main() -> Result<()> {
                         continue;
                     }
                     let out = staging_xml_path(&staging, &s)?;
-                    if is_valid_nts_xml(&out, "PrecService") {
+                    if is_valid_nts_staged_xml(&out, "PrecService", "판례정보일련번호", &s) {
                         continue;
                     }
                     serials.push(s);
