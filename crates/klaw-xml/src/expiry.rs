@@ -527,11 +527,11 @@ fn exp_last_mark(tgt: &Ref3, arts: &[&Art], notes: &BTreeMap<Int, String>) -> (S
         if &a.code != code {
             continue;
         }
+        let mut scope: Vec<&str> = vec![&a.text];
         if is_para_or_item {
             // 항·호 대상이면 그 항·호(와 조 제목 행)만 본다. 같은 조 다른 항의 이동·
             // 전문개정이나 조문참고자료의 개정 표지는 대상과 무관한 이력이므로
             // 대상의 moved/reamended 판정에 쓰지 않는다 (ingest#15).
-            let mut scope: Vec<&str> = vec![&a.text];
             for p in &a.paras {
                 if &p.no != para {
                     continue;
@@ -546,31 +546,25 @@ fn exp_last_mark(tgt: &Ref3, arts: &[&Art], notes: &BTreeMap<Int, String>) -> (S
                     }
                 }
             }
-            for t in scope {
-                marks.extend(exp_marks(t));
-                moves.extend(exp_move_dates(t));
-            }
-            continue;
-        }
-        // 조 전체 대상(항·호 없음)이면 조 본문과 조문참고자료 전체가 대상이다.
-        let mut body: Vec<&str> = Vec::new();
-        body.push(&a.text);
-        for p in &a.paras {
-            body.push(&p.text);
-            for it in &p.items {
-                body.push(&it.text);
-                for sb in &it.subs {
-                    body.push(&sb.text);
+        } else {
+            // 조 전체 대상(항·호 없음)이면 조 본문 각 단위와 조문참고자료를 중복 없이 한 번씩만 본다 (#99).
+            // 공백 결합 문자열(`whole`)만 스캔하면 앞 단위의 미닫힘 `<제목개정 ...` 표지가
+            // 뒤 단위(`항내용`·`조문참고자료`)의 실제 `<개정 ...>` 표지까지 삼켜 reamended를 놓친다.
+            for p in &a.paras {
+                scope.push(&p.text);
+                for it in &p.items {
+                    scope.push(&it.text);
+                    for sb in &it.subs {
+                        scope.push(&sb.text);
+                    }
                 }
             }
+            scope.push(note);
         }
-        let mut whole = body.join(" ");
-        whole.push(' ');
-        whole.push_str(note);
-        marks.extend(exp_marks(&whole));
-        marks.extend(exp_marks(&a.text));
-        marks.extend(exp_marks(note));
-        moves.extend(exp_move_dates(&whole));
+        for t in scope {
+            marks.extend(exp_marks(t));
+            moves.extend(exp_move_dates(t));
+        }
     }
     (marks.into_iter().max().unwrap_or_default(), moves.into_iter().max().unwrap_or_default())
 }
@@ -1160,5 +1154,192 @@ mod tests {
         assert_eq!(moved.len(), 4, "제58조·제64조(자신)·제66조(조 대상)·제69조(조 제목 행)의 늦은 이동만 moved여야 한다: skipped={skipped:?}");
         let reamended: Vec<_> = law.expiry.skipped.iter().filter(|s| s.why == "reamended").collect();
         assert_eq!(reamended.len(), 5, "제59조·제60조·제63조(자신)·제67조·제68조(조 대상)만 reamended여야 한다: skipped={skipped:?}");
+    }
+
+    #[test]
+    fn expiry_title_amend_mark_is_ignored_and_article_segments_do_not_bleed_99() {
+        // ingest#99 후속 (INV-05·INV-10):
+        // (1) 공포일(2018. 3. 20.) 이후의 `제목개정` 표지(내부 공백·전각 괄호·조/항/호/조문참고자료)는
+        //     만료 대상을 `reamended`로 탈락시키지 않되, 같은 단위에 실제 `개정/신설/전문개정/본조신설`이
+        //     함께 있거나 하위 항·호·목·조문참고자료에 늦은 개정이 있으면 그대로 `reamended`로 막는다.
+        // (2) 조 전체 경로가 각 XML 단위를 중복 없이 한 번씩 개별 스캔해, 앞 단위(`조문내용`)의 미닫힘
+        //     `&lt;제목개정 ...` 표지가 뒤 단위(`항내용`·`조문참고자료`)의 실제 `&lt;개정 ...&gt;`을 삼키지 않는다.
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<법령>
+  <기본정보>
+    <법령ID>999099</법령ID>
+    <법령명_한글>제목개정기한시험법</법령명_한글>
+    <법종구분>법률</법종구분>
+    <시행일자>20260101</시행일자>
+  </기본정보>
+  <조문>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>10</조문번호>
+      <조문내용>제10조(시험) 기준을 지킨다. &lt;개정 2018. 3. 20.&gt; [제목개정 2021. 5. 5.]</조문내용>
+    </조문단위>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>11</조문번호>
+      <조문내용>제11조(공백 표지) &lt; 제 목 개 정 2021. 5. 5. &gt;</조문내용>
+      <항>
+        <항번호>①</항번호>
+        <항내용>① 기준을 지킨다. 〔제목개정 2021. 5. 6.〕</항내용>
+      </항>
+    </조문단위>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>12</조문번호>
+      <조문내용>제12조(참고자료 제목개정) 기준을 지킨다. &lt;개정 2018. 3. 20.&gt;</조문내용>
+      <호>
+        <호번호>1.</호번호>
+        <호내용>1. 세부 기준 〈제목개정 2021. 5. 7.〉</호내용>
+      </호>
+      <조문참고자료>[제목개정 2021. 5. 8.]</조문참고자료>
+    </조문단위>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>13</조문번호>
+      <조문내용>제13조(제목개정과 본문개정 동시) 기준을 지킨다. [제목개정 2021. 5. 5.] &lt;개정 2021. 6. 1.&gt;</조문내용>
+    </조문단위>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>14</조문번호>
+      <조문내용>제14조(신설 대조) 기준을 지킨다. &lt;신설 2021. 5. 5.&gt;</조문내용>
+    </조문단위>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>15</조문번호>
+      <조문내용>제15조(전문개정 대조) 기준을 지킨다. 〔 전 문 개 정 2021. 5. 5. 〕</조문내용>
+    </조문단위>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>16</조문번호>
+      <조문내용>제16조(본조신설 대조) 기준을 지킨다. [본조신설 2021. 5. 5.]</조문내용>
+    </조문단위>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>17</조문번호>
+      <조문내용>제17조(항 개정 대조)</조문내용>
+      <항>
+        <항번호>①</항번호>
+        <항내용>① 기준을 지킨다. &lt;개정 2021. 5. 5.&gt;</항내용>
+      </항>
+    </조문단위>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>18</조문번호>
+      <조문내용>제18조(호 개정 대조)</조문내용>
+      <항>
+        <항번호>①</항번호>
+        <항내용>① 다음 각 호와 같다.</항내용>
+        <호>
+          <호번호>1.</호번호>
+          <호내용>1. 기준 &lt;개정 2021. 5. 5.&gt;</호내용>
+        </호>
+      </항>
+    </조문단위>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>19</조문번호>
+      <조문내용>제19조(목 개정 대조)</조문내용>
+      <항>
+        <항번호>①</항번호>
+        <항내용>① 다음 각 호와 같다.</항내용>
+        <호>
+          <호번호>1.</호번호>
+          <호내용>1. 세부</호내용>
+          <목><목번호>가.</목번호><목내용>가. 목 기준 &lt;개정 2021. 5. 5.&gt;</목내용></목>
+        </호>
+      </항>
+    </조문단위>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>20</조문번호>
+      <조문내용>제20조(참고자료 개정 대조) 기준을 지킨다.</조문내용>
+      <조문참고자료>&lt;개정 2021. 5. 5.&gt;</조문참고자료>
+    </조문단위>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>21</조문번호>
+      <조문내용>제21조(미닫힘 제목개정 뒤 항 개정) &lt;제목개정 2018. 3. 20.</조문내용>
+      <항>
+        <항번호>①</항번호>
+        <항내용>① 기준을 지킨다. &lt;개정 2021. 6. 1.&gt;</항내용>
+      </항>
+    </조문단위>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>22</조문번호>
+      <조문내용>제22조(미닫힘 제목개정 뒤 참고자료 개정) &lt;제목개정 2018. 3. 20.</조문내용>
+      <조문참고자료>&lt;개정 2021. 6. 1.&gt;</조문참고자료>
+    </조문단위>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>23</조문번호>
+      <조문내용>제23조(참고자료 이동 대조) 기준을 지킨다.</조문내용>
+      <조문참고자료>[2021. 2. 1.에서 이동]</조문참고자료>
+    </조문단위>
+  </조문>
+  <부칙>
+    <부칙단위>
+      <부칙공포일자>20180320</부칙공포일자>
+      <부칙내용>부칙 &lt;제1호, 2018. 3. 20.&gt;
+제2조(유효기간) 제10조, 제11조제1항, 제12조, 제13조, 제14조, 제15조, 제16조, 제17조, 제18조, 제19조, 제20조, 제21조, 제22조 및 제23조의 개정규정은 2022년 12월 31일까지 효력을 가진다.</부칙내용>
+    </부칙단위>
+  </부칙>
+</법령>"#;
+        let law = parse_law_bytes("test_99_title_amend.xml", xml.as_bytes(), false, None, false)
+            .expect("law parsed");
+        let target_tuples: Vec<(crate::py::Int, crate::py::Int, Option<[i64; 3]>)> = law
+            .expiry
+            .targets
+            .iter()
+            .map(|t| (t.art.clone(), t.para.clone(), t.mark))
+            .collect();
+        assert_eq!(
+            target_tuples,
+            vec![
+                (crate::py::Int::Small(10000), crate::py::Int::Small(0), Some([2018, 3, 20])),
+                (crate::py::Int::Small(11000), crate::py::Int::Small(1), None),
+                (crate::py::Int::Small(12000), crate::py::Int::Small(0), Some([2018, 3, 20])),
+            ],
+            "제목개정 표지만 있는 조항(10·11①·12)만 만료 대상으로 보존되어야 한다: targets={target_tuples:?}"
+        );
+        let reamended_arts: Vec<crate::py::Int> = law
+            .expiry
+            .skipped
+            .iter()
+            .filter(|s| s.why == "reamended")
+            .filter_map(|s| s.tgt.as_ref().map(|t| t.0.clone()))
+            .collect();
+        assert_eq!(
+            reamended_arts,
+            vec![
+                crate::py::Int::Small(13000),
+                crate::py::Int::Small(14000),
+                crate::py::Int::Small(15000),
+                crate::py::Int::Small(16000),
+                crate::py::Int::Small(17000),
+                crate::py::Int::Small(18000),
+                crate::py::Int::Small(19000),
+                crate::py::Int::Small(20000),
+                crate::py::Int::Small(21000),
+                crate::py::Int::Small(22000),
+            ],
+            "실제 개정·신설·전문개정·본조신설 및 단위 격리 대상(13..22)은 모두 reamended여야 한다"
+        );
+        let moved_arts: Vec<crate::py::Int> = law
+            .expiry
+            .skipped
+            .iter()
+            .filter(|s| s.why == "moved")
+            .filter_map(|s| s.tgt.as_ref().map(|t| t.0.clone()))
+            .collect();
+        assert_eq!(
+            moved_arts,
+            vec![crate::py::Int::Small(23000)],
+            "참고자료 이동 표지(23)는 moved여야 한다"
+        );
     }
 }
