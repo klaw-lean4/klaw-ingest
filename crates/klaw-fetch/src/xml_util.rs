@@ -676,6 +676,108 @@ fn ordin_kind_code_allowed(
     kind_vals.iter().all(|v| norm_ws_stripped(v) == got_kind)
 }
 
+/// `prec` 카탈로그의 사건번호는 대표 사건번호 하나이고 본문 `<사건번호>` 는
+/// 병합·반소·참가 사건까지 쉼표로 나열한 목록일 수 있다 (#14, 2026-12-31
+/// 스냅샷 수집 실패 4,318건 중 4,275건이 이 불일치였다). 실측 분해:
+///
+/// - 3,486건: 첫 토큰이 카탈로그 사건번호와 정확히 같고 뒤에 병합 사건이
+///   붙는다. 뒤 토큰은 전체 사건번호(`2026전도71`)이거나 연도·사건종류를
+///   생략한 번호만(`218245`)이거나 `(병합)`·`(반소)` 등 괄호 주석이 붙는다.
+/// - 561건: 첫 토큰에 `(본소)`·`(분리)` 같은 괄호 주석만 붙어 있다.
+/// - 179건: 첫 토큰 앞에 `(창원)` 같은 지원(支院) 괄호 접두사가 붙어 있다.
+///
+/// 위 4,226건 중 끝 쉼표로 빈 토큰이 생기는 1건을 빼면, 첫 토큰에서 괄호
+/// 접두사·주석을 떼면 카탈로그 사건번호와 정확히 일치한다(허용 4,225건).
+/// 나머지 50건(끝 쉼표 1건 포함)은
+/// 카탈로그 자체가 목록이거나(`2021두51973,2021두51980(병합),…` vs 본문
+/// 대표번호 하나), 분리번호(`2018노723-1(분리)`)·범위 표기(`80다3155~3160`)·
+/// 카탈로그 오염(`대법원`, `>2019두58896`)처럼 의미가 확정되지 않아 허용하지
+/// 않는다(fail-closed). 허용 범위를 최소로 좁힌다:
+///
+/// - 타깃은 `prec` 뿐이다. `detc`·`decc` 의 사건번호는 실측 전까지 정확
+///   일치를 유지한다.
+/// - 카탈로그 사건번호 자체가 단일 토큰이어야 한다(쉼표·괄호 없음). 목록
+///   카탈로그를 대표번호 본문으로 통과시키면 병합 사건이 침묵 누락된다.
+/// - 본문 목록의 첫 토큰에서 괄호 접두사 하나와 괄호 주석을 떼면 카탈로그
+///   사건번호와 정확히 같아야 한다. 순서가 바뀌어 대표번호가 뒤에 있거나
+///   목록에 없으면 거부한다. 뒤 토큰은 본문 원문 그대로 보존되므로 형태를
+///   강제하지 않되, 빈 토큰(연속·끝 쉼표)은 목록 손상으로 보고 거부한다.
+/// - 버전 신원은 serial 이 근거다. 본문에 `<판례정보일련번호>` 또는
+///   `<판례일련번호>` 가 실제로 존재해 전부 카탈로그와 일치할 때만 허용한다.
+///   다른 판례 본문은 serial 불일치로 이미 거부되며, 태그가 없어 대조를
+///   건너뛴 경우도 허용하지 않는다.
+/// - 사건번호 값에 서로 다른 값이 섞여 있으면 허용하지 않는다.
+fn prec_case_number_list_allowed(
+    spec: &TargetSpec,
+    top_fields: &HashMap<String, Vec<String>>,
+    item: &CatalogItem,
+    expected_serial: &str,
+    want_kind: &str,
+    got_kind: &str,
+) -> bool {
+    if spec.dir_name != "prec" {
+        return false;
+    }
+    // 카탈로그가 목록·주석 형태면 대표번호 하나로 확정할 수 없다.
+    if want_kind.contains([',', '(', ')']) {
+        return false;
+    }
+    let mut tokens = got_kind.split(',');
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    if tokens.any(|t| t.is_empty()) {
+        return false;
+    }
+    if strip_case_number_annotations(first) != want_kind {
+        return false;
+    }
+    let mut saw_serial = false;
+    for stag in ["판례정보일련번호", "판례일련번호"] {
+        if let Some(vals) = top_fields.get(stag).filter(|v| !v.is_empty()) {
+            saw_serial = true;
+            if !vals
+                .iter()
+                .all(|v| serial_matches_item(v, expected_serial, item))
+            {
+                return false;
+            }
+        }
+    }
+    if !saw_serial {
+        return false;
+    }
+    let Some(kind_vals) = top_fields.get("사건번호").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    kind_vals
+        .iter()
+        .all(|v| norm_ws_stripped(v) == got_kind)
+}
+
+/// 사건번호 토큰에서 지원 괄호 접두사(`(창원)2025나10559`) 하나와 뒤쪽 괄호
+/// 주석(`2025나55476(본소)`, `2011고합165-1(분리)`)을 떼어 대표 사건번호만
+/// 남긴다. 괄호가 짝이 맞지 않거나 안이 비면 원문을 그대로 돌려줘 정확
+/// 일치에 실패하게 한다(fail-closed).
+fn strip_case_number_annotations(token: &str) -> &str {
+    let mut s = token;
+    if let Some(rest) = s.strip_prefix('(') {
+        if let Some(end) = rest.find(')') {
+            if end > 0 {
+                s = &rest[end + 1..];
+            }
+        }
+    }
+    while s.ends_with(')') {
+        let Some(open) = s.rfind('(') else { break };
+        if open + 1 == s.len() - 1 {
+            break;
+        }
+        s = &s[..open];
+    }
+    s
+}
+
 fn body_kind_tags(spec: &TargetSpec) -> &'static [&'static str] {
     match spec.dir_name {
         "law" | "eflaw_current" | "eflaw_upcoming" | "eflaw_history" => &["법종구분", "법령구분명"],
@@ -1062,7 +1164,8 @@ pub fn validate_body_xml_with_date_policy(
             });
             if let Some((kt, got)) = present_kind {
                 // admrul 종류의 기관 접두사와 ordin 종류 코드는 serial/law_id
-                // 신원 일치를 전제로만 정규화해 허용한다 (#14).
+                // 신원 일치를 전제로만 정규화해 허용한다 (#14). prec 병합사건
+                // 사건번호 목록도 serial 신원 일치를 전제로만 허용한다.
                 if got != want_kind
                     && !admrul_kind_org_prefix_allowed(
                         spec,
@@ -1073,6 +1176,14 @@ pub fn validate_body_xml_with_date_policy(
                         &got,
                     )
                     && !ordin_kind_code_allowed(
+                        spec,
+                        &top_fields,
+                        item,
+                        expected_serial,
+                        &want_kind,
+                        &got,
+                    )
+                    && !prec_case_number_list_allowed(
                         spec,
                         &top_fields,
                         item,
@@ -2713,6 +2824,169 @@ mod tests {
                 "{label} 은 거부해야 함: {verdict:?}"
             );
         }
+    }
+
+    #[test]
+    fn prec_case_number_list_allowed_only_with_identity_match() {
+        // #14: prec 카탈로그 사건번호는 대표번호 하나, 본문은 병합사건 목록이라
+        // 정확 일치가 성립하지 않는다. 첫 토큰(대표번호) 일치 + serial 명시
+        // 일치만 허용하고, 진짜 불일치는 거부한다 (INV-10).
+        let spec = find_target("prec").unwrap();
+        let item = |kind: &str| CatalogItem {
+            serial: "7001".to_string(),
+            body_id: None,
+            law_id: "7001".to_string(),
+            name: "시험판례".to_string(),
+            kind: kind.to_string(),
+            eff: "20260101".to_string(),
+            source: None,
+            detail_link: None,
+            org_name: None,
+            org_code: None,
+            evt_kind: None,
+            evt_kind_code: None,
+        };
+        let body = |meta: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><PrecService>{meta}<선고일자>20260101</선고일자><판례내용>판례 본문 텍스트가 충분히 존재합니다.</판례내용></PrecService>"#
+            )
+        };
+        let full = |kind: &str| {
+            format!(
+                "<판례정보일련번호>7001</판례정보일련번호><사건번호>{kind}</사건번호>"
+            )
+        };
+
+        // 양성: 2026-12-31 스냅샷 실패 표본 형태 전부.
+        for (label, catalog_kind, body_kind) in [
+            // 병합 사건번호 생략형
+            ("bare_merged", "2025다218244", "2025다218244,218245"),
+            ("bare_merged_many", "2026다200657", "2026다200657,200658,200659"),
+            // 병합 사건번호 전체형
+            ("full_merged", "2026도8892", "2026도8892,2026전도71"),
+            // 본소/반소 주석
+            (
+                "bonso_banso",
+                "2025나55476",
+                "2025나55476(본소),2025나55477(반소)",
+            ),
+            // 병합 주석
+            ("byeonghap", "2026노150", "2026노150,2026노100011(병합)"),
+            (
+                "bare_byeonghap",
+                "2025고단2841",
+                "2025고단2841,3738(병합)",
+            ),
+            // 단일 토큰 주석
+            ("single_bunri", "2024노6885", "2024노6885(분리)"),
+            // 지원 괄호 접두사
+            ("branch_prefix", "2025르10202", "(인천)2025르10202"),
+            (
+                "branch_prefix_list",
+                "2020나14690",
+                "(창원)2020나14690(본소),(창원)2020나14713(반소)",
+            ),
+            // 정확 일치 대조군
+            ("exact", "2026도1", "2026도1"),
+        ] {
+            assert_eq!(
+                validate_body_xml(
+                    body(&full(body_kind)).as_bytes(),
+                    spec,
+                    &item(catalog_kind),
+                    "7001",
+                    true
+                ),
+                XmlVerdict::Valid,
+                "{label} 은 허용해야 함"
+            );
+        }
+
+        // 음성: 대표번호가 다르거나 뒤에 있거나 없으면 거부한다.
+        for (label, catalog_kind, body_kind) in [
+            ("other_case", "2025다218244", "2025다999999,218245"),
+            (
+                "representative_not_first",
+                "2025다218245",
+                "2025다218244,218245",
+            ),
+            (
+                "representative_absent",
+                "2025다111111",
+                "2025다218244,218245",
+            ),
+            // 카탈로그 자체가 목록이면 대표번호 본문으로 통과시키지 않는다
+            // (병합 사건 침묵 누락 방지).
+            (
+                "catalog_list",
+                "2021두51973,2021두51980(병합)",
+                "2021두51973",
+            ),
+            // 분리번호·범위 표기는 의미가 확정되지 않아 거부한다.
+            ("bunri_number", "2018노723", "2018노723-1(분리)"),
+            ("range", "80다3155", "80다3155~3160"),
+            // 빈 토큰(끝 쉼표)은 목록 손상으로 거부한다.
+            ("trailing_comma", "83고합1053", "83고합1053,1166,"),
+            // 카탈로그 오염은 거부한다.
+            ("catalog_garbage", "대법원", "2008다72318"),
+            ("catalog_gt", ">2019두58896", "2019두58896"),
+        ] {
+            let verdict = validate_body_xml(
+                body(&full(body_kind)).as_bytes(),
+                spec,
+                &item(catalog_kind),
+                "7001",
+                true,
+            );
+            assert!(
+                matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body kind mismatch")),
+                "{label} 은 거부해야 함: {verdict:?}"
+            );
+        }
+
+        // 음성: 다른 판례 본문(serial 불일치·누락·혼입)은 목록이 맞아도 거부한다.
+        for (label, meta) in [
+            (
+                "other_serial",
+                "<판례정보일련번호>9999</판례정보일련번호><사건번호>2025다218244,218245</사건번호>",
+            ),
+            (
+                "missing_serial",
+                "<사건번호>2025다218244,218245</사건번호>",
+            ),
+            (
+                "mixed_serial",
+                "<판례정보일련번호>7001</판례정보일련번호><판례정보일련번호>9999</판례정보일련번호><사건번호>2025다218244,218245</사건번호>",
+            ),
+            (
+                "mixed_kind",
+                "<판례정보일련번호>7001</판례정보일련번호><사건번호>2025다218244,218245</사건번호><사건번호>2025다999999</사건번호>",
+            ),
+        ] {
+            let verdict = validate_body_xml(
+                body(meta).as_bytes(),
+                spec,
+                &item("2025다218244"),
+                "7001",
+                true,
+            );
+            assert!(
+                matches!(verdict, XmlVerdict::ApiError(_)),
+                "{label} 은 거부해야 함: {verdict:?}"
+            );
+        }
+
+        // 음성: detc 등 다른 타깃 사건번호는 목록 정규화를 적용하지 않는다.
+        let detc_spec = find_target("detc").unwrap();
+        let mut detc_item = item("2026헌마1");
+        detc_item.serial = "7002".to_string();
+        detc_item.law_id = "7002".to_string();
+        let detc_body = r#"<?xml version="1.0" encoding="UTF-8"?><DetcService><헌재결정례일련번호>7002</헌재결정례일련번호><사건번호>2026헌마1,2026헌마2</사건번호><종국일자>20260101</종국일자><전문>결정 전문 텍스트가 충분히 존재합니다.</전문></DetcService>"#;
+        let verdict = validate_body_xml(detc_body.as_bytes(), detc_spec, &detc_item, "7002", true);
+        assert!(
+            matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body kind mismatch")),
+            "detc 는 정확 일치를 유지해야 함: {verdict:?}"
+        );
     }
 
     #[test]
