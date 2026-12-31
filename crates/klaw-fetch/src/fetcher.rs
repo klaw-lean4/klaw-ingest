@@ -1898,7 +1898,7 @@ pub async fn run_target(
                         let unow = unavail_now.load(Ordering::Relaxed);
                         let fail_cnt = failed_vec.lock().await.len();
                         let done_now = fnow + unow + fail_cnt;
-                        if done_now % 200 == 0 || done_now == total_to_fetch {
+                        if should_report_progress(done_now, total_to_fetch) {
                             let dt = t0.elapsed().as_secs_f64().max(0.1);
                             let rate = done_now as f64 / dt;
                             let rem = (total_to_fetch.saturating_sub(done_now)) as f64 / rate.max(0.1);
@@ -2359,10 +2359,35 @@ async fn run_nts_batch(
     ))
 }
 
+/// 본문 수집 진행 보고 시점: 200건 주기마다, 그리고 마지막 건에서 보고한다
+/// (ingest#104 validNB1: 주기 갈래가 시험에 고정되지 않아 변이가 생존했다).
+/// `done_now`는 성공 건수 증가 뒤에만 계산되므로 0인 호출은 도달할 수 없지만,
+/// 0 % 200 == 0으로 첫 보고가 나가는 일을 막기 위해 명시적으로 제외한다.
+fn should_report_progress(done_now: usize, total_to_fetch: usize) -> bool {
+    done_now > 0 && (done_now % 200 == 0 || done_now == total_to_fetch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::targets::find_target;
+
+
+    #[test]
+    fn progress_report_fires_every_200_and_at_completion_104() {
+        // ingest#104 validNB1 (INV-10): 200건 주기 갈래와 완료 갈래를 양성/음성으로 고정한다.
+        assert!(should_report_progress(200, 1000));
+        assert!(should_report_progress(400, 1000));
+        assert!(should_report_progress(1000, 1000));
+        assert!(should_report_progress(37, 37), "주기가 아니어도 마지막 건은 보고");
+        assert!(should_report_progress(200, 200));
+        assert!(!should_report_progress(1, 1000));
+        assert!(!should_report_progress(199, 1000));
+        assert!(!should_report_progress(201, 1000));
+        assert!(!should_report_progress(399, 1000));
+        assert!(!should_report_progress(0, 1000), "0건에서는 보고하지 않는다");
+        assert!(!should_report_progress(0, 0));
+    }
 
     #[test]
     fn retry_after_accepts_delay_seconds_and_http_dates() {
