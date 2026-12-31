@@ -2256,6 +2256,46 @@ mod tests {
     }
 
     #[test]
+    fn law_cached_body_before_catalog_eff_reused_only_when_catalog_verified() {
+        // #14: law 본문 시행일자가 카탈로그 eff(시행예정 포함)보다 과거여도,
+        // 카탈로그로 eff 불변이 확인된 재사용은 허용하고 출처 미확인 캐시는
+        // 정확 일치를 요구해 다시 받게 한다 (INV-10 양성/음성 쌍).
+        let spec = find_target("law").unwrap();
+        let dir = std::env::temp_dir().join(format!("klaw_14_law_eff_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = dir.join("253527.xml");
+        std::fs::write(
+            &body,
+            r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보><법령일련번호>253527</법령일련번호><법령ID>001234</법령ID><법종구분>법률</법종구분><공포일자>20251231</공포일자><시행일자>20260101</시행일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조 목적</조문내용></조문단위></조문></법령>"#,
+        )
+        .unwrap();
+        let item = CatalogItem {
+            serial: "253527".to_string(),
+            body_id: None,
+            law_id: "001234".to_string(),
+            name: "시험법".to_string(),
+            kind: "법률".to_string(),
+            eff: "20260701".to_string(),
+            source: None,
+            detail_link: None,
+            org_name: None,
+            org_code: None,
+            evt_kind: None,
+            evt_kind_code: None,
+        };
+        assert!(
+            is_valid_cached_body_xml(&body, spec, &item, "253527", true, true),
+            "카탈로그 eff 불변 확인 시 재사용해야 함"
+        );
+        assert!(
+            !is_valid_cached_body_xml(&body, spec, &item, "253527", true, false),
+            "출처 미확인 캐시는 재사용하지 않아야 함"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn builds_urls_with_trimmed_base_url() {
         let law = find_target("law").unwrap();
         let list_url = build_list_url("https://www.law.go.kr/DRF/", law, "TESTKEY", 2).unwrap();
