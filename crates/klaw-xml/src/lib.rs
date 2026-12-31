@@ -89,6 +89,8 @@ struct Rx {
     art_citation_line: Regex,
     /// ITEM_SPLIT 의 앞보기 본문
     item_split: Regex,
+    /// 평문 호 청크 안 줄머리 목(가. 나. …) 앞보기 본문
+    mok_split: Regex,
     /// 날짜로 시작하는 본문 행 — 호가 아니다 (#581)
     date_line: Regex,
     para_item_head: Regex,
@@ -125,6 +127,11 @@ fn rx() -> &'static Rx {
             )),
             // (?m)(?=^\s*\d+(?:\s*의\s*\d+)?\.\s)
             item_split: mk(format!(r"\A{s}*{d}+(?:{s}*의{s}*{d}+)?\.{s}")),
+            // 행정규칙 평문은 목이 <목> 요소 없이 호 본문 줄로만 실린다.
+            // 줄머리 가나다 28자 + 마침표만 목 경계로 본다 (세목 1) 등은 목 본문에 남긴다).
+            mok_split: mk(format!(
+                r"\A{s}*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]{s}*\."
+            )),
             date_line: mk(format!(r"\A{s}*{d}{{4}}\.{s}*{d}{{1,2}}\.")),
             // \s*(\d+)(?:\s*의\s*(\d+))?\.
             para_item_head: mk(format!(r"\A{s}*({d}+)(?:{s}*의{s}*({d}+))?\.")),
@@ -135,7 +142,7 @@ fn rx() -> &'static Rx {
             // ^\s*\d+(?:의\d+)?\.\s*
             item_lead_no: mk(format!(r"\A{s}*{d}+(?:의{d}+)?\.{s}*")),
             // ^\s*[가..허]\.\s*  — #621: 가~하(14)·거~허(14) 28자 전 구간
-            mok_lead_no: mk(format!(r"\A{s}*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]\.{s}*")),
+            mok_lead_no: mk(format!(r"\A{s}*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]{s}*\.{s}*")),
             // ^\s*(제\d+조(의\d+)?\s*)?삭제\s*(<|〈|\[|$|(\([^)]*\)|（[^）]*）)(\s*(\([^)]*\)|（[^）]*）|<[^>]*>|\[[^\]]*\]|〈[^〉]*〉))*\s*$)
             // #47: '삭제 (날짜)'·'삭제(개정 …)(종전 …)'처럼 소괄호만 이어지면 삭제다.
             // 소괄호 뒤 꺾쇠·대괄호·〈…〉 그룹이 이어지는 혼합 순서도 klaw-check와 같이 삭제다.
@@ -239,6 +246,11 @@ fn item_split(text: &str) -> Vec<&str> {
         |t, i| i < t.len() && r.item_split.is_match(&t[i..]) && !r.date_line.is_match(&t[i..]),
         true,
     )
+}
+
+fn sub_split(text: &str) -> Vec<&str> {
+    let r = rx();
+    split_lookahead(text, |t, i| i < t.len() && r.mok_split.is_match(&t[i..]), true)
 }
 
 /// 중첩 반각·전각 괄호를 포함한 조 제목과 머리말 끝 위치를 찾는다 (#581, #623, #632).
@@ -521,6 +533,27 @@ pub(crate) fn annex_number_is_zero(no: &str) -> bool {
     isdigit(no) && no.chars().all(|c| decimal_value(c) == Some(0))
 }
 
+/// 평문 호 청크 하나를 호 머리 + 목(subs)으로 나눈다.
+/// 구조화 XML 경로(items_of)와 같은 형태라 ast_text 연결·소비자 인덱스가 그대로 맞는다.
+/// 목 줄이 없으면 종전과 동일하게 청크 전체가 호 본문이다.
+fn item_from_text(no: Int, chunk: &str) -> Item {
+    let parts = sub_split(chunk);
+    let head = strip(parts[0]).to_string();
+    let deleted = item_deleted(&head);
+    let subs = parts[1..]
+        .iter()
+        .map(|p| {
+            let text = strip(p).to_string();
+            Sub {
+                no: Int::Small(parse_mok_no(&text)),
+                deleted: sub_deleted(&text),
+                text,
+            }
+        })
+        .collect();
+    Item { no, text: head, subs, deleted }
+}
+
 fn para_from_text(no: Int, text: &str) -> R<Para> {
     let parts = item_split(text);
     let head = parts[0];
@@ -530,9 +563,7 @@ fn para_from_text(no: Int, text: &str) -> R<Para> {
             Some(m) => artnum(m.get(1).unwrap().as_str(), m.get(2).map_or("", |g| g.as_str()))?,
             None => Int::Small(0),
         };
-        let itxt = strip(p).to_string();
-        let idel = item_deleted(&itxt);
-        items.push(Item { no, text: itxt, subs: vec![], deleted: idel });
+        items.push(item_from_text(no, p));
     }
     Ok(Para { no, text: strip(head).to_string(), items, deleted: deleted(strip_lead_circled(head)) })
 }
@@ -920,6 +951,15 @@ fn items_of(parent: El) -> R<Vec<Item>> {
             let mdel = sub_deleted(&mtext);
             // 목번호는 숫자·괄호·원문자·빈 값까지 `parse_mok_no` 가 읽고(#632), 가~허 28자도 같은 표를 쓴다.
             item.subs.push(Sub { no: Int::Small(parse_mok_no(&mm)), text: mtext, deleted: mdel });
+        }
+        if item.subs.is_empty() {
+            // <목> 요소 없이 호내용 평문에 목 줄이 실린 경우도 같은 구조로 올린다.
+            let parsed = item_from_text(item.no.clone(), &item.text);
+            if !parsed.subs.is_empty() {
+                item.text = parsed.text;
+                item.subs = parsed.subs;
+                item.deleted = parsed.deleted;
+            }
         }
         items.push(item);
     }
@@ -2825,6 +2865,60 @@ mod json_tests {
         assert!(!body1.contains("제2장의2 조직"), "가지번호 장 표제가 제거되어야 함: {body1}");
         assert!(!body1.contains("제1관 보칙"), "관 표제가 제거되어야 함: {body1}");
         assert!(!body1.contains("제2장제1절 운영"), "연속 계층 표제가 제거되어야 함: {body1}");
+    }
+
+    #[test]
+    fn admrul_plain_text_mok_lines_become_subs() {
+        // 합성 최소 사례: 행정규칙 평문(조문내용 한 덩어리)은 목이 <목> 요소 없이
+        // 호 본문 줄로만 실린다. 종전에는 subs가 비어 실재 목 인용이 danglingMok이 됐다.
+        let xml = "<AdmRulService>\
+            <행정규칙기본정보>\
+                <행정규칙ID>900201</행정규칙ID>\
+                <행정규칙명>시험감독규정</행정규칙명>\
+                <행정규칙종류>고시</행정규칙종류>\
+                <시행일자>20260101</시행일자>\
+            </행정규칙기본정보>\
+            <조문내용>제2조(정의) ① 이 규정에서 사용하는 용어는 다음 각 호와 같다.\n\
+            3. 대상 기관은 다음 각 목과 같다.\n\
+            가. 첫째 기관\n\
+            나. 둘째 기관\n\
+            다. 삭제 &lt;2024. 1. 1.&gt;\n\
+            라. 넷째 기관\n\
+            4. 그 밖에 정하는 기관\n\
+            제11조(적용) 제2조제1항제3호라목의 기관에 적용한다.</조문내용>\
+        </AdmRulService>";
+        let law = super::parse_law_bytes("900201.xml", xml.as_bytes(), false, None, false).unwrap();
+        let item = &law.articles[0].paras[0].items[0];
+        assert_eq!(item.no, super::Int::Small(3000));
+        // 양성: 실재하는 라목(4)이 subs에 실려 인용이 해소된다.
+        let nos: Vec<super::Int> = item.subs.iter().map(|s| s.no.clone()).collect();
+        assert_eq!(
+            nos,
+            vec![
+                super::Int::Small(1),
+                super::Int::Small(2),
+                super::Int::Small(3),
+                super::Int::Small(4)
+            ]
+        );
+        let deleted: Vec<bool> = item.subs.iter().map(|s| s.deleted).collect();
+        assert_eq!(deleted, vec![false, false, true, false]);
+        // 호 본문은 목 앞 머리만 남고, 목 본문은 subs로 이동한다 (구조화 XML 경로와 동일).
+        assert!(item.text.contains("다음 각 목과 같다"), "{}", item.text);
+        assert!(!item.text.contains("넷째 기관"), "{}", item.text);
+        assert!(item.subs[3].text.contains("넷째 기관"), "{}", item.subs[3].text);
+        // 목 없는 다음 호는 종전대로 subs가 비어 있다.
+        assert!(law.articles[0].paras[0].items[1].subs.is_empty());
+
+        // 음성 대조: 가·나목만 있는 호에서는 없는 라목(4)이 만들어지지 않는다.
+        let arts = super::articles_from_text(
+            "제2조(정의) ① 다음 각 호와 같다.\n3. 대상은 다음 각 목과 같다.\n가. 첫째\n나. 둘째",
+        )
+        .unwrap();
+        let item = &arts[0].paras[0].items[0];
+        let nos: Vec<super::Int> = item.subs.iter().map(|s| s.no.clone()).collect();
+        assert_eq!(nos, vec![super::Int::Small(1), super::Int::Small(2)]);
+        assert!(!item.subs.iter().any(|s| s.no == super::Int::Small(4)));
     }
 
     #[test]
