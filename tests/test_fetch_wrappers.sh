@@ -457,6 +457,132 @@ out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
 expect_rc "600 대상 심볼릭 링크 --oc-file 실행" 0
 expect_not_contains "600 대상 심볼릭 링크 오탐 경고 없음" "WARN"
 
+# 17. CRLF 설정·유니코드 이스케이프 키·빌드 환경변수 누락·stat 불가 설정 (#14).
+# CRLF: [build]\r 테이블과 인라인 테이블 끝 \r 를 놓치면 target-dir 를 못 본다.
+make_repo
+mkdir -p "$work/repo/.cargo"
+printf '[build]\r\ntarget-dir = "/tmp/x"\r\n' > "$work/repo/.cargo/config.toml"
+touch -t 202001010000 "$work/repo/.cargo/config.toml"
+out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+  bash "$rs" snap 2>&1)"; rc=$?
+expect_rc "CRLF [build] target-dir 거부" nonzero
+expect_contains "CRLF target-dir 거부 메시지" "build.target-dir"
+expect_not_contains "CRLF target-dir 바이너리 미실행" "BIN"
+
+make_repo
+mkdir -p "$work/repo/.cargo"
+printf 'build = { target-dir = "/tmp/x" }\r\n' > "$work/repo/.cargo/config.toml"
+touch -t 202001010000 "$work/repo/.cargo/config.toml"
+out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+  bash "$rs" snap 2>&1)"; rc=$?
+expect_rc "CRLF 인라인 build target-dir 거부" nonzero
+expect_not_contains "CRLF 인라인 바이너리 미실행" "BIN"
+
+make_repo
+mkdir -p "$work/repo/.cargo"
+printf '[build]\r\nrustflags = ["-C", "target-cpu=native"]\r\n' > "$work/repo/.cargo/config.toml"
+touch -t 202001010000 "$work/repo/.cargo/config.toml"
+out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+  bash "$rs" snap 2>&1)"; rc=$?
+expect_rc "CRLF 설정 rustflags + cargo 없음 거부" nonzero
+expect_not_contains "CRLF rustflags 바이너리 미실행" "BIN"
+
+# CRLF 무관 테이블은 통과한다 (양성 대조).
+make_repo
+mkdir -p "$work/repo/.cargo"
+printf '[package.metadata]\r\ntarget-dir = "/tmp/x"\r\n' > "$work/repo/.cargo/config.toml"
+touch -t 202001010000 "$work/repo/.cargo/config.toml"
+out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+  bash "$rs" snap 2>&1)"; rc=$?
+expect_rc "CRLF 무관한 테이블 target-dir 통과" 0
+expect_contains "CRLF 무관한 테이블 바이너리 실행" "BIN"
+
+# 유니코드 이스케이프 키: TOML 기본 문자열 키의 \uXXXX 는 디코딩해 대조한다.
+for cfg in \
+  '[build]
+"target\u002ddir" = "/tmp/x"' \
+  '["\u0062uild"]
+target-dir = "/tmp/x"' \
+  'build = { "target\u002ddir" = "/tmp/x" }' \
+  '[build]
+"target\U0000002ddir" = "/tmp/x"'
+do
+  make_repo
+  mkdir -p "$work/repo/.cargo"
+  printf '%s\n' "$cfg" > "$work/repo/.cargo/config.toml"
+  touch -t 202001010000 "$work/repo/.cargo/config.toml"
+  out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+    CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+    bash "$rs" snap 2>&1)"; rc=$?
+  expect_rc "유니코드 이스케이프 키 target-dir 거부: $(printf '%s' "$cfg" | head -1)" nonzero
+  expect_not_contains "유니코드 이스케이프 키 바이너리 미실행" "BIN"
+done
+
+# 이스케이프 무관 키는 통과한다 (양성 대조).
+make_repo
+mkdir -p "$work/repo/.cargo"
+printf '[build]\n"target\\u002ddirx" = "/tmp/x"\n' > "$work/repo/.cargo/config.toml"
+touch -t 202001010000 "$work/repo/.cargo/config.toml"
+out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+  bash "$rs" snap 2>&1)"; rc=$?
+expect_rc "이스케이프 무관 키 통과" 0
+expect_contains "이스케이프 무관 키 바이너리 실행" "BIN"
+
+# 깨진 \u 이스케이프는 유효하지 않은 TOML 이므로 읽을 수 없음으로 거부한다.
+make_repo
+mkdir -p "$work/repo/.cargo"
+printf '[build]\n"target\\uzzzzdir" = "/tmp/x"\n' > "$work/repo/.cargo/config.toml"
+touch -t 202001010000 "$work/repo/.cargo/config.toml"
+out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+  bash "$rs" snap 2>&1)"; rc=$?
+expect_rc "깨진 유니코드 이스케이프 키 거부" nonzero
+expect_not_contains "깨진 이스케이프 바이너리 미실행" "BIN"
+
+# 빌드 영향 환경변수: CARGO_BUILD_* rustc 계열과 RUSTUP_TOOLCHAIN 도
+# cargo 없을 때 신선도 판정 불가로 거부한다.
+for var in CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER \
+  CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER RUSTUP_TOOLCHAIN; do
+  make_repo
+  out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+    CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+    "$var=1" bash "$rs" snap 2>&1)"; rc=$?
+  expect_rc "빌드 환경변수 $var + cargo 없음 거부" nonzero
+  expect_not_contains "빌드 환경변수 $var 바이너리 미실행" "BIN"
+done
+
+# [env] 테이블의 CARGO_BUILD_RUSTC 계열도 같은 취급.
+make_repo
+mkdir -p "$work/repo/.cargo"
+printf '[env]\nCARGO_BUILD_RUSTC_WRAPPER = "/bin/true"\n' > "$work/repo/.cargo/config.toml"
+touch -t 202001010000 "$work/repo/.cargo/config.toml"
+out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+  bash "$rs" snap 2>&1)"; rc=$?
+expect_rc "[env] CARGO_BUILD_RUSTC_WRAPPER + cargo 없음 거부" nonzero
+expect_not_contains "[env] rustc 계열 바이너리 미실행" "BIN"
+
+# stat 불가 설정: .cargo 에 실행 권한이 없어 설정 유무를 단정할 수 없으면
+# 침묵 통과하지 않고 거부한다 (root 는 권한 검사를 우회하므로 건너뜀).
+if [ "$(id -u)" -ne 0 ]; then
+  make_repo
+  mkdir -p "$work/repo/.cargo"
+  printf '[build]\ntarget-dir = "/tmp/x"\n' > "$work/repo/.cargo/config.toml"
+  touch -t 202001010000 "$work/repo/.cargo/config.toml"
+  chmod 000 "$work/repo/.cargo"
+  out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+    CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+    bash "$rs" snap 2>&1)"; rc=$?
+  chmod 755 "$work/repo/.cargo"
+  expect_rc "실행 권한 없는 .cargo 설정 거부" nonzero
+  expect_not_contains "stat 불가 설정 바이너리 미실행" "BIN"
+fi
+
 if [ "$failures" -ne 0 ]; then
   printf 'fetch wrapper 시험 실패 %d건\n' "$failures" >&2
   exit 1

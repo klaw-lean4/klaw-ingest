@@ -360,6 +360,19 @@ config_files=()
 scan_cargo_config() {
   cargo_config="$1"
   if [ ! -e "$cargo_config" ] && [ ! -L "$cargo_config" ]; then
+    # 가장 가까운 실재 조상 디렉터리에 실행 권한이 없으면 설정이 있어도
+    # stat 이 실패해 부재로 보이므로, 부재를 단정하지 않고 거부한다 (#14).
+    # 조상이 파일(또는 깨진 링크)이면 그 아래 설정은 실재할 수 없다.
+    scan_ancestor="$(dirname "$cargo_config")"
+    while [ ! -e "$scan_ancestor" ] && [ ! -L "$scan_ancestor" ]; do
+      scan_parent="$(dirname "$scan_ancestor")"
+      [ "$scan_parent" = "$scan_ancestor" ] && break
+      scan_ancestor="$scan_parent"
+    done
+    if [ -d "$scan_ancestor" ] && [ ! -x "$scan_ancestor" ]; then
+      echo "ERROR: cargo 설정을 읽을 수 없습니다: $cargo_config" >&2
+      exit 1
+    fi
     return 0
   fi
   if [ ! -f "$cargo_config" ] || [ ! -r "$cargo_config" ]; then
@@ -369,7 +382,7 @@ scan_cargo_config() {
   config_files+=("$cargo_config")
   scan_out=""
   if ! scan_out="$(awk '
-    function trim(v) { gsub(/^[ \t]+|[ \t]+$/, "", v); return v }
+    function trim(v) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", v); return v }
     function strip_comment(line,   out, i, c, sq, dq) {
       out = ""; sq = 0; dq = 0
       for (i = 1; i <= length(line); i++) {
@@ -395,11 +408,35 @@ scan_cargo_config() {
       return b
     }
     # 점으로 나뉜 키를 정규화한다: 각 조각의 공백·따옴표를 벗긴다.
-    function norm_key(key,   out, seg, i, c, sq, dq, n, parts) {
+    # 기본 문자열 키의 유니코드 이스케이프(\uXXXX·\UXXXXXXXX)는 디코딩해
+    # 대조한다: "target\u002ddir" 가 target-dir 탐지를 피하지 못하게 (#14).
+    # 인쇄 가능 ASCII 밖은 알려진 키와 일치할 수 없는 자리표시자로 바꾸고,
+    # 깨진 이스케이프는 유효하지 않은 TOML 이므로 읽을 수 없음으로 거부한다.
+    function norm_key(key,   out, seg, i, c, sq, dq, n, parts, esc, hexlen, code, j, d) {
       n = 0; seg = ""; sq = 0; dq = 0
       for (i = 1; i <= length(key); i++) {
         c = substr(key, i, 1)
-        if (dq && c == "\\") { seg = seg substr(key, i + 1, 1); i++; continue }
+        if (dq && c == "\\") {
+          esc = substr(key, i + 1, 1)
+          if (esc == "u" || esc == "U") {
+            hexlen = (esc == "u") ? 4 : 8
+            code = 0
+            for (j = 1; j <= hexlen; j++) {
+              d = index("0123456789abcdef", tolower(substr(key, i + 1 + j, 1))) - 1
+              if (d < 0) exit 1
+              code = code * 16 + d
+            }
+            if (code > 1114111 || (code >= 55296 && code <= 57343)) exit 1
+            seg = seg ((code >= 32 && code <= 126) ? sprintf("%c", code) : "?")
+            i += 1 + hexlen
+            continue
+          }
+          if (esc == "\"" || esc == "\\") { seg = seg esc; i++; continue }
+          if (esc == "b" || esc == "t" || esc == "n" || esc == "f" || esc == "r") {
+            seg = seg "?"; i++; continue
+          }
+          exit 1
+        }
         if (c == "\"" && !sq) { dq = !dq; continue }
         if (c == "\047" && !dq) { sq = !sq; continue }
         if (c == "." && !sq && !dq) { parts[++n] = trim(seg); seg = ""; continue }
@@ -429,7 +466,7 @@ scan_cargo_config() {
       else if (path == "build.rustflags" || path == "build.rustc" || path == "build.rustc-wrapper" || path == "build.rustc-workspace-wrapper") print "rustflags"
       else if (path ~ /^target\..*\.(rustflags|linker)$/) print "rustflags"
       else if (path == "profile.release" || path ~ /^profile\.release\./) print "rustflags"
-      else if (path ~ /^env\.(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_RUSTFLAGS|RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_PROFILE_RELEASE_.*|CARGO_TARGET_.*_(RUSTFLAGS|LINKER))$/) print "rustflags"
+      else if (path ~ /^env\.(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_RUSTFLAGS|RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER|CARGO_PROFILE_RELEASE_.*|CARGO_TARGET_.*_(RUSTFLAGS|LINKER))$/) print "rustflags"
     }
     # 인라인 테이블 본문을 재귀적으로 훑는다.
     function check_inline(prefix, body,   i, c, sq, dq, depth, part, eq, k, val, subpath) {
@@ -460,6 +497,7 @@ scan_cargo_config() {
     }
     BEGIN { table = ""; pending = "" }
     {
+      sub(/\r$/, "", $0)
       line = strip_comment($0)
       if (pending != "") line = pending " " line
       if (balance(line) > 0) { pending = line; next }
@@ -577,7 +615,9 @@ bin="$target_dir/release/klaw-fetch"
 # 빌드 결과를 바꾸지만 파일 수정 시각에 드러나지 않는 환경 변수.
 build_env_forced=""
 for env_name in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS \
-  RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER; do
+  RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
+  CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER \
+  RUSTUP_TOOLCHAIN; do
   if [ -n "${!env_name:-}" ]; then
     build_env_forced="$env_name"
     break
