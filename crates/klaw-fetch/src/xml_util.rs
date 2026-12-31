@@ -417,6 +417,112 @@ fn norm_ymd8(s: &str) -> Option<String> {
     (digits.len() == 8).then_some(digits)
 }
 
+/// `YYYYMMDD` 가 실제 달력 날짜인지 (INV-06 엄격한 날짜 검증).
+fn is_valid_ymd8(ymd: &str) -> bool {
+    if ymd.len() != 8 || !ymd.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let year: u32 = ymd[0..4].parse().unwrap_or(0);
+    let month: u32 = ymd[4..6].parse().unwrap_or(0);
+    let day: u32 = ymd[6..8].parse().unwrap_or(0);
+    if year == 0 || !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        _ => 28,
+    };
+    day <= days_in_month
+}
+
+/// `law` 카탈로그의 `eff`(시행일자)와 본문 `<시행일자>` 는 같은 공포의 서로 다른
+/// 시행 단계 날짜일 수 있다. 카탈로그 `eff` 가 시행예정 단계를 가리키면 본문(현행
+/// 단계)이 과거이고, 반대 단계 조합에서는 본문이 미래일 수도 있다 (#14, 구 스냅샷
+/// 전수 대조에서 양방향 불일치가 모두 실측됐다). 날짜는 `law` 의 버전 신원이 아니므로
+/// 불일치 허용 범위를 아래로 최소로 좁힌다:
+///
+/// - 타깃은 `law` 뿐이다. `eflaw_*` 는 `efYd=eff` 로 해당 단계 본문을 직접
+///   요청하므로 정확 일치를 유지하고, `prec`/`detc` 등 선고·종국·의결일자도
+///   정확 일치를 유지한다. 다른 시행일자 타깃(`admrul`/`ordin` 등)은 구 스냅샷
+///   전수 대조에서 정확 일치가 성립해 그대로 유지한다.
+/// - 본문 날짜와 카탈로그 `eff` 가 모두 실제 달력 날짜여야 한다.
+/// - 버전 신원은 요청 serial(MST)과 본문 `<법령ID>`·종류가 근거다. 실제 `law`
+///   본문 기본정보에는 `<법령일련번호>` 가 없어 serial 태그 존재를 요구할 수 없고,
+///   대신 `<법령ID>`·종류 태그가 실제로 존재해 전부 카탈로그와 일치할 때만
+///   허용한다. serial 태그가 있는 본문은 그 값도 전부 일치해야 한다.
+/// - 날짜·law_id·종류 값에 서로 다른 값이 섞여 있으면 허용하지 않는다.
+///
+/// 호출자는 카탈로그로 `eff` 불변이 확인된 캐시 재사용과 방금 받은 본문에만
+/// 이 허용을 적용하고, 출처가 확인되지 않은 캐시(`require_xml_date`)에는
+/// 적용하지 않아 낡은 본문을 새것으로 인정하는 과소무효화를 막는다. 카탈로그에서
+/// serial 이나 `eff` 가 바뀌면 재사용이 끊기고 새로 받으므로, 이 허용이 낡은
+/// 판본을 새 판본으로 인정하는 경로는 없다.
+fn law_body_date_differs_from_catalog_eff_allowed(
+    spec: &TargetSpec,
+    top_fields: &HashMap<String, Vec<String>>,
+    item: &CatalogItem,
+    expected_serial: &str,
+    want_ymd: &str,
+    body_ymd: &str,
+    date_vals: &[String],
+) -> bool {
+    if spec.dir_name != "law"
+        || !is_valid_ymd8(want_ymd)
+        || !is_valid_ymd8(body_ymd)
+        || body_ymd == want_ymd
+    {
+        return false;
+    }
+    // 날짜 값이 하나로 확정되지 않으면(다른 값 혼입·해석 불가 값) 허용하지 않는다.
+    if date_vals
+        .iter()
+        .any(|v| norm_ymd8(v).as_deref() != Some(body_ymd))
+    {
+        return false;
+    }
+    // 실제 law 본문에는 법령일련번호 태그가 없다. 있는 경우에만 전부 일치를 요구한다.
+    if let Some(serial_vals) = top_fields.get("법령일련번호").filter(|v| !v.is_empty()) {
+        if !serial_vals
+            .iter()
+            .all(|v| serial_matches_item(v, expected_serial, item))
+        {
+            return false;
+        }
+    }
+    if item.law_id.is_empty() {
+        return false;
+    }
+    let Some(law_id_vals) = top_fields.get("법령ID").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    if !law_id_vals.iter().all(|v| v == &item.law_id) {
+        return false;
+    }
+    let want_kind = norm_ws_stripped(&item.kind);
+    if want_kind.is_empty() {
+        return false;
+    }
+    let mut saw_kind = false;
+    for kt in body_kind_tags(spec) {
+        if let Some(vals) = top_fields.get(*kt) {
+            for v in vals {
+                let nv = norm_ws_stripped(v);
+                if nv.is_empty() {
+                    continue;
+                }
+                saw_kind = true;
+                if nv != want_kind {
+                    return false;
+                }
+            }
+        }
+    }
+    saw_kind
+}
+
 fn required_body_identity_tags(spec: &TargetSpec) -> &'static [&'static str] {
     match spec.dir_name {
         "law" | "eflaw_current" | "eflaw_upcoming" | "eflaw_history" | "lsStmd" | "lsDelegated" => {
@@ -445,6 +551,118 @@ fn required_body_identity_tags(spec: &TargetSpec) -> &'static [&'static str] {
         "dlytrmRlt" => &["일상용어명"],
         _ => &[],
     }
+}
+
+/// `admrul` 카탈로그의 종류(`행정규칙종류`)는 기관명이 붙은 형태(예: 기관명+`훈령`)이고
+/// 본문 `<행정규칙종류>` 는 종류만 담아 정확 일치가 성립하지 않는다 (#14).
+/// 허용 범위를 최소로 좁힌다:
+///
+/// - 타깃은 `admrul` 뿐이다. 다른 타깃의 종류(사건번호·안건번호 등)는 정확 일치를 유지한다.
+/// - 카탈로그 종류가 본문 종류로 끝나고 그 앞에 기관 접두사가 있어야 한다.
+///   다른 종류 본문(카탈로그 `…훈령` vs 본문 `고시`)은 접미사가 아니므로 거부된다.
+/// - 버전 신원은 serial/law_id 가 근거다. 본문에 `<행정규칙일련번호>`·`<행정규칙ID>` 가
+///   실제로 존재해 전부 카탈로그와 일치할 때만 허용한다. 다른 기관 본문은
+///   serial/law_id 불일치로 이미 거부되며, 태그가 없어 대조를 건너뛴 경우도 허용하지 않는다.
+/// - 종류 값에 서로 다른 값이 섞여 있으면 허용하지 않는다.
+fn admrul_kind_org_prefix_allowed(
+    spec: &TargetSpec,
+    top_fields: &HashMap<String, Vec<String>>,
+    item: &CatalogItem,
+    expected_serial: &str,
+    want_kind: &str,
+    got_kind: &str,
+) -> bool {
+    // 본문 종류가 한 글자면 우연한 접미사(예: `…훈령` vs `령`)와 구분할 수 없다.
+    if spec.dir_name != "admrul" || got_kind.chars().count() < 2 {
+        return false;
+    }
+    let Some(prefix) = want_kind.strip_suffix(got_kind) else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return false;
+    }
+    let Some(serial_vals) = top_fields.get("행정규칙일련번호").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    if !serial_vals
+        .iter()
+        .all(|v| serial_matches_item(v, expected_serial, item))
+    {
+        return false;
+    }
+    if item.law_id.is_empty() {
+        return false;
+    }
+    let Some(id_vals) = top_fields.get("행정규칙ID").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    if !id_vals.iter().all(|v| v == &item.law_id) {
+        return false;
+    }
+    let Some(kind_vals) = top_fields.get("행정규칙종류").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    kind_vals
+        .iter()
+        .all(|v| norm_ws_stripped(v) == got_kind)
+}
+
+/// `ordin` 카탈로그의 종류는 명칭(`조례` 등)이고 본문 `<자치법규종류>` 는
+/// 코드(`C0001` 등)라 정확 일치가 성립하지 않는다 (#14, 구 스냅샷 전수 대조에서
+/// 아래 대응만 실측됐다). 허용 범위를 최소로 좁힌다:
+///
+/// - 타깃은 `ordin` 뿐이고, 실측된 코드-명칭 대응표에 있는 쌍만 허용한다.
+///   모르는 코드는 거부한다(fail-closed).
+/// - serial(`자치법규일련번호`)·law_id(`자치법규ID`) 태그가 실제로 존재해 전부
+///   카탈로그와 일치할 때만 허용한다. 다른 자치법규 본문은 신원 불일치로 거부된다.
+/// - 종류 값에 서로 다른 값이 섞여 있으면 허용하지 않는다.
+fn ordin_kind_code_allowed(
+    spec: &TargetSpec,
+    top_fields: &HashMap<String, Vec<String>>,
+    item: &CatalogItem,
+    expected_serial: &str,
+    want_kind: &str,
+    got_kind: &str,
+) -> bool {
+    if spec.dir_name != "ordin" {
+        return false;
+    }
+    let mapped = match got_kind {
+        "C0001" => "조례",
+        "C0002" => "규칙",
+        "C0003" => "훈령",
+        "C0004" => "예규",
+        "C0006" => "기타",
+        "C0010" => "고시",
+        "C0011" => "의회규칙",
+        _ => return false,
+    };
+    if mapped != want_kind {
+        return false;
+    }
+    let Some(serial_vals) = top_fields.get("자치법규일련번호").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    if !serial_vals
+        .iter()
+        .all(|v| serial_matches_item(v, expected_serial, item))
+    {
+        return false;
+    }
+    if item.law_id.is_empty() {
+        return false;
+    }
+    let Some(id_vals) = top_fields.get("자치법규ID").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    if !id_vals.iter().all(|v| v == &item.law_id) {
+        return false;
+    }
+    let Some(kind_vals) = top_fields.get("자치법규종류").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    kind_vals.iter().all(|v| norm_ws_stripped(v) == got_kind)
 }
 
 fn body_kind_tags(spec: &TargetSpec) -> &'static [&'static str] {
@@ -545,6 +763,9 @@ pub fn validate_body_xml(
 
 /// `require_xml_date` 가 참이고 `item.eff` 가 비어 있지 않으면, 본문 XML 안에 실제로 일치하는
 /// 날짜 태그가 존재해야만 통과시킨다(카탈로그로 `eff` 불변이 확인되지 않은 캐시 검증용, #767).
+/// 거짓일 때(방금 받은 본문·카탈로그로 `eff` 불변이 확인된 재사용)만 `law` 타깃의
+/// 본문 시행일자가 카탈로그 `eff` 보다 과거인 경우를 좁은 조건으로 허용한다
+/// (`law_body_date_differs_from_catalog_eff_allowed` 참조, #14).
 pub fn validate_body_xml_with_date_policy(
     bytes: &[u8],
     spec: &TargetSpec,
@@ -829,7 +1050,26 @@ pub fn validate_body_xml_with_date_policy(
                 })
             });
             if let Some((kt, got)) = present_kind {
-                if got != want_kind {
+                // admrul 종류의 기관 접두사와 ordin 종류 코드는 serial/law_id
+                // 신원 일치를 전제로만 정규화해 허용한다 (#14).
+                if got != want_kind
+                    && !admrul_kind_org_prefix_allowed(
+                        spec,
+                        &top_fields,
+                        item,
+                        expected_serial,
+                        &want_kind,
+                        &got,
+                    )
+                    && !ordin_kind_code_allowed(
+                        spec,
+                        &top_fields,
+                        item,
+                        expected_serial,
+                        &want_kind,
+                        &got,
+                    )
+                {
                     return XmlVerdict::ApiError(format!(
                         "body kind mismatch on <{kt}>: expected '{}', got '{got}'",
                         item.kind
@@ -849,6 +1089,23 @@ pub fn validate_body_xml_with_date_policy(
                         if !ymds.is_empty() {
                             // 날짜 값 목록의 첫 값(주 값)만 대조한다 (#767).
                             if ymds[0] != want_ymd {
+                                // `law` 카탈로그 eff 는 시행예정 포함 최신 시행일자라
+                                // 현행 본문 시행일자가 과거일 수 있다. 출처 미확인
+                                // 캐시(require_xml_date)에는 허용하지 않는다 (#14).
+                                if !require_xml_date
+                                    && law_body_date_differs_from_catalog_eff_allowed(
+                                        spec,
+                                        &top_fields,
+                                        item,
+                                        expected_serial,
+                                        &want_ymd,
+                                        &ymds[0],
+                                        vals,
+                                    )
+                                {
+                                    matched_xml_date = true;
+                                    break;
+                                }
                                 return XmlVerdict::ApiError(format!(
                                     "body date mismatch on <{dt}>: expected '{want_ymd}', got '{}'",
                                     ymds[0]
@@ -1941,6 +2198,491 @@ mod tests {
             ),
             "법령일련번호 자리에 law_id 가 들어온 응답은 거부해야 함"
         );
+    }
+
+    #[test]
+    fn law_body_date_differs_from_catalog_eff_allowed_only_in_narrow_case() {
+        // #14: law 카탈로그 eff 는 시행예정 포함 최신 시행일자이고 본문 기본 응답은
+        // 현행 단계라 본문 시행일자가 과거일 수 있다. serial(MST)/law_id/종류가
+        // 명시 일치하는 law 본문만 허용하고, 나머지는 정확 일치를 유지한다 (INV-10).
+        let law_spec = find_target("law").unwrap();
+        let item = |eff: &str| CatalogItem {
+            serial: "253527".to_string(),
+            body_id: None,
+            law_id: "001234".to_string(),
+            name: "시험법".to_string(),
+            kind: "법률".to_string(),
+            eff: eff.to_string(),
+            source: None,
+            detail_link: None,
+            org_name: None,
+            org_code: None,
+            evt_kind: None,
+            evt_kind_code: None,
+        };
+        let law_body = |meta: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보>{meta}</기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조 목적</조문내용></조문단위></조문></법령>"#
+            )
+        };
+        let full_meta = |date: &str| {
+            format!(
+                "<법령일련번호>253527</법령일련번호><법령ID>001234</법령ID><법종구분>법률</법종구분><공포일자>20251231</공포일자><시행일자>{date}</시행일자>"
+            )
+        };
+
+        // 양성: 본문 시행일자(20260101) < 카탈로그 eff(20260701), 신원 전부 일치.
+        let upcoming = law_body(&full_meta("20260101"));
+        assert_eq!(
+            validate_body_xml(upcoming.as_bytes(), law_spec, &item("20260701"), "253527", true),
+            XmlVerdict::Valid
+        );
+        // 양성 대조: 정확 일치와 같은 날짜 중복은 기존대로 통과한다.
+        assert_eq!(
+            validate_body_xml(
+                law_body(&full_meta("20260701")).as_bytes(),
+                law_spec,
+                &item("20260701"),
+                "253527",
+                true
+            ),
+            XmlVerdict::Valid
+        );
+        let dup_same_date = law_body(
+            "<법령일련번호>253527</법령일련번호><법령ID>001234</법령ID><법종구분>법률</법종구분><시행일자>20260101</시행일자><시행일자>20260101</시행일자>",
+        );
+        assert_eq!(
+            validate_body_xml(dup_same_date.as_bytes(), law_spec, &item("20260701"), "253527", true),
+            XmlVerdict::Valid
+        );
+
+        // 음성: 출처 미확인 캐시(require_xml_date)에는 허용하지 않는다(과소무효화 방지).
+        let verdict = validate_body_xml_with_date_policy(
+            upcoming.as_bytes(),
+            law_spec,
+            &item("20260701"),
+            "253527",
+            true,
+            true,
+        );
+        assert!(
+            matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body date mismatch")),
+            "미확인 캐시는 정확 일치를 요구해야 함: {verdict:?}"
+        );
+
+        // 양성: 반대 단계 조합(본문 시행일자가 카탈로그 eff 보다 미래)도 같은 근거로 허용한다.
+        assert_eq!(
+            validate_body_xml(
+                law_body(&full_meta("20270101")).as_bytes(),
+                law_spec,
+                &item("20260701"),
+                "253527",
+                true
+            ),
+            XmlVerdict::Valid
+        );
+        // 양성: 실제 law 본문처럼 법령일련번호 태그가 없어도 law_id/종류 일치면 허용한다.
+        let no_serial = law_body(
+            "<법령ID>001234</법령ID><법종구분>법률</법종구분><공포일자>20251231</공포일자><시행일자>20260101</시행일자>",
+        );
+        assert_eq!(
+            validate_body_xml(no_serial.as_bytes(), law_spec, &item("20260701"), "253527", true),
+            XmlVerdict::Valid
+        );
+
+        // 음성: 달력 날짜가 아니면 허용하지 않는다.
+        for (label, eff, date) in [
+            ("invalid_body_day", "20260701", "20260230"),
+            ("invalid_body_month", "20260701", "20261301"),
+            ("invalid_catalog_eff", "20261301", "20260101"),
+            ("zero_body_date", "20260701", "00000000"),
+        ] {
+            let verdict = validate_body_xml(
+                law_body(&full_meta(date)).as_bytes(),
+                law_spec,
+                &item(eff),
+                "253527",
+                true,
+            );
+            assert!(
+                matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body date mismatch")),
+                "{label} 은 거부해야 함: {verdict:?}"
+            );
+        }
+
+        // 음성: 신원 태그가 없거나 다른 값이 섞이면 허용하지 않는다.
+        for (label, meta) in [
+            (
+                "missing_law_id",
+                "<법령일련번호>253527</법령일련번호><법종구분>법률</법종구분><시행일자>20260101</시행일자>",
+            ),
+            (
+                "missing_kind",
+                "<법령일련번호>253527</법령일련번호><법령ID>001234</법령ID><시행일자>20260101</시행일자>",
+            ),
+            (
+                "mixed_serial",
+                "<법령일련번호>253527</법령일련번호><법령일련번호>999999</법령일련번호><법령ID>001234</법령ID><법종구분>법률</법종구분><시행일자>20260101</시행일자>",
+            ),
+            (
+                "mixed_law_id",
+                "<법령일련번호>253527</법령일련번호><법령ID>001234</법령ID><법령ID>009999</법령ID><법종구분>법률</법종구분><시행일자>20260101</시행일자>",
+            ),
+            (
+                "mixed_kind_tag",
+                "<법령일련번호>253527</법령일련번호><법령ID>001234</법령ID><법종구분>법률</법종구분><법령구분명>대통령령</법령구분명><시행일자>20260101</시행일자>",
+            ),
+            (
+                "mixed_date",
+                "<법령일련번호>253527</법령일련번호><법령ID>001234</법령ID><법종구분>법률</법종구분><시행일자>20260101</시행일자><시행일자>20250101</시행일자>",
+            ),
+            (
+                "unparseable_date_mixed",
+                "<법령일련번호>253527</법령일련번호><법령ID>001234</법령ID><법종구분>법률</법종구분><시행일자>20260101</시행일자><시행일자>미정</시행일자>",
+            ),
+            (
+                "serial_mismatch",
+                "<법령일련번호>999999</법령일련번호><법령ID>001234</법령ID><법종구분>법률</법종구분><시행일자>20260101</시행일자>",
+            ),
+            (
+                "law_id_mismatch",
+                "<법령일련번호>253527</법령일련번호><법령ID>009999</법령ID><법종구분>법률</법종구분><시행일자>20260101</시행일자>",
+            ),
+            (
+                "kind_mismatch",
+                "<법령일련번호>253527</법령일련번호><법령ID>001234</법령ID><법종구분>대통령령</법종구분><시행일자>20260101</시행일자>",
+            ),
+        ] {
+            let verdict =
+                validate_body_xml(law_body(meta).as_bytes(), law_spec, &item("20260701"), "253527", true);
+            assert!(
+                matches!(verdict, XmlVerdict::ApiError(_)),
+                "{label} 은 거부해야 함: {verdict:?}"
+            );
+        }
+
+        // 음성: 카탈로그 kind/law_id 가 비어 있으면 신원 확정 근거가 없어 허용하지 않는다.
+        let mut no_kind = item("20260701");
+        no_kind.kind = String::new();
+        assert!(matches!(
+            validate_body_xml(upcoming.as_bytes(), law_spec, &no_kind, "253527", true),
+            XmlVerdict::ApiError(_)
+        ));
+        let mut no_law_id = item("20260701");
+        no_law_id.law_id = String::new();
+        assert!(matches!(
+            validate_body_xml(upcoming.as_bytes(), law_spec, &no_law_id, "253527", true),
+            XmlVerdict::ApiError(_)
+        ));
+
+        // 음성: eflaw_upcoming 은 efYd=eff 로 단계 본문을 직접 받으므로 정확 일치 유지.
+        let eflaw_spec = find_target("eflaw_upcoming").unwrap();
+        let mut eflaw_item = item("20260701");
+        eflaw_item.serial = "253527_20260701".to_string();
+        eflaw_item.body_id = Some("253527".to_string());
+        let verdict = validate_body_xml(
+            upcoming.as_bytes(),
+            eflaw_spec,
+            &eflaw_item,
+            "253527",
+            true,
+        );
+        assert!(
+            matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body date mismatch")),
+            "eflaw_upcoming 은 정확 일치를 유지해야 함: {verdict:?}"
+        );
+
+        // 음성: admrul 등 다른 시행일자 타깃은 실측 전까지 정확 일치 유지.
+        let admrul_spec = find_target("admrul").unwrap();
+        let admrul_item = CatalogItem {
+            serial: "7001".to_string(),
+            body_id: None,
+            law_id: "7001".to_string(),
+            name: "시험규칙".to_string(),
+            kind: "고시".to_string(),
+            eff: "20260701".to_string(),
+            source: None,
+            detail_link: None,
+            org_name: None,
+            org_code: None,
+            evt_kind: None,
+            evt_kind_code: None,
+        };
+        let admrul_body = r#"<?xml version="1.0" encoding="UTF-8"?><행정규칙><행정규칙기본정보><행정규칙일련번호>7001</행정규칙일련번호><행정규칙ID>7001</행정규칙ID><행정규칙종류>고시</행정규칙종류><시행일자>20260101</시행일자></행정규칙기본정보><조문><조문내용>제1조 목적</조문내용></조문></행정규칙>"#;
+        let verdict = validate_body_xml(admrul_body.as_bytes(), admrul_spec, &admrul_item, "7001", true);
+        assert!(
+            matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body date mismatch")),
+            "admrul 은 정확 일치를 유지해야 함: {verdict:?}"
+        );
+
+        // 음성: prec 선고일자·detc 종국일자는 과거여도 정확 일치 유지.
+        for (target, body, serial, kind) in [
+            (
+                "prec",
+                r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>7001</판례정보일련번호><사건번호>2026도1</사건번호><선고일자>20260101</선고일자><판례내용>판례 본문 텍스트가 충분히 존재합니다.</판례내용></PrecService>"#,
+                "7001",
+                "2026도1",
+            ),
+            (
+                "detc",
+                r#"<?xml version="1.0" encoding="UTF-8"?><DetcService><헌재결정례일련번호>7002</헌재결정례일련번호><사건번호>2026헌마1</사건번호><종국일자>20260101</종국일자><전문>결정 전문 텍스트가 충분히 존재합니다.</전문></DetcService>"#,
+                "7002",
+                "2026헌마1",
+            ),
+        ] {
+            let spec = find_target(target).unwrap();
+            let mut it = item("20260701");
+            it.serial = serial.to_string();
+            it.law_id = serial.to_string();
+            it.kind = kind.to_string();
+            let verdict = validate_body_xml(body.as_bytes(), spec, &it, serial, true);
+            assert!(
+                matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body date mismatch")),
+                "{target} 은 정확 일치를 유지해야 함: {verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn admrul_kind_org_prefix_allowed_only_with_identity_match() {
+        // #14: admrul 카탈로그 종류는 기관명+종류, 본문 종류는 종류만이라 정확
+        // 일치가 성립하지 않는다. serial/law_id 명시 일치를 전제로 접두사만
+        // 정규화하고, 다른 종류·다른 기관 본문은 거부한다 (INV-10).
+        let spec = find_target("admrul").unwrap();
+        let item = |kind: &str| CatalogItem {
+            serial: "7001".to_string(),
+            body_id: None,
+            law_id: "7001".to_string(),
+            name: "시험훈령".to_string(),
+            kind: kind.to_string(),
+            eff: "20260101".to_string(),
+            source: None,
+            detail_link: None,
+            org_name: None,
+            org_code: None,
+            evt_kind: None,
+            evt_kind_code: None,
+        };
+        let body = |meta: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><행정규칙><행정규칙기본정보>{meta}</행정규칙기본정보><조문><조문내용>제1조 목적</조문내용></조문></행정규칙>"#
+            )
+        };
+        let full = |kind: &str| {
+            format!(
+                "<행정규칙일련번호>7001</행정규칙일련번호><행정규칙ID>7001</행정규칙ID><행정규칙종류>{kind}</행정규칙종류><시행일자>20260101</시행일자>"
+            )
+        };
+
+        // 양성: 기관 접두사 + 본문 종류, 신원 일치.
+        assert_eq!(
+            validate_body_xml(body(&full("훈령")).as_bytes(), spec, &item("고용노동부훈령"), "7001", true),
+            XmlVerdict::Valid
+        );
+        assert_eq!(
+            validate_body_xml(
+                body(&full("고시")).as_bytes(),
+                spec,
+                &item("10.29이태원참사 진상규명과 재발방지를 위한 특별조사위원회고시"),
+                "7001",
+                true
+            ),
+            XmlVerdict::Valid
+        );
+        // 양성 대조: 정확 일치와 공백 차이만 있는 경우는 기존대로 통과한다.
+        assert_eq!(
+            validate_body_xml(body(&full("훈령")).as_bytes(), spec, &item("훈령"), "7001", true),
+            XmlVerdict::Valid
+        );
+        assert_eq!(
+            validate_body_xml(
+                body(&full("훈령")).as_bytes(),
+                spec,
+                &item("고용노동부 훈령"),
+                "7001",
+                true
+            ),
+            XmlVerdict::Valid
+        );
+
+        // 음성: 다른 종류 본문은 접미사가 아니므로 거부한다.
+        for (label, catalog_kind, body_kind) in [
+            ("other_kind", "고용노동부훈령", "고시"),
+            ("kind_superstring", "훈령", "고용노동부훈령"),
+            ("partial_suffix", "고용노동부훈령", "령"),
+            ("unrelated", "고용노동부훈령", "예규"),
+        ] {
+            let verdict = validate_body_xml(
+                body(&full(body_kind)).as_bytes(),
+                spec,
+                &item(catalog_kind),
+                "7001",
+                true,
+            );
+            assert!(
+                matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body kind mismatch")),
+                "{label} 은 거부해야 함: {verdict:?}"
+            );
+        }
+
+        // 음성: 다른 기관 본문(serial/law_id 불일치)은 종류가 접미사여도 거부한다.
+        for (label, meta) in [
+            (
+                "other_org_serial",
+                "<행정규칙일련번호>9999</행정규칙일련번호><행정규칙ID>7001</행정규칙ID><행정규칙종류>훈령</행정규칙종류><시행일자>20260101</시행일자>",
+            ),
+            (
+                "other_org_id",
+                "<행정규칙일련번호>7001</행정규칙일련번호><행정규칙ID>9999</행정규칙ID><행정규칙종류>훈령</행정규칙종류><시행일자>20260101</시행일자>",
+            ),
+            (
+                "missing_serial",
+                "<행정규칙ID>7001</행정규칙ID><행정규칙종류>훈령</행정규칙종류><시행일자>20260101</시행일자>",
+            ),
+            (
+                "missing_id",
+                "<행정규칙일련번호>7001</행정규칙일련번호><행정규칙종류>훈령</행정규칙종류><시행일자>20260101</시행일자>",
+            ),
+            (
+                "mixed_serial",
+                "<행정규칙일련번호>7001</행정규칙일련번호><행정규칙일련번호>9999</행정규칙일련번호><행정규칙ID>7001</행정규칙ID><행정규칙종류>훈령</행정규칙종류><시행일자>20260101</시행일자>",
+            ),
+            (
+                "mixed_kind",
+                "<행정규칙일련번호>7001</행정규칙일련번호><행정규칙ID>7001</행정규칙ID><행정규칙종류>훈령</행정규칙종류><행정규칙종류>고시</행정규칙종류><시행일자>20260101</시행일자>",
+            ),
+        ] {
+            let verdict =
+                validate_body_xml(body(meta).as_bytes(), spec, &item("고용노동부훈령"), "7001", true);
+            assert!(
+                matches!(verdict, XmlVerdict::ApiError(_)),
+                "{label} 은 거부해야 함: {verdict:?}"
+            );
+        }
+
+        // 음성: 카탈로그 law_id 가 비어 있으면 신원 확정 근거가 없어 허용하지 않는다.
+        let mut no_id = item("고용노동부훈령");
+        no_id.law_id = String::new();
+        assert!(matches!(
+            validate_body_xml(body(&full("훈령")).as_bytes(), spec, &no_id, "7001", true),
+            XmlVerdict::ApiError(_)
+        ));
+
+        // 음성: ordin 등 다른 타깃 종류는 접두사 정규화를 적용하지 않는다.
+        let ordin_spec = find_target("ordin").unwrap();
+        let ordin_item = CatalogItem {
+            serial: "8001".to_string(),
+            body_id: None,
+            law_id: "8001".to_string(),
+            name: "시험조례".to_string(),
+            kind: "서울특별시조례".to_string(),
+            eff: "20260101".to_string(),
+            source: None,
+            detail_link: None,
+            org_name: None,
+            org_code: None,
+            evt_kind: None,
+            evt_kind_code: None,
+        };
+        let ordin_body = r#"<?xml version="1.0" encoding="UTF-8"?><자치법규><자치법규기본정보><자치법규일련번호>8001</자치법규일련번호><자치법규ID>8001</자치법규ID><자치법규종류>조례</자치법규종류><시행일자>20260101</시행일자></자치법규기본정보><조문><조문내용>제1조 목적</조문내용></조문></자치법규>"#;
+        let verdict = validate_body_xml(ordin_body.as_bytes(), ordin_spec, &ordin_item, "8001", true);
+        assert!(
+            matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body kind mismatch")),
+            "ordin 은 정확 일치를 유지해야 함: {verdict:?}"
+        );
+    }
+
+    #[test]
+    fn ordin_kind_code_allowed_only_with_identity_match() {
+        // #14: ordin 카탈로그 종류는 명칭, 본문 종류는 코드라 정확 일치가
+        // 성립하지 않는다. 실측된 대응표 + serial/law_id 명시 일치만 허용한다 (INV-10).
+        let spec = find_target("ordin").unwrap();
+        let item = |kind: &str| CatalogItem {
+            serial: "8001".to_string(),
+            body_id: None,
+            law_id: "8001".to_string(),
+            name: "시험조례".to_string(),
+            kind: kind.to_string(),
+            eff: "20260101".to_string(),
+            source: None,
+            detail_link: None,
+            org_name: None,
+            org_code: None,
+            evt_kind: None,
+            evt_kind_code: None,
+        };
+        let body = |meta: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><자치법규><자치법규기본정보>{meta}</자치법규기본정보><조문><조문내용>제1조 목적</조문내용></조문></자치법규>"#
+            )
+        };
+        let full = |kind: &str| {
+            format!(
+                "<자치법규일련번호>8001</자치법규일련번호><자치법규ID>8001</자치법규ID><자치법규종류>{kind}</자치법규종류><시행일자>20260101</시행일자>"
+            )
+        };
+
+        // 양성: 실측된 코드-명칭 대응 전부.
+        for (code, name) in [
+            ("C0001", "조례"),
+            ("C0002", "규칙"),
+            ("C0003", "훈령"),
+            ("C0004", "예규"),
+            ("C0006", "기타"),
+            ("C0010", "고시"),
+            ("C0011", "의회규칙"),
+        ] {
+            assert_eq!(
+                validate_body_xml(body(&full(code)).as_bytes(), spec, &item(name), "8001", true),
+                XmlVerdict::Valid,
+                "{code}={name} 은 허용해야 함"
+            );
+        }
+
+        // 음성: 다른 종류 코드, 모르는 코드, 명칭 본문과의 불일치는 거부한다.
+        for (label, catalog_kind, body_kind) in [
+            ("other_code", "조례", "C0002"),
+            ("unknown_code", "조례", "C9999"),
+            ("unmapped_code", "조례", "C0005"),
+            ("name_mismatch", "조례", "규칙"),
+        ] {
+            let verdict =
+                validate_body_xml(body(&full(body_kind)).as_bytes(), spec, &item(catalog_kind), "8001", true);
+            assert!(
+                matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body kind mismatch")),
+                "{label} 은 거부해야 함: {verdict:?}"
+            );
+        }
+
+        // 음성: 다른 자치법규 본문(신원 불일치·누락·혼입)은 코드가 맞아도 거부한다.
+        for (label, meta) in [
+            (
+                "other_serial",
+                "<자치법규일련번호>9999</자치법규일련번호><자치법규ID>8001</자치법규ID><자치법규종류>C0001</자치법규종류><시행일자>20260101</시행일자>",
+            ),
+            (
+                "other_id",
+                "<자치법규일련번호>8001</자치법규일련번호><자치법규ID>9999</자치법규ID><자치법규종류>C0001</자치법규종류><시행일자>20260101</시행일자>",
+            ),
+            (
+                "missing_serial",
+                "<자치법규ID>8001</자치법규ID><자치법규종류>C0001</자치법규종류><시행일자>20260101</시행일자>",
+            ),
+            (
+                "missing_id",
+                "<자치법규일련번호>8001</자치법규일련번호><자치법규종류>C0001</자치법규종류><시행일자>20260101</시행일자>",
+            ),
+            (
+                "mixed_kind",
+                "<자치법규일련번호>8001</자치법규일련번호><자치법규ID>8001</자치법규ID><자치법규종류>C0001</자치법규종류><자치법규종류>C0002</자치법규종류><시행일자>20260101</시행일자>",
+            ),
+        ] {
+            let verdict = validate_body_xml(body(meta).as_bytes(), spec, &item("조례"), "8001", true);
+            assert!(
+                matches!(verdict, XmlVerdict::ApiError(_)),
+                "{label} 은 거부해야 함: {verdict:?}"
+            );
+        }
     }
 
     #[test]
