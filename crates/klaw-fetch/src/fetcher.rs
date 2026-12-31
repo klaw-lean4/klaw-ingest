@@ -3219,6 +3219,178 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[test]
+    fn duplicate_status_serial_list_truncates_at_100_with_flag() {
+        // #101 validNB4: status 에 싣는 중복 serial 목록은 100건까지이고, 중복 개수는
+        // 항상 정확히 남기며 101건부터 truncated=true 로 표시한다(경계 고정).
+        let dup_count = MAX_STATUS_DUPLICATE_SERIALS;
+        // 100건 경계: unique 1 + 인접 동일 중복 100 = totalCnt 101.
+        let page: Vec<CatalogItem> = std::iter::repeat_with(|| catalog_item("1"))
+            .take(dup_count + 1)
+            .collect();
+        let list = reassemble(vec![page]).unwrap();
+        assert_eq!(list.identical_adjacent_duplicates.len(), dup_count);
+        validate_reassembled_list("law", dup_count + 1, 1, DISPLAY, &list).unwrap();
+        let fields = ListCollection {
+            items: list.items,
+            identical_adjacent_duplicates: list.identical_adjacent_duplicates,
+            unallowable_duplicates: list.unallowable_duplicates,
+        }
+        .duplicate_status_fields();
+        assert_eq!(fields["list_identical_adjacent_duplicates"], 100);
+        assert_eq!(
+            fields["list_identical_adjacent_duplicate_serials_truncated"],
+            false
+        );
+        let serials = fields["list_identical_adjacent_duplicate_serials"]
+            .as_array()
+            .unwrap();
+        assert_eq!(serials.len(), 100);
+        assert_eq!(serials[0].as_str(), Some("1"));
+        assert_eq!(serials[99].as_str(), Some("1"));
+
+        // 101건 경계: unique 1 + 인접 동일 중복 101 = totalCnt 102.
+        // 목록은 100건으로 잘리지만 개수와 truncated 플래그는 정확해야 한다.
+        let page: Vec<CatalogItem> = std::iter::repeat_with(|| catalog_item("1"))
+            .take(dup_count + 2)
+            .collect();
+        let list = reassemble(vec![page]).unwrap();
+        assert_eq!(list.identical_adjacent_duplicates.len(), dup_count + 1);
+        validate_reassembled_list("law", dup_count + 2, 1, DISPLAY, &list).unwrap();
+        let fields = ListCollection {
+            items: list.items,
+            identical_adjacent_duplicates: list.identical_adjacent_duplicates,
+            unallowable_duplicates: list.unallowable_duplicates,
+        }
+        .duplicate_status_fields();
+        assert_eq!(fields["list_identical_adjacent_duplicates"], 101);
+        assert_eq!(
+            fields["list_identical_adjacent_duplicate_serials_truncated"],
+            true
+        );
+        let serials = fields["list_identical_adjacent_duplicate_serials"]
+            .as_array()
+            .unwrap();
+        assert_eq!(serials.len(), 100);
+        assert_eq!(fields["list_unallowable_duplicates"], 0);
+    }
+
+    #[tokio::test]
+    async fn duplicate_status_fields_are_present_in_body_and_final_status_payloads() {
+        // #101 validNB5: 목록 중복 필드는 중간 body 단계 페이로드와 최종 status
+        // 페이로드 양쪽에 실려야 한다(목록 전용 경로는 기존 테스트가 고정).
+        // 본문 응답을 잠가 두고 body 단계 status.json 을 직접 관찰한다.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}/DRF");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let gate_srv = gate.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let gate = gate_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path_q = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("");
+                    let parsed = Url::parse(&format!("http://localhost{path_q}")).unwrap();
+                    let qp: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+                    let body = if parsed.path().ends_with("lawSearch.do") {
+                        law_page(3, &[1, 1, 2])
+                    } else {
+                        // 테스트가 body 단계 status 를 확인할 때까지 본문 요청을 잠근다.
+                        let _permit = gate.acquire().await.unwrap();
+                        let mst = qp.get("MST").map(String::as_str).unwrap_or("");
+                        format!(
+                            r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보><법령일련번호>{mst}</법령일련번호><법령ID>9{mst:0>5}</법령ID><법종구분>법률</법종구분><시행일자>20260101</시행일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조 목적</조문내용></조문단위></조문></법령>"#
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("klaw_14_dup_payload_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cfg = fetch_cfg(base, tmp.join("snap"));
+        std::fs::create_dir_all(&cfg.snapshot).unwrap();
+        let status_path = cfg.snapshot.join("status.json");
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(20.0));
+        let status = Arc::new(StatusStore::new(&cfg.snapshot));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let spec = find_target("law").unwrap();
+
+        let observe = async {
+            let mut seen = None;
+            for _ in 0..500 {
+                if let Ok(raw) = std::fs::read(&status_path) {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                        if v["law"]["phase"] == "body" {
+                            seen = Some(v);
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            seen.expect("body 단계 status 가 기록되지 않았다")
+        };
+        let (result, body_st) = tokio::join!(
+            run_target(&client, &limiter, &status, &cfg, spec, &shutdown),
+            async {
+                let body_st = observe.await;
+                // 본문 페이로드 확인을 마친 뒤 잠긴 본문 요청을 모두 푼다.
+                gate.add_permits(8);
+                body_st
+            }
+        );
+        result.unwrap();
+        assert_eq!(body_st["law"]["list_identical_adjacent_duplicates"], 1);
+        assert_eq!(
+            body_st["law"]["list_identical_adjacent_duplicate_serials"],
+            serde_json::json!(["1"])
+        );
+        assert_eq!(
+            body_st["law"]["list_identical_adjacent_duplicate_serials_truncated"],
+            false
+        );
+        assert_eq!(body_st["law"]["list_unallowable_duplicates"], 0);
+
+        let final_st: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+        assert_eq!(final_st["law"]["phase"], "done");
+        assert_eq!(final_st["law"]["list_identical_adjacent_duplicates"], 1);
+        assert_eq!(
+            final_st["law"]["list_identical_adjacent_duplicate_serials"],
+            serde_json::json!(["1"])
+        );
+        assert_eq!(
+            final_st["law"]["list_identical_adjacent_duplicate_serials_truncated"],
+            false
+        );
+        assert_eq!(final_st["law"]["list_unallowable_duplicates"], 0);
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[tokio::test]
     async fn shutdown_stops_with_error_and_leaves_no_partial_catalog() {
         let tmp = std::env::temp_dir().join(format!("klaw_767_shutdown_{}", std::process::id()));
