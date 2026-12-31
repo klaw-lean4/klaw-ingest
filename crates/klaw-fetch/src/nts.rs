@@ -1129,6 +1129,8 @@ pub fn is_valid_nts_xml_bytes(bytes: &[u8], expected_root: &str) -> bool {
 
 /// 루트의 직계 자식 `tag` 요소에 담긴 텍스트를 돌려준다 (#14, 스테이징 XML 신원 대조).
 /// 요소가 없거나, 비어 있거나, 중첩 요소를 품고 있으면 `None`.
+/// 같은 태그가 직계 자식으로 둘 이상이면 첫 번째 값만 취한다(`xml_util::validate_body_xml` 의
+/// `vals[0]` 규칙과 같다).
 fn root_direct_child_text(bytes: &[u8], tag: &str) -> Option<String> {
     let mut trimmed = bytes;
     if trimmed.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -2606,6 +2608,93 @@ mod tests {
         .unwrap();
         assert!(is_valid_nts_staged_xml(&cgm, "CgmExpcService", "법령해석일련번호", "620001"));
         assert!(!is_valid_nts_staged_xml(&cgm, "CgmExpcService", "법령해석일련번호", "620002"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_valid_nts_staged_xml_boundary_identity_forms() {
+        let dir = std::env::temp_dir().join(format!("klaw_14_staged_boundary_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, body: &str| {
+            let p = dir.join(name);
+            fs::write(&p, body).unwrap();
+            p
+        };
+
+        // [P3] 신원 태그 앞뒤 공백은 다듬어 대조하고, 요청 serial 쪽 공백에도 같은 규칙을 쓴다.
+        let padded = write(
+            "padded.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecService><판례정보일련번호>\n 101 \n</판례정보일련번호><사건명><![CDATA[A]]></사건명></PrecService>",
+        );
+        assert!(is_valid_nts_staged_xml(&padded, "PrecService", "판례정보일련번호", "101"));
+        assert!(is_valid_nts_staged_xml(&padded, "PrecService", "판례정보일련번호", " 101 "));
+        assert!(!is_valid_nts_staged_xml(&padded, "PrecService", "판례정보일련번호", "102"));
+
+        // [P4] CDATA·문자 참조로 적힌 신원 값도 풀어서 대조하고, 다른 값이면 거부한다.
+        let cdata = write(
+            "cdata.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecService><판례정보일련번호><![CDATA[101]]></판례정보일련번호><사건명><![CDATA[A]]></사건명></PrecService>",
+        );
+        assert!(is_valid_nts_staged_xml(&cdata, "PrecService", "판례정보일련번호", "101"));
+        assert!(!is_valid_nts_staged_xml(&cdata, "PrecService", "판례정보일련번호", "102"));
+        let charref = write(
+            "charref.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecService><판례정보일련번호>&#49;01</판례정보일련번호><사건명><![CDATA[A]]></사건명></PrecService>",
+        );
+        assert!(is_valid_nts_staged_xml(&charref, "PrecService", "판례정보일련번호", "101"));
+        let badref = write(
+            "badref.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecService><판례정보일련번호>&bogus;</판례정보일련번호><사건명><![CDATA[A]]></사건명></PrecService>",
+        );
+        assert!(!is_valid_nts_staged_xml(&badref, "PrecService", "판례정보일련번호", "101"));
+
+        // [P5] UTF-8 BOM 이 붙은 파일도 같은 판정을 받는다.
+        let bom_body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecService><판례정보일련번호>101</판례정보일련번호><사건명><![CDATA[A]]></사건명></PrecService>";
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(bom_body.as_bytes());
+        let bom_path = dir.join("bom.xml");
+        fs::write(&bom_path, &bom).unwrap();
+        assert!(is_valid_nts_staged_xml(&bom_path, "PrecService", "판례정보일련번호", "101"));
+        let mut bom_wrong = vec![0xEF, 0xBB, 0xBF];
+        bom_wrong.extend_from_slice(bom_body.replace(">101<", ">102<").as_bytes());
+        let bom_wrong_path = dir.join("bom_wrong.xml");
+        fs::write(&bom_wrong_path, &bom_wrong).unwrap();
+        assert!(!is_valid_nts_staged_xml(&bom_wrong_path, "PrecService", "판례정보일련번호", "101"));
+
+        // [P6] 직계 신원 태그가 둘 이상이면 첫 값만 본다(vals[0] 규칙과 동일).
+        let dup_wrong_first = write(
+            "dup_wrong_first.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecService><판례정보일련번호>999</판례정보일련번호><판례정보일련번호>101</판례정보일련번호><사건명><![CDATA[A]]></사건명></PrecService>",
+        );
+        assert!(!is_valid_nts_staged_xml(&dup_wrong_first, "PrecService", "판례정보일련번호", "101"));
+        let dup_right_first = write(
+            "dup_right_first.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecService><판례정보일련번호>101</판례정보일련번호><판례정보일련번호>999</판례정보일련번호><사건명><![CDATA[A]]></사건명></PrecService>",
+        );
+        assert!(is_valid_nts_staged_xml(&dup_right_first, "PrecService", "판례정보일련번호", "101"));
+
+        // [P1] 신원 태그가 일치해도 루트 이름이 다르면 거부한다.
+        let wrong_root = write(
+            "wrong_root.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CgmExpcService><판례정보일련번호>101</판례정보일련번호><사건명><![CDATA[A]]></사건명></CgmExpcService>",
+        );
+        assert!(!is_valid_nts_staged_xml(&wrong_root, "PrecService", "판례정보일련번호", "101"));
+
+        // [P7] 40바이트 미만 파일은 구조와 신원 태그가 온전해도 길이 하한에서 거부한다.
+        let short = write("short.xml", "<P><S>1</S></P>");
+        assert!(fs::metadata(&short).unwrap().len() < 40);
+        assert!(!is_valid_nts_xml_bytes(b"<P><S>1</S></P>", "P"));
+        assert!(!is_valid_nts_staged_xml(&short, "P", "S", "1"));
+
+        // [P8] 파일이 없으면 거부한다(재수집).
+        assert!(!is_valid_nts_staged_xml(
+            &dir.join("absent.xml"),
+            "PrecService",
+            "판례정보일련번호",
+            "101"
+        ));
+
         let _ = fs::remove_dir_all(&dir);
     }
 
