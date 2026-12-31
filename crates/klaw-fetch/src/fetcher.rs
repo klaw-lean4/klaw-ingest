@@ -1766,8 +1766,9 @@ pub async fn run_target(
         "unavailable": skipped_unavail,
         "failed": 0,
     });
+    let dup_status_fields = Arc::new(list_collection.duplicate_status_fields());
     if let Some(obj) = body_payload.as_object_mut() {
-        obj.extend(list_collection.duplicate_status_fields());
+        obj.extend((*dup_status_fields).clone());
     }
     status.update(spec.dir_name, body_payload).await?;
 
@@ -1807,6 +1808,7 @@ pub async fn run_target(
             let base_cached = cached_count + reused_count;
             let route = item_route(cfg, spec, &it);
             let item_eff = it.eff.clone();
+            let dup_status_fields = dup_status_fields.clone();
 
             join_set.spawn(async move {
                 let _permit = permit;
@@ -1912,22 +1914,23 @@ pub async fn run_target(
                                 rate,
                                 rem / 60.0
                             );
+                            let mut prog_payload = serde_json::json!({
+                                "phase": "body",
+                                "total": total_items,
+                                "cached": base_cached + fnow,
+                                "reused_prev": reused_count,
+                                "fetched_now": fnow,
+                                "skipped_source": skipped_source,
+                                "unavailable": skipped_unavail + unow,
+                                "failed": fail_cnt,
+                                "rps": (rate * 100.0).round() / 100.0,
+                                "eta_min": ((rem / 60.0) * 10.0).round() / 10.0,
+                            });
+                            if let Some(obj) = prog_payload.as_object_mut() {
+                                obj.extend((*dup_status_fields).clone());
+                            }
                             status
-                                .update(
-                                    spec.dir_name,
-                                    serde_json::json!({
-                                        "phase": "body",
-                                        "total": total_items,
-                                        "cached": base_cached + fnow,
-                                        "reused_prev": reused_count,
-                                        "fetched_now": fnow,
-                                        "skipped_source": skipped_source,
-                                        "unavailable": skipped_unavail + unow,
-                                        "failed": fail_cnt,
-                                        "rps": (rate * 100.0).round() / 100.0,
-                                        "eta_min": ((rem / 60.0) * 10.0).round() / 10.0,
-                                    }),
-                                )
+                                .update(spec.dir_name, prog_payload)
                                 .await
                                 .unwrap_or_else(|e| {
                                     eprintln!("[status] update failed: {e}");
@@ -2097,7 +2100,7 @@ pub async fn run_target(
         "elapsed_sec": (dt * 10.0).round() / 10.0,
     });
     if let Some(obj) = status_payload.as_object_mut() {
-        obj.extend(list_collection.duplicate_status_fields());
+        obj.extend((*dup_status_fields).clone());
     }
     if let (Some(msg), Some(obj)) = (&incomplete_msg, status_payload.as_object_mut()) {
         obj.insert("error".to_string(), serde_json::Value::String(msg.clone()));
@@ -3221,16 +3224,28 @@ mod tests {
 
     #[test]
     fn duplicate_status_serial_list_truncates_at_100_with_flag() {
-        // #101 validNB4: status 에 싣는 중복 serial 목록은 100건까지이고, 중복 개수는
-        // 항상 정확히 남기며 101건부터 truncated=true 로 표시한다(경계 고정).
+        // #101 validNB4 + #103 validNB2/3: status 에 싣는 중복 serial 목록은
+        // 관측 순서 기준 첫 100건까지이고, 중복 개수와 unallowable 개수는 항상
+        // 정확히 남기며 101건부터 truncated=true 로 표시한다(순서·비0 경계 고정).
         let dup_count = MAX_STATUS_DUPLICATE_SERIALS;
-        // 100건 경계: unique 1 + 인접 동일 중복 100 = totalCnt 101.
-        let page: Vec<CatalogItem> = std::iter::repeat_with(|| catalog_item("1"))
-            .take(dup_count + 1)
+        let mk_dup_pages = |pairs: usize| -> Vec<Vec<CatalogItem>> {
+            let mut rows = Vec::with_capacity(pairs * 2);
+            for i in 1..=pairs {
+                let s = i.to_string();
+                rows.push(catalog_item(&s));
+                rows.push(catalog_item(&s));
+            }
+            rows.chunks(DISPLAY).map(|c| c.to_vec()).collect()
+        };
+        let expected_first_100: Vec<serde_json::Value> = (1..=dup_count)
+            .map(|i| serde_json::Value::String(i.to_string()))
             .collect();
-        let list = reassemble(vec![page]).unwrap();
+
+        // 100건 경계(음성 절단 대조): 서로 다른 인접 동일 중복 쌍 1..=100 (totalCnt 200, 2페이지).
+        let pages_100 = mk_dup_pages(dup_count);
+        let list = reassemble(pages_100.clone()).unwrap();
         assert_eq!(list.identical_adjacent_duplicates.len(), dup_count);
-        validate_reassembled_list("law", dup_count + 1, 1, DISPLAY, &list).unwrap();
+        validate_reassembled_list("law", dup_count * 2, pages_100.len(), DISPLAY, &list).unwrap();
         let fields = ListCollection {
             items: list.items,
             identical_adjacent_duplicates: list.identical_adjacent_duplicates,
@@ -3242,21 +3257,19 @@ mod tests {
             fields["list_identical_adjacent_duplicate_serials_truncated"],
             false
         );
-        let serials = fields["list_identical_adjacent_duplicate_serials"]
-            .as_array()
-            .unwrap();
-        assert_eq!(serials.len(), 100);
-        assert_eq!(serials[0].as_str(), Some("1"));
-        assert_eq!(serials[99].as_str(), Some("1"));
+        assert_eq!(
+            fields["list_identical_adjacent_duplicate_serials"],
+            serde_json::Value::Array(expected_first_100.clone())
+        );
+        assert_eq!(fields["list_unallowable_duplicates"], 0);
 
-        // 101건 경계: unique 1 + 인접 동일 중복 101 = totalCnt 102.
-        // 목록은 100건으로 잘리지만 개수와 truncated 플래그는 정확해야 한다.
-        let page: Vec<CatalogItem> = std::iter::repeat_with(|| catalog_item("1"))
-            .take(dup_count + 2)
-            .collect();
-        let list = reassemble(vec![page]).unwrap();
+        // 101건 경계(양성 절단·관측 순서 고정): 쌍 1..=101 (totalCnt 202, 3페이지).
+        // 역순(.rev())이나 앞 요소 누락(.skip(1))이면 1..=100 배열 비교에서 즉시 실패한다.
+        let pages_101 = mk_dup_pages(dup_count + 1);
+        let list = reassemble(pages_101.clone()).unwrap();
         assert_eq!(list.identical_adjacent_duplicates.len(), dup_count + 1);
-        validate_reassembled_list("law", dup_count + 2, 1, DISPLAY, &list).unwrap();
+        validate_reassembled_list("law", (dup_count + 1) * 2, pages_101.len(), DISPLAY, &list)
+            .unwrap();
         let fields = ListCollection {
             items: list.items,
             identical_adjacent_duplicates: list.identical_adjacent_duplicates,
@@ -3268,11 +3281,38 @@ mod tests {
             fields["list_identical_adjacent_duplicate_serials_truncated"],
             true
         );
-        let serials = fields["list_identical_adjacent_duplicate_serials"]
-            .as_array()
-            .unwrap();
-        assert_eq!(serials.len(), 100);
+        assert_eq!(
+            fields["list_identical_adjacent_duplicate_serials"],
+            serde_json::Value::Array(expected_first_100)
+        );
         assert_eq!(fields["list_unallowable_duplicates"], 0);
+
+        // 비0 unallowable_duplicates 전파 고정 (#103 validNB2): 비인접 중복 2건은
+        // unallowable_duplicates=2 로 기록되고 limit=0 정합 검증에서는 거부된다.
+        let unallow_list = reassemble(vec![vec![
+            catalog_item("10"),
+            catalog_item("10"),
+            catalog_item("20"),
+            catalog_item("10"),
+            catalog_item("30"),
+            catalog_item("20"),
+        ]])
+        .unwrap();
+        assert_eq!(unallow_list.identical_adjacent_duplicates.len(), 1);
+        assert_eq!(unallow_list.unallowable_duplicates, 2);
+        assert!(validate_reassembled_list("law", 6, 1, DISPLAY, &unallow_list).is_err());
+        let unallow_fields = ListCollection {
+            items: unallow_list.items,
+            identical_adjacent_duplicates: unallow_list.identical_adjacent_duplicates,
+            unallowable_duplicates: unallow_list.unallowable_duplicates,
+        }
+        .duplicate_status_fields();
+        assert_eq!(unallow_fields["list_identical_adjacent_duplicates"], 1);
+        assert_eq!(
+            unallow_fields["list_identical_adjacent_duplicate_serials"],
+            serde_json::json!(["10"])
+        );
+        assert_eq!(unallow_fields["list_unallowable_duplicates"], 2);
     }
 
     #[tokio::test]
@@ -3388,6 +3428,217 @@ mod tests {
         );
         assert_eq!(final_st["law"]["list_unallowable_duplicates"], 0);
         srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn periodic_body_progress_and_limited_unallowable_duplicates_preserve_status_fields() {
+        // #103 validNB1/2: 본문 루프 내 중간 진행률 status.update(200건 주기 또는
+        // total_to_fetch 완료 직후 NTS 단계 진입 전)가 target 객체를 덮어쓸 때도
+        // 목록 중복 필드 4종(비0 list_unallowable_duplicates 포함)이 유실되지 않아야
+        // 하며, limit=0(무제한 수집)에서는 비인접 중복이 기존대로 거부되어야 한다.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let drf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let drf_addr = drf_listener.local_addr().unwrap();
+        let drf_base = format!("http://{drf_addr}/DRF");
+        let prec_list = r#"<?xml version="1.0" encoding="UTF-8"?><PrecSearch><totalCnt>4</totalCnt><prec><판례일련번호>1001</판례일련번호><사건명>A</사건명><사건번호>2025다1</사건번호><선고일자>20250101</선고일자><데이터출처명>대법원</데이터출처명><사건종류명>민사</사건종류명><사건종류코드>400101</사건종류코드></prec><prec><판례일련번호>1001</판례일련번호><사건명>A</사건명><사건번호>2025다1</사건번호><선고일자>20250101</선고일자><데이터출처명>대법원</데이터출처명><사건종류명>민사</사건종류명><사건종류코드>400101</사건종류코드></prec><prec><판례일련번호>1002</판례일련번호><사건명>B</사건명><사건번호>2025두2</사건번호><선고일자>20250102</선고일자><데이터출처명>국세법령정보시스템</데이터출처명><사건종류명>일반행정</사건종류명><사건종류코드>400107</사건종류코드></prec><prec><판례일련번호>1001</판례일련번호><사건명>A</사건명><사건번호>2025다1</사건번호><선고일자>20250101</선고일자><데이터출처명>대법원</데이터출처명><사건종류명>민사</사건종류명><사건종류코드>400101</사건종류코드></prec></PrecSearch>"#;
+        let drf_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = drf_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path_q = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("");
+                    let body = if path_q.contains("lawSearch.do") {
+                        prec_list.to_string()
+                    } else {
+                        r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>1001</판례정보일련번호><사건명>A</사건명><사건번호>2025다1</사건번호><선고일자>20250101</선고일자><판례내용>충분한 판례 본문 내용입니다. 012345678901234567890123456789</판례내용></PrecService>"#
+                            .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let nts_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let nts_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nts_addr = nts_listener.local_addr().unwrap();
+        let nts_gate_srv = nts_gate.clone();
+        let nts_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = nts_listener.accept().await else {
+                    break;
+                };
+                let gate = nts_gate_srv.clone();
+                tokio::spawn(async move {
+                    let _permit = gate.acquire().await.unwrap();
+                    let mut raw: Vec<u8> = Vec::new();
+                    let mut chunk = vec![0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&raw);
+                        if let Some(he) = text.find("\r\n\r\n") {
+                            let want: usize = text[..he]
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if raw.len() >= he + 4 + want {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw);
+                    let first = req.lines().next().unwrap_or("");
+                    let resp = if first.starts_with("GET /precInfoP.do") {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{nts_addr}/qt/USEQTA002P.do?ntstDcmId=990001\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else {
+                        let body = serde_json::json!({
+                            "status": "SUCCESS",
+                            "data": {
+                                "ASIQTB002PR01": {
+                                    "dcmDVO": {
+                                        "ntstDcmId": "990001",
+                                        "ntstDcmTtl": "모의 국세 판례",
+                                        "ntstDcmDscmCntn": "2025두2",
+                                        "ntstDcmRgtDt": "2025.01.02",
+                                        "frsRgtDtm": "20250102",
+                                        "ntstDcmClCd": "09",
+                                        "ntstDcmDcsClCd": "10",
+                                        "ntstDcmGistCntn": "요지",
+                                        "ntstDcmRplyCntn": "회답"
+                                    },
+                                    "dcmHwpEditorDVOList": [
+                                        {"dcmFleTy": "html", "dcmFleByte": "<p>상세 본문</p>"}
+                                    ],
+                                    "dcmRltnStttList": []
+                                }
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("klaw_103_nb3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let spec = find_target("prec").unwrap();
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(20.0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        // 음성 대조(INV-10): limit=0 무제한 수집은 비인접 중복(unallowable=1)을 거부한다.
+        let unlim_snap = tmp.join("snap_unlim");
+        std::fs::create_dir_all(&unlim_snap).unwrap();
+        let unlim_cfg = fetch_cfg(drf_base.clone(), unlim_snap.clone());
+        let unlim_status = Arc::new(StatusStore::new(&unlim_snap));
+        let err = run_target(&client, &limiter, &unlim_status, &unlim_cfg, spec, &shutdown)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unique mismatch"), "{err}");
+        assert!(err.contains("1 unallowable duplicates"), "{err}");
+        assert!(!unlim_snap.join("prec/catalog.jsonl").exists());
+
+        // 양성: limit=2 제한 수집에서 일반 본문 1건 완료 직후 중간 body status(fetched_now=1)가
+        // 기록된 채 NTS 본문이 대기 중일 때도 중복 필드 4종이 그대로 유지되어야 한다.
+        let mut cfg = fetch_cfg(drf_base, tmp.join("snap"));
+        cfg.limit = 2;
+        cfg.include_nts = true;
+        cfg.nts_endpoints = NtsEndpointConfig {
+            action_url: format!("http://{nts_addr}/action.do"),
+            law_prec_url: format!("http://{nts_addr}/precInfoP.do"),
+        };
+        std::fs::create_dir_all(&cfg.snapshot).unwrap();
+        let status_path = cfg.snapshot.join("status.json");
+        let status = Arc::new(StatusStore::new(&cfg.snapshot));
+
+        let observe_mid = async {
+            let mut seen = None;
+            for _ in 0..500 {
+                if let Ok(raw) = std::fs::read(&status_path) {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                        if v["prec"]["phase"] == "body" && v["prec"]["fetched_now"] == 1 {
+                            seen = Some(v);
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            seen.expect("완료 직후 중간 body status 가 기록되지 않았다")
+        };
+
+        let (res, mid_st) = tokio::join!(
+            run_target(&client, &limiter, &status, &cfg, spec, &shutdown),
+            async {
+                let st = observe_mid.await;
+                nts_gate.add_permits(8);
+                st
+            }
+        );
+        res.unwrap();
+        assert_eq!(mid_st["prec"]["phase"], "body");
+        assert_eq!(mid_st["prec"]["fetched_now"], 1);
+        assert_eq!(mid_st["prec"]["list_identical_adjacent_duplicates"], 1);
+        assert_eq!(
+            mid_st["prec"]["list_identical_adjacent_duplicate_serials"],
+            serde_json::json!(["1001"])
+        );
+        assert_eq!(
+            mid_st["prec"]["list_identical_adjacent_duplicate_serials_truncated"],
+            false
+        );
+        assert_eq!(mid_st["prec"]["list_unallowable_duplicates"], 1);
+
+        let final_st: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+        assert_eq!(final_st["prec"]["phase"], "done");
+        assert_eq!(final_st["prec"]["list_identical_adjacent_duplicates"], 1);
+        assert_eq!(
+            final_st["prec"]["list_identical_adjacent_duplicate_serials"],
+            serde_json::json!(["1001"])
+        );
+        assert_eq!(
+            final_st["prec"]["list_identical_adjacent_duplicate_serials_truncated"],
+            false
+        );
+        assert_eq!(final_st["prec"]["list_unallowable_duplicates"], 1);
+
+        drf_srv.abort();
+        nts_srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
