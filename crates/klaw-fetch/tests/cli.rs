@@ -727,6 +727,112 @@ fn nts_cli_scrape_and_scrape_cgm_exit_nonzero_on_non_ok_and_zero_on_ok() {
 
 
 #[test]
+fn nts_cli_batch_and_batch_cgm_refetch_staging_xml_with_mismatched_serial() {
+    let (action_url, prec_url, stop, handle) = spawn_mock_nts_server();
+    let dir = temp_dir("batch_staging_identity");
+
+    // batch (prec): 다른 사건의 판례정보일련번호를 담은 스테이징 XML 은 완료로 세지 않는다.
+    let prec_dir = dir.join("prec");
+    let prec_staging = prec_dir.join("staging");
+    std::fs::create_dir_all(&prec_staging).unwrap();
+    let prec_catalog = prec_dir.join("catalog.jsonl");
+    std::fs::write(
+        &prec_catalog,
+        "{\"serial\":\"101\",\"name\":\"A\",\"kind\":\"1\",\"eff\":\"20260101\",\"source\":\"국세법령정보시스템\"}\n{\"serial\":\"105\",\"name\":\"B\",\"kind\":\"2\",\"eff\":\"20260101\",\"source\":\"국세법령정보시스템\"}\n",
+    )
+    .unwrap();
+    let wrong_prec = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>999</판례정보일련번호><사건명><![CDATA[다른 사건]]></사건명><판례내용><![CDATA[다른 사건의 본문 텍스트입니다. 200바이트 이상을 채우기 위한 문장 012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789]]></판례내용></PrecService>"#;
+    std::fs::write(prec_staging.join("101.xml"), wrong_prec).unwrap();
+    let good_prec = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>105</판례정보일련번호><사건명><![CDATA[맞는 사건]]></사건명><판례내용><![CDATA[맞는 사건의 본문 텍스트입니다. 200바이트 이상을 채우기 위한 문장 012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789]]></판례내용></PrecService>"#;
+    std::fs::write(prec_staging.join("105.xml"), good_prec).unwrap();
+
+    let (code, stdout, stderr) = run_nts(&[
+        "--nts-action-url",
+        &action_url,
+        "--nts-law-prec-url",
+        &prec_url,
+        "batch",
+        "--catalog",
+        prec_catalog.to_str().unwrap(),
+        "--staging",
+        prec_staging.to_str().unwrap(),
+        "--rps",
+        "1000",
+        "--workers",
+        "2",
+    ]);
+    assert_eq!(code, 0, "batch must exit 0 (stdout: {stdout}, stderr: {stderr})");
+    assert!(
+        stdout.contains("todo=1"),
+        "only the wrong-identity staging file must be fetched: {stdout}"
+    );
+    assert!(stdout.contains("DONE ok=1 fail=0"), "stdout: {stdout}");
+    let refetched = std::fs::read_to_string(prec_staging.join("101.xml")).unwrap();
+    assert!(
+        refetched.contains("<판례정보일련번호>101</판례정보일련번호>"),
+        "re-fetched body must replace wrong-identity XML: {refetched}"
+    );
+    let untouched = std::fs::read_to_string(prec_staging.join("105.xml")).unwrap();
+    assert_eq!(untouched, good_prec, "matching staging XML must be reused as-is");
+
+    // batch-cgm: 법령해석일련번호가 다른 스테이징 XML 도 다시 받는다.
+    let cgm_dir = dir.join("cgm");
+    let cgm_staging = cgm_dir.join("staging");
+    std::fs::create_dir_all(&cgm_staging).unwrap();
+    let cgm_catalog = cgm_dir.join("catalog.jsonl");
+    std::fs::write(
+        &cgm_catalog,
+        "{\"serial\":\"620001\",\"name\":\"해석A\",\"kind\":\"1\",\"eff\":\"20260101\",\"detail_link\":\"https://taxlaw.nts.go.kr/qt/USEQTA002P.do?ntstDcmId=010000000000053861\"}\n{\"serial\":\"620002\",\"name\":\"해석B\",\"kind\":\"2\",\"eff\":\"20260101\",\"detail_link\":\"https://taxlaw.nts.go.kr/qt/USEQTA002P.do?ntstDcmId=010000000000053862\"}\n",
+    )
+    .unwrap();
+    let wrong_cgm = r#"<?xml version="1.0" encoding="UTF-8"?><CgmExpcService><법령해석일련번호>999</법령해석일련번호><안건명><![CDATA[다른 해석]]></안건명><회답><![CDATA[다른 해석의 본문 텍스트입니다. 200바이트 이상을 채우기 위한 문장 012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789]]></회답></CgmExpcService>"#;
+    std::fs::write(cgm_staging.join("620001.xml"), wrong_cgm).unwrap();
+    let good_cgm = r#"<?xml version="1.0" encoding="UTF-8"?><CgmExpcService><법령해석일련번호>620002</법령해석일련번호><안건명><![CDATA[맞는 해석]]></안건명><회답><![CDATA[맞는 해석의 본문 텍스트입니다. 200바이트 이상을 채우기 위한 문장 012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789]]></회답></CgmExpcService>"#;
+    std::fs::write(cgm_staging.join("620002.xml"), good_cgm).unwrap();
+
+    let (code_cgm, stdout_cgm, stderr_cgm) = run_nts(&[
+        "--nts-action-url",
+        &action_url,
+        "--nts-law-prec-url",
+        &prec_url,
+        "batch-cgm",
+        "--catalog",
+        cgm_catalog.to_str().unwrap(),
+        "--staging",
+        cgm_staging.to_str().unwrap(),
+        "--rps",
+        "1000",
+        "--workers",
+        "2",
+    ]);
+    assert_eq!(
+        code_cgm, 0,
+        "batch-cgm must exit 0 (stdout: {stdout_cgm}, stderr: {stderr_cgm})"
+    );
+    assert!(
+        stdout_cgm.contains("todo=1"),
+        "only the wrong-identity staging file must be fetched: {stdout_cgm}"
+    );
+    assert!(stdout_cgm.contains("DONE ok=1 fail=0"), "stdout: {stdout_cgm}");
+    let refetched_cgm = std::fs::read_to_string(cgm_staging.join("620001.xml")).unwrap();
+    assert!(
+        refetched_cgm.contains("<법령해석일련번호>620001</법령해석일련번호>"),
+        "re-fetched body must replace wrong-identity XML: {refetched_cgm}"
+    );
+    let untouched_cgm = std::fs::read_to_string(cgm_staging.join("620002.xml")).unwrap();
+    assert_eq!(untouched_cgm, good_cgm, "matching staging XML must be reused as-is");
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(
+        action_url
+            .trim_start_matches("http://")
+            .trim_end_matches("/action.do"),
+    );
+    let _ = handle.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn klaw_fetch_cli_enforces_nts_endpoint_url_symmetry_61() {
     let dir = temp_dir("nts_url_sym_61");
     let snap = dir.to_string_lossy().into_owned();
