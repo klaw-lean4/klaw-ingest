@@ -500,6 +500,26 @@ fn exp_marks(text: &str, only_whole: bool) -> Vec<String> {
     out
 }
 
+/// 이동 표시(`[2018. 3. 20.에서 이동]` 등)에서 가장 늦은 이동 날짜만 모은다.
+/// 날짜가 없는 이동 표시는 공포일과 비교할 달력 날짜가 없으므로 날짜로 세지 않는다
+/// (ingest#15: `99999999`로 접으면 항상 공포일보다 미래가 되어 현재 만료 조항이 소실된다).
+fn exp_move_dates(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in rx().mv.find_iter(text) {
+        let mut ds: Vec<String> = Vec::new();
+        for d in rx().ymd.captures_iter(m.as_str()) {
+            let y = d.get(1).unwrap().as_str();
+            let mo: i64 = d.get(2).unwrap().as_str().parse().unwrap_or(0);
+            let dd: i64 = d.get(3).unwrap().as_str().parse().unwrap_or(0);
+            ds.push(format!("{y}{mo:02}{dd:02}"));
+        }
+        if let Some(best) = ds.into_iter().max() {
+            out.push(best);
+        }
+    }
+    out
+}
+
 fn exp_last_mark(tgt: &Ref3, arts: &[&Art], notes: &BTreeMap<Int, String>) -> (String, String) {
     let (code, para, item) = tgt;
     let mut marks: Vec<String> = Vec::new();
@@ -510,6 +530,32 @@ fn exp_last_mark(tgt: &Ref3, arts: &[&Art], notes: &BTreeMap<Int, String>) -> (S
         if &a.code != code {
             continue;
         }
+        if is_para_or_item {
+            // 항·호 대상이면 그 항·호(와 조 제목 행)만 본다. 같은 조 다른 항의 이동·
+            // 전문개정이나 조문참고자료의 개정 표지는 대상과 무관한 이력이므로
+            // 대상의 moved/reamended 판정에 쓰지 않는다 (ingest#15).
+            let mut scope: Vec<&str> = vec![&a.text];
+            for p in &a.paras {
+                if &p.no != para {
+                    continue;
+                }
+                scope.push(&p.text);
+                for it in &p.items {
+                    if item.is_zero() || &it.no == item {
+                        scope.push(&it.text);
+                        for sb in &it.subs {
+                            scope.push(&sb.text);
+                        }
+                    }
+                }
+            }
+            for t in scope {
+                marks.extend(exp_marks(t, false));
+                moves.extend(exp_move_dates(t));
+            }
+            continue;
+        }
+        // 조 전체 대상(항·호 없음)이면 조 본문과 조문참고자료 전체가 대상이다.
         let mut body: Vec<&str> = Vec::new();
         body.push(&a.text);
         for p in &a.paras {
@@ -524,34 +570,10 @@ fn exp_last_mark(tgt: &Ref3, arts: &[&Art], notes: &BTreeMap<Int, String>) -> (S
         let mut whole = body.join(" ");
         whole.push(' ');
         whole.push_str(note);
-        marks.extend(exp_marks(&whole, is_para_or_item));
+        marks.extend(exp_marks(&whole, false));
         marks.extend(exp_marks(&a.text, false));
         marks.extend(exp_marks(note, false));
-        if is_para_or_item {
-            for p in &a.paras {
-                if &p.no == para {
-                    marks.extend(exp_marks(&p.text, false));
-                    for it in &p.items {
-                        if item.is_zero() || &it.no == item {
-                            marks.extend(exp_marks(&it.text, false));
-                            for sb in &it.subs {
-                                marks.extend(exp_marks(&sb.text, false));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for m in rx().mv.find_iter(&whole) {
-            let mut ds: Vec<String> = Vec::new();
-            for d in rx().ymd.captures_iter(m.as_str()) {
-                let y = d.get(1).unwrap().as_str();
-                let mo: i64 = d.get(2).unwrap().as_str().parse().unwrap_or(0);
-                let dd: i64 = d.get(3).unwrap().as_str().parse().unwrap_or(0);
-                ds.push(format!("{y}{mo:02}{dd:02}"));
-            }
-            moves.push(ds.into_iter().max().unwrap_or_else(|| "99999999".to_string()));
-        }
+        moves.extend(exp_move_dates(&whole));
     }
     (marks.into_iter().max().unwrap_or_default(), moves.into_iter().max().unwrap_or_default())
 }
@@ -1022,5 +1044,124 @@ mod tests {
         // (ingest#58 적대 리뷰 BLK-1: 자격 괄호 제거 시 과잉·확대 추출).
         let unread = law.expiry.skipped.iter().filter(|s| s.why == "unread").count();
         assert_eq!(unread, 4, "제외·한정 괄호 문장은 target 없이 unread로 남아야 한다");
+    }
+
+    #[test]
+    fn expiry_move_and_amend_marks_are_scoped_to_target_15() {
+        // ingest#15: 만료 대상이 항·호일 때 이동·개정 표지를 그 대상(과 조 제목 행)에만
+        // 한정해 모은다. 같은 조 다른 항의 이동/전문개정이나 조문참고자료의 개정 표지로
+        // 대상이 moved/reamended로 소실되면 안 되고, 날짜 없는 이동 표시를 99999999로
+        // 접어 항상 공포일보다 미래로 만들면 안 된다. 대상 자신의 늦은 이동·개정은 그대로 막는다.
+        let art = |n: u32, inner: &str, note: &str| {
+            format!(
+                "<조문단위><조문여부>조문</조문여부><조문번호>{n}</조문번호><조문제목>시험</조문제목><조문내용>제{n}조(시험) 사용자는 기준을 지켜야 한다.</조문내용>{inner}{note}</조문단위>"
+            )
+        };
+        let para = |no: &str, body: &str| {
+            format!("<항><항번호>{no}</항번호><항내용>{no} {body}</항내용></항>")
+        };
+        let para_items = |no: &str, body: &str, items: &str| {
+            format!("<항><항번호>{no}</항번호><항내용>{no} {body}</항내용>{items}</항>")
+        };
+        let item = |no: &str, body: &str| {
+            format!("<호><호번호>{no}.</호번호><호내용>{no}. {body}</호내용></호>")
+        };
+        let old = "&lt;개정 2018. 3. 20.&gt;";
+        let late = "&lt;개정 2020. 1. 1.&gt;";
+        let late_whole = "&lt;전문개정 2020. 1. 1.&gt;";
+        // 53: 다른 항(⑥)에 공포일 뒤의 이동 표시
+        let a53 = art(53, &format!("{}{}", para("③", &format!("연장 근로 제한 {old}")), para("⑥", &format!("서면 합의 {old} [2020. 1. 1.에서 이동]"))), "");
+        // 54: 다른 항(②)에 날짜 없는 이동 표시
+        let a54 = art(54, &format!("{}{}", para("①", &format!("휴게시간 {old}")), para("②", "기준 [제6항에서 이동]")), "");
+        // 55: 다른 항(②)에 전문개정 표지
+        let a55 = art(55, &format!("{}{}", para("①", &format!("유급휴일 {old}")), para("②", &format!("기준 {late_whole}"))), "");
+        // 56: 조문참고자료에 공포일 뒤의 개정 표지
+        let a56 = art(56, &para("①", &format!("기준 {old}")), "<조문참고자료>&lt;개정 2020. 1. 1.&gt;</조문참고자료>");
+        // 57: 다른 항(②)에 보통 개정 표지 (양성 대조)
+        let a57 = art(57, &format!("{}{}", para("①", &format!("기준 {old}")), para("②", &format!("기준 {late}"))), "");
+        // 58: 대상 항 자신의 늦은 이동 표시 (음성 대조 — moved)
+        let a58 = art(58, &para("①", &format!("기준 {old} [2021. 1. 1.에서 이동]")), "");
+        // 59: 대상 항 자신의 늦은 개정 표지 (음성 대조 — reamended)
+        let a59 = art(59, &para("①", &format!("기준 {late}")), "");
+        // 60: 대상 항 자신의 늦은 전문개정 표지 (음성 대조 — reamended)
+        let a60 = art(60, &para("①", &format!("기준 {late_whole}")), "");
+        // 61: 호 대상 — 같은 항 다른 호(2)에 전문개정 표지
+        let a61 = art(61, &para_items("①", "다음 각 호와 같다.", &format!("{}{}", item("1", &format!("기준 {old}")), item("2", &format!("기준 {late_whole}")))), "");
+        // 62: 호 대상 — 같은 항 다른 호(2)에 날짜 없는 이동 표시
+        let a62 = art(62, &para_items("①", "다음 각 호와 같다.", &format!("{}{}", item("1", &format!("기준 {old}")), item("2", "기준 [제3호에서 이동]"))), "");
+        // 63: 호 대상 자신의 늦은 개정 표지 (음성 대조 — reamended)
+        let a63 = art(63, &para_items("①", "다음 각 호와 같다.", &item("1", &format!("기준 {late}"))), "");
+        // 64: 호 대상 자신의 늦은 이동 표시 (음성 대조 — moved)
+        let a64 = art(64, &para_items("①", "다음 각 호와 같다.", &item("1", &format!("기준 {old} [2021. 1. 1.에서 이동]"))), "");
+        // 65: 대상 항 자신의 날짜 없는 이동 표시 (99999999로 접지 않는다)
+        let a65 = art(65, &para("①", &format!("기준 {old} [제6항에서 이동]")), "");
+        // 66: 조 전체 대상 — 같은 조 다른 항(②)의 늦은 이동 표시는 그대로 moved (음성 대조)
+        let a66 = art(66, &format!("{}{}", para("①", "기준"), para("②", "기준 [2021. 1. 5.에서 이동]")), "");
+        // 67: 조 전체 대상 — 다른 항(②)의 늦은 전문개정 표지는 그대로 reamended (음성 대조)
+        let a67 = art(67, &format!("{}{}", para("①", "기준"), para("②", &format!("기준 {late_whole}"))), "");
+        // 68: 조 전체 대상 — 조문참고자료의 늦은 개정 표지는 그대로 reamended (음성 대조)
+        let a68 = art(68, &para("①", "기준"), "<조문참고자료>&lt;개정 2020. 1. 1.&gt;</조문참고자료>");
+        // 69: 항 대상이어도 조 제목 행(조문내용)의 늦은 이동 표시는 그 조 전체의 이동이므로 moved
+        let a69 = "<조문단위><조문여부>조문</조문여부><조문번호>69</조문번호><조문제목>시험</조문제목><조문내용>제69조(시험) 사용자는 기준을 지켜야 한다. [2021. 2. 1.에서 이동]</조문내용><항><항번호>①</항번호><항내용>① 기준 &lt;개정 2018. 3. 20.&gt;</항내용></항></조문단위>";
+        // 70: 조 전체 대상 — 날짜 없는 이동 표시는 99999999로 접지 않으므로 moved가 아니다
+        let a70 = art(70, &format!("{}{}", para("①", &format!("기준 {old}")), para("②", "기준 [제6항에서 이동]")), "");
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<법령>
+  <기본정보>
+    <법령ID>999015</법령ID>
+    <법령명_한글>범위시험법</법령명_한글>
+    <법종구분>법률</법종구분>
+    <시행일자>20260101</시행일자>
+  </기본정보>
+  <조문>{a53}{a54}{a55}{a56}{a57}{a58}{a59}{a60}{a61}{a62}{a63}{a64}{a65}{a66}{a67}{a68}{a69}{a70}</조문>
+  <부칙>
+    <부칙단위>
+      <부칙공포일자>20180320</부칙공포일자>
+      <부칙내용>부칙 &lt;제1호, 2018. 3. 20.&gt;
+제2조(유효기간) 제53조제3항, 제54조제1항, 제55조제1항, 제56조제1항, 제57조제1항, 제58조제1항, 제59조제1항, 제60조제1항, 제61조제1항제1호, 제62조제1항제1호, 제63조제1항제1호, 제64조제1항제1호, 제65조제1항, 제66조, 제67조, 제68조, 제69조제1항, 제70조의 개정규정은 2022년 12월 31일까지 효력을 가진다.</부칙내용>
+    </부칙단위>
+  </부칙>
+</법령>"#
+        );
+        let law = parse_law_bytes("test_15_scope.xml", xml.as_bytes(), false, None, false)
+            .expect("law parsed");
+        let got: Vec<(String, String, String, Option<[i64; 3]>)> = law
+            .expiry
+            .targets
+            .iter()
+            .map(|t| (format!("{:?}", t.art), format!("{:?}", t.para), format!("{:?}", t.item), t.mark))
+            .collect();
+        let skipped: Vec<(&str, String)> = law
+            .expiry
+            .skipped
+            .iter()
+            .map(|s| (s.why, s.tgt.as_ref().map(|t| format!("{:?}/{:?}/{:?}", t.0, t.1, t.2)).unwrap_or_default()))
+            .collect();
+        let arts: Vec<crate::py::Int> = law.expiry.targets.iter().map(|t| t.art.clone()).collect();
+        assert_eq!(
+            arts,
+            vec![
+                crate::py::Int::Small(53000),
+                crate::py::Int::Small(54000),
+                crate::py::Int::Small(55000),
+                crate::py::Int::Small(56000),
+                crate::py::Int::Small(57000),
+                crate::py::Int::Small(61000),
+                crate::py::Int::Small(62000),
+                crate::py::Int::Small(65000),
+                crate::py::Int::Small(70000),
+            ],
+            "targets={got:?} skipped={skipped:?}"
+        );
+        assert!(law
+            .expiry
+            .targets
+            .iter()
+            .all(|t| t.expires == [2022, 12, 31] && t.mark == Some([2018, 3, 20])));
+        let moved: Vec<_> = law.expiry.skipped.iter().filter(|s| s.why == "moved").collect();
+        assert_eq!(moved.len(), 4, "제58조·제64조(자신)·제66조(조 대상)·제69조(조 제목 행)의 늦은 이동만 moved여야 한다: skipped={skipped:?}");
+        let reamended: Vec<_> = law.expiry.skipped.iter().filter(|s| s.why == "reamended").collect();
+        assert_eq!(reamended.len(), 5, "제59조·제60조·제63조(자신)·제67조·제68조(조 대상)만 reamended여야 한다: skipped={skipped:?}");
     }
 }
