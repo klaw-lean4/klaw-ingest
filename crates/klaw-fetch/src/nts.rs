@@ -2729,6 +2729,7 @@ mod tests {
             "self.xml",
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecService><판례정보일련번호/><사건명>A</사건명></PrecService>",
         );
+        assert!(fs::metadata(&self_closed).unwrap().len() >= 40);
         assert!(!is_valid_nts_staged_xml(
             &self_closed,
             "PrecService",
@@ -2764,6 +2765,7 @@ mod tests {
             "nested_empty_inner.xml",
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecService><판례정보일련번호>101<판례정보일련번호/></판례정보일련번호><사건명>A</사건명></PrecService>",
         );
+        assert!(fs::metadata(&nested_empty_inner).unwrap().len() >= 40);
         assert!(!is_valid_nts_staged_xml(
             &nested_empty_inner,
             "PrecService",
@@ -2774,6 +2776,7 @@ mod tests {
             "nested_text_inner.xml",
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecService><판례정보일련번호><판례정보일련번호>101</판례정보일련번호></판례정보일련번호><사건명>A</사건명></PrecService>",
         );
+        assert!(fs::metadata(&nested_text_inner).unwrap().len() >= 40);
         assert!(!is_valid_nts_staged_xml(
             &nested_text_inner,
             "PrecService",
