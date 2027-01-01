@@ -22,7 +22,8 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 failures=0
-pass() { printf 'ok - %s\n' "$1"; }
+passes=0
+pass() { passes=$((passes + 1)); printf 'ok - %s\n' "$1"; }
 fail() { printf 'FAIL - %s\n' "$1" >&2; failures=$((failures + 1)); }
 skip() { printf 'skip - %s\n' "$1"; }
 
@@ -665,6 +666,33 @@ do
   expect_rc "여러 줄 문자열 양성 대조 통과: $(printf '%s' "$cfg" | sed -n 2p)" 0
   expect_contains "여러 줄 문자열 양성 대조 바이너리 실행" "BIN"
 done
+
+# root 스킵 고지 고정 (#114 적대 검증 validNB1). 비root 실행에서는 위 else 가지가
+# 실행되지 않아 skip 호출과 그 문구가 어떤 단언에도 걸리지 않는다. `id -u` 만 0 으로
+# 속이는 PATH shim 으로 이 스크립트를 다시 실행해, root 분기가 고지 한 줄을 내고
+# chmod 000 단언 2건만 건너뛰는지 stdout 으로 확인한다.
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir -p "$work/fakeid"
+  real_id="$(command -v id)"
+  cat > "$work/fakeid/id" <<EOS
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-u" ]; then printf '0\\n'; exit 0; fi
+exec "$real_id" "\$@"
+EOS
+  chmod +x "$work/fakeid/id"
+  ok_before=$passes
+  out="$(env -i PATH="$work/fakeid:$PATH" HOME="$work/home" \
+    bash "$here/test_fetch_wrappers.sh" 2>&1)"; rc=$?
+  inner_ok="$(printf '%s\n' "$out" | grep -c '^ok - ')"
+  inner_skip="$(printf '%s\n' "$out" | grep -c '^skip - ')"
+  expect_rc "root 모의 실행 정상 종료" 0
+  expect_contains "root 스킵 고지 문구" \
+    "skip - 실행 권한 없는 .cargo 설정 거부 (root 는 권한 검사를 우회해 단언 2건 생략)"
+  if [ "$inner_skip" -eq 1 ]; then pass "root 스킵 고지 정확히 1줄";
+  else fail "root 스킵 고지 정확히 1줄 (skip=$inner_skip)"; fi
+  if [ "$inner_ok" -eq "$((ok_before - 2))" ]; then pass "root 모의 실행은 chmod 000 단언 2건만 건너뜀 (ok=$inner_ok)";
+  else fail "root 모의 실행은 chmod 000 단언 2건만 건너뜀 (ok=$inner_ok, 기대=$((ok_before - 2)))"; fi
+fi
 
 if [ "$failures" -ne 0 ]; then
   printf 'fetch wrapper 시험 실패 %d건\n' "$failures" >&2
