@@ -1152,16 +1152,21 @@ fn strip_case_number_annotations(token: &str) -> &str {
     let mut s = token;
     if let Some(rest) = s.strip_prefix('(') {
         if let Some(end) = rest.find(')') {
-            // 접두사는 (창원) 같은 지역명 형태(한글 2~3음절)만 허용한다.
-            // 분리/병합/본소/반소로 시작하는 접두는 표기가 아니므로 거부한다.
+            // 접두사는 (창원) 같은 법원 소재 지역명만 허용한다.
             let prefix = &rest[..end];
-            let prefix_ok = (2..=3).contains(&prefix.chars().count())
-                && prefix
-                    .chars()
-                    .all(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c))
-                && !["분리", "병합", "각병합", "본소", "반소"]
-                    .iter()
-                    .any(|bad| prefix.starts_with(bad));
+            let prefix_ok = matches!(
+                prefix,
+                "서울" | "서울중앙" | "서울동부" | "서울서부" | "서울남부" | "서울북부"
+                    | "부산" | "부산동부" | "부산서부" | "대구" | "대구서부" | "인천"
+                    | "광주" | "대전" | "울산" | "세종" | "경기" | "강원" | "충북" | "충남"
+                    | "전북" | "전남" | "경북" | "경남" | "제주" | "창원" | "의정부" | "수원"
+                    | "성남" | "안양" | "부천" | "평택" | "안산" | "고양" | "남양주" | "용인"
+                    | "화성" | "오산" | "시흥" | "군포" | "하남" | "이천" | "안성" | "김포"
+                    | "춘천" | "강릉" | "원주" | "속초" | "영월" | "청주" | "충주" | "제천"
+                    | "천안" | "공주" | "논산" | "서산" | "홍성" | "전주" | "군산" | "익산"
+                    | "정읍" | "남원" | "목포" | "순천" | "여수" | "해남" | "포항" | "경주"
+                    | "김해" | "진주" | "통영" | "밀양" | "거창" | "서귀포"
+            );
             if !prefix_ok {
                 return token;
             }
@@ -3569,6 +3574,10 @@ mod tests {
             ("bonso_prefix", "2018노723", "(본소)2018노723"),
             ("banso_prefix", "2018노723", "(반소)2018노723"),
             ("gakbyeonghap_prefix", "2018노723", "(각병합)2018노723"),
+            ("arbitrary_region_prefix", "2018노723", "(아무)2018노723"),
+            ("ganada_prefix", "2018노723", "(가나다)2018노723"),
+            ("court_prefix", "2018노723", "(대법원)2018노723"),
+            ("gakbyeong_prefix", "2018노723", "(각병)2018노723"),
         ] {
             let verdict = validate_body_xml(
                 body(&full(body_kind)).as_bytes(),
