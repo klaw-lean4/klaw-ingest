@@ -1159,7 +1159,7 @@ fn strip_case_number_annotations(token: &str) -> &str {
                 && prefix
                     .chars()
                     .all(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c))
-                && !["분리", "병합", "본소", "반소"]
+                && !["분리", "병합", "각병합", "본소", "반소"]
                     .iter()
                     .any(|bad| prefix.starts_with(bad));
             if !prefix_ok {
@@ -3448,6 +3448,7 @@ mod tests {
             ),
             // 단일 토큰 주석
             ("single_bunri", "2024노6885", "2024노6885(분리)"),
+            ("gakbyeonghap", "2018노723", "2018노723(각병합)"),
             // 지원 괄호 접두사
             ("branch_prefix", "2025르10202", "(인천)2025르10202"),
             (
@@ -3567,6 +3568,7 @@ mod tests {
             ("digit_prefix", "2018노723", "(12)2018노723"),
             ("bonso_prefix", "2018노723", "(본소)2018노723"),
             ("banso_prefix", "2018노723", "(반소)2018노723"),
+            ("gakbyeonghap_prefix", "2018노723", "(각병합)2018노723"),
         ] {
             let verdict = validate_body_xml(
                 body(&full(body_kind)).as_bytes(),
