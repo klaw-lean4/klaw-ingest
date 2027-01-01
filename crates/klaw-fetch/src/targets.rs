@@ -70,7 +70,8 @@ pub struct TargetSpec {
     pub org_code_tag: Option<&'static str>,
     pub evt_kind_tag: Option<&'static str>,
     pub evt_kind_code_tag: Option<&'static str>,
-    /// 같은 페이지 안에서 serial 이 같고 메타 필드가 다른 초과 행을 허용할지 여부 (#14).
+    /// serial 이 같고 메타 필드가 다른 초과 행을 허용할지 여부 (#14). 같은 페이지
+    /// 중복과 이름 표기 변형인 페이지 횡단 중복만 허용한다.
     /// 기본 false. 정확히 lstrm·lsAbrv 두 타깃만 true 다.
     pub allow_metadata_differing_duplicates: bool,
     pub nts_mode: NtsMode,
@@ -116,7 +117,7 @@ const fn list_only(
     }
 }
 
-/// 같은 페이지 안 메타 상이 중복(first 유지)을 허용하는 opt-in 타깃 표시 (#14).
+/// 메타 상이 중복(first 유지)을 허용하는 opt-in 타깃 표시 (#14).
 const fn allow_metadata_differing(mut spec: TargetSpec) -> TargetSpec {
     spec.allow_metadata_differing_duplicates = true;
     spec

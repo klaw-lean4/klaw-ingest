@@ -741,6 +741,27 @@ pub fn jumun(text: &str) -> String {
         .unwrap_or_default()
 }
 
+/// 단기(檀紀) 연도 -> 서기 연도 환원 오프셋. prec 선고일자는 단기 연도(서기+2333)로
+/// 들어오므로 `valid_ymd`의 `1900..=2200` 게이트에 걸려 빈 문자열이 된다 (#118 validNB-2b).
+const DANGI_OFFSET: u32 = 2333;
+
+/// 단기 환원 상한(서기 연도). `klaw-fetch`의 단기 허용 경계(`xml_util.rs`의
+/// `want_year > 1961` 거부)와 같은 값을 쓴다 — 이보다 큰 서기 연도로 환원하면
+/// fetch가 거부하는 날짜를 kdocs가 침묵 환원한다 (#118 validNB-1).
+const DANGI_MAX_GY: u32 = 1961;
+
+/// `valid_ymd` 게이트를 통과하지 못하는 연도 중 단기 연도만 서기 연도로 환원한다.
+/// 환원 실패(달력 불능·범위 밖·상한 초과)는 입력을 그대로 돌려준다.
+fn normalize_ymd(y: u32, m: u32, d: u32) -> (u32, u32, u32) {
+    if y > 2200 && y >= DANGI_OFFSET {
+        let gy = y - DANGI_OFFSET;
+        if gy <= DANGI_MAX_GY && valid_ymd(gy, m, d) {
+            return (gy, m, d);
+        }
+    }
+    (y, m, d)
+}
+
 fn valid_ymd(y: u32, m: u32, d: u32) -> bool {
     if !(1900..=2200).contains(&y) || !(1..=12).contains(&m) || d == 0 {
         return false;
@@ -762,6 +783,7 @@ fn valid_ymd(y: u32, m: u32, d: u32) -> bool {
 
 /// 8자리 날짜(`YYYYMMDD`) 추출. `2022.8.29.` 등 한 자리 월·일과 전각 숫자도 정규화하며,
 /// `2023.0.0.`·`20230230` 같은 달력 불능 날짜는 빈 문자열로 걸러낸다 (#493).
+/// 게이트(`1900..=2200`) 밖의 단기 연도는 `normalize_ymd`로 서기 연도에 환원한다 (#118 validNB-2b).
 fn doc_date(raw: &str) -> String {
     let ascii_norm: String = raw
         .trim()
@@ -777,6 +799,7 @@ fn doc_date(raw: &str) -> String {
         let y: u32 = c[1].parse().unwrap_or(0);
         let m: u32 = c.get(2).or_else(|| c.get(4)).and_then(|g| g.as_str().parse().ok()).unwrap_or(0);
         let d: u32 = c.get(3).or_else(|| c.get(5)).and_then(|g| g.as_str().parse().ok()).unwrap_or(0);
+        let (y, m, d) = normalize_ymd(y, m, d);
         if valid_ymd(y, m, d) {
             return format!("{y:04}{m:02}{d:02}");
         }
@@ -795,8 +818,10 @@ fn doc_date(raw: &str) -> String {
                 let y: u32 = run[0..4].parse().unwrap_or(0);
                 let m: u32 = run[4..6].parse().unwrap_or(0);
                 let d: u32 = run[6..8].parse().unwrap_or(0);
+                let (y, m, d) = normalize_ymd(y, m, d);
                 if valid_ymd(y, m, d) {
-                    return run[..8].to_string();
+                    // 환원된 연도를 반영해 재조립한다(원문 부분문자열 반환 금지, #118 validNB-2b).
+                    return format!("{y:04}{m:02}{d:02}");
                 }
             }
             i = j;
@@ -3799,6 +3824,35 @@ mod tests {
         assert_eq!(level_of("학교규칙", "시험대학교 학칙"), 4);
         assert_eq!(level_of("C0001", "서울특별시 조례"), 5);
         assert_eq!(level_of("C0002", "서울특별시 규칙"), 6);
+    }
+
+    /// #118 validNB-2b: prec 선고일자는 단기 연도(서기+2333)로 들어오므로
+    /// `valid_ymd`의 `1900..=2200` 게이트에 걸려 `doc_date`가 빈 문자열이 되던
+    /// 문제를 환원으로 해소한다. 양성/음성 대조를 모두 pin 한다.
+    #[test]
+    fn test_doc_date_normalizes_dangi_year() {
+        // 양성: 실측 단기 표기(카탈로그 1951~1961 + 2333)가 서기 일자로 환원된다.
+        assert_eq!(doc_date("42841231"), "19511231");
+        assert_eq!(doc_date("42931228"), "19601228");
+        assert_eq!(doc_date("4294.12.31."), "19611231");
+        // 음성 1: 게이트 안(서기) 입력은 환원 없이 그대로 통과한다.
+        assert_eq!(doc_date("19511231"), "19511231");
+        // 음성 2: 환원 후 달력 불능(2월 30일, 13월)은 빈 문자열 유지.
+        assert_eq!(doc_date("42840230"), "");
+        assert_eq!(doc_date("42841332"), "");
+        // 음성 3: 환원 후에도 게이트 밖(2200 초과)이면 빈 문자열 — 무한 환원 금지.
+        assert_eq!(doc_date("46661231"), "");
+        // 음성 4: 2200 < y < 2333 은 환원 대상이 아니다.
+        assert_eq!(doc_date("22010101"), "");
+        // 음성 5: 경계 y == 2333 은 환원 결과가 0년이므로 빈 문자열.
+        assert_eq!(doc_date("23330101"), "");
+        // 음성 6: 환원 후 윤달 검증(1919 비윤년 / 1920 윤년).
+        assert_eq!(doc_date("42520229"), "");
+        assert_eq!(doc_date("42530229"), "19200229");
+        // 음성 7: 환원 상한 — fetch 단기 허용(서기 1961 이하, xml_util.rs:591)을 넘는
+        // 표기는 침묵 환원하지 않는다 (#118 validNB-1).
+        assert_eq!(doc_date("42950101"), "");
+        assert_eq!(doc_date("44000101"), "");
     }
 
     #[test]
