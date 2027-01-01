@@ -249,7 +249,12 @@ fn unavailable_category(category_field: Option<&str>, reason: &str) -> String {
         if let Some(end) = rest.find(']') {
             let tag = rest[..end].trim();
             if !tag.is_empty() {
-                return tag.to_string();
+                // 구 기록의 [unavailable_drift] 태그는 serial_drift 범주와 같다.
+                return if tag == "unavailable_drift" {
+                    "serial_drift".to_string()
+                } else {
+                    tag.to_string()
+                };
             }
         }
     }
@@ -270,7 +275,11 @@ fn parse_unavailable_entries(path: &Path) -> Result<Vec<UnavailEntry>> {
             format!("{} line {} is not JSON", path.display(), idx + 1)
         })?;
         let Some(serial) = v.get("serial").and_then(|x| x.as_str()) else {
-            continue;
+            return Err(anyhow!(
+                "{} line {} has no serial",
+                path.display(),
+                idx + 1
+            ));
         };
         let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("");
         // 예전 기록에는 eff/route 가 없다. eff 가 없는 기록은 어느 시행일과도 맞추고(구 스냅샷 호환),
@@ -5038,6 +5047,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp2);
     }
 
+    /// 결정적 unavailable 분류가 연속 실패 스트릭을 리셋하지 않는다 (#14).
+    /// 실패-결정적-실패 순서에서 회로 차단(max=2)이 걸려 네 번째 항목은
+    /// 처리되지 않아야 한다. 리셋하면 네 번째까지 실패로 기록된다.
+    #[tokio::test]
+    async fn nts_deterministic_unavailable_does_not_reset_consecutive_fails() {
+        let (base, srv) = spawn_mock_nts_server_mode(false, true).await;
+        let tmp = std::env::temp_dir().join(format!("klaw_nts_consec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("prec/list")).unwrap();
+        let mut prec_list = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><PrecSearch><totalCnt>4</totalCnt>"#,
+        );
+        for serial in [1001, 1002, 1003, 1004] {
+            prec_list.push_str(&format!(
+                "<prec><판례일련번호>{serial}</판례일련번호><사건명>B{serial}</사건명><사건번호>{serial}</사건번호><선고일자>20250102</선고일자><데이터출처명>국세법령정보시스템</데이터출처명><사건종류명>일반행정</사건종류명><사건종류코드>400107</사건종류코드></prec>"
+            ));
+        }
+        prec_list.push_str("</PrecSearch>");
+        std::fs::write(snap.join("prec/list/page_00001.xml"), prec_list).unwrap();
+        // 1002 만 과거 증거가 있어 결정적 unavailable 이 된다.
+        std::fs::write(
+            snap.join("prec/failed.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"serial": "1002", "name": "B1002", "error": "IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId 990001, got 990002"})
+            ),
+        )
+        .unwrap();
+        let mut cfg = fetch_cfg("http://127.0.0.1:1/unused".into(), snap.clone());
+        cfg.include_nts = true;
+        cfg.nts_workers = 1;
+        cfg.nts_max_consecutive_fails = 2;
+        cfg.nts_endpoints = NtsEndpointConfig {
+            action_url: format!("{base}/action.do"),
+            law_prec_url: format!("{base}/precInfoP.do"),
+        };
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(20.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let err = run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("prec").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("incomplete"), "{err}");
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap.join("status.json")).unwrap())
+                .unwrap();
+        assert_eq!(st["prec"]["unavailable"], 1, "{}", st["prec"]);
+        assert_eq!(
+            st["prec"]["failed"], 2,
+            "스트릭이 유지돼 1004 처리 전에 차단돼야 한다: {}",
+            st["prec"]
+        );
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[tokio::test]
     async fn unavailable_records_are_scoped_by_route_and_eff() {
         let (base, srv) = spawn_mock_nts_server(false).await;
@@ -5821,6 +5895,7 @@ mod tests {
                 "{\"serial\":\"625429\",\"name\":\"b\",\"category\":\"nts_identity_mismatch\",\"reason\":\"[nts_identity_mismatch] deterministic upstream failure repeated from prior run: IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId 24151, got missing\"}\n",
                 "{\"serial\":\"1\",\"name\":\"c\",\"reason\":\"empty NTS content\"}\n",
                 "{\"serial\":\"2\",\"name\":\"d\",\"category\":\"http_500\",\"reason\":\"[http_500] deterministic upstream failure repeated from prior run: HTTP 404 Not Found\"}\n",
+                "{\"serial\":\"290519\",\"name\":\"e\",\"reason\":\"[unavailable_drift] catalog serial 290519 but body serial 293987 confirmed by in-run refetch: body serial mismatch on <법령일련번호>: expected '290519', got '293987'\"}\n",
             ),
         )
         .unwrap();
@@ -5834,6 +5909,11 @@ mod tests {
         assert_eq!(
             map.get("625429").map(|v| v[0].as_str()),
             Some("IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId 24151, got missing")
+        );
+        assert_eq!(
+            map.get("290519").map(|v| v[0].as_str()),
+            Some("body serial mismatch on <법령일련번호>: expected '290519', got '293987'"),
+            "구 [unavailable_drift] 기록도 되살린다"
         );
         assert!(map.get("1").is_none(), "명시 unavailable 은 증거가 아니다");
         assert!(map.get("2").is_none(), "범주가 어긋난 사유는 되살리지 않는다");
@@ -5850,6 +5930,10 @@ mod tests {
         // 깨진 JSONL 은 조용히 버리지 않는다.
         std::fs::write(out.join("failed.jsonl"), "not json\n").unwrap();
         assert!(load_prior_failures(&out, Some(&prev)).is_err());
+        // serial 없는 unavailable 기록도 조용히 건너뛰지 않는다.
+        let bad_unavail = tmp.join("bad_unavailable.jsonl");
+        std::fs::write(&bad_unavail, "{\"name\":\"x\",\"reason\":\"old\"}\n").unwrap();
+        assert!(parse_unavailable_entries(&bad_unavail).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

@@ -897,7 +897,9 @@ fn prec_case_number_equivalent(want: &str, got: &str) -> bool {
         .strip_prefix('[')
         .and_then(|g| g.strip_suffix("](분리)"))
     {
-        if !is_case_number_like(want) {
+        if !is_case_number_like(want)
+            || !want.chars().any(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c))
+        {
             return false;
         }
         let mut tokens = inner.split(',');
@@ -923,7 +925,7 @@ fn prec_case_number_equivalent(want: &str, got: &str) -> bool {
         let mut tokens = got.split(',');
         if let Some(first) = tokens.next() {
             return strip_case_number_annotations(first) == want
-                && tokens.all(|t| !t.is_empty());
+                && tokens.all(prec_expansion_token_ok);
         }
     }
     false
@@ -1030,12 +1032,6 @@ fn prec_expansion_suffix_ok(suffix: &str) -> bool {
     if depth != 0 {
         return false;
     }
-    // `(분리)` 뒤에 구분자 없이 한글·숫자가 이어 붙으면 표기가 아니다.
-    if let Some(rest) = suffix.strip_prefix("(분리)") {
-        if !rest.is_empty() && !rest.starts_with(',') {
-            return false;
-        }
-    }
     // 빈 토큰은 목록 손상이다. 끝 쉼표 하나만 표기 흔적으로 허용한다
     // (실측 `83고합1053,1166,1208,84고합42,`).
     let mut tokens: Vec<&str> = suffix
@@ -1046,7 +1042,45 @@ fn prec_expansion_suffix_ok(suffix: &str) -> bool {
     if tokens.last() == Some(&"") {
         tokens.pop();
     }
-    !tokens.is_empty() && tokens.iter().all(|t| !t.is_empty())
+    !tokens.is_empty() && tokens.iter().all(|tok| prec_expansion_token_ok(tok))
+}
+
+/// 확장 접미사의 쉼표 토큰 하나가 분리·병합·범위 표기인지 판정한다.
+/// 괄호 주석 뒤에 구분자 없이 한글·숫자가 이어 붙은 토큰
+/// (`-1(분리)대법원`, `~3160대법원`)은 표기가 아니라 오염이다.
+fn prec_expansion_token_ok(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    // 주석만으로 된 토큰은 (분리)/(병합) 정확 표기만 허용한다.
+    if token.starts_with('(') {
+        if matches!(token, "(분리)" | "(병합)") {
+            return true;
+        }
+        // (창원)2020나14713(반소) 같은 지역 접두사+사건번호+주석 형태만 허용한다.
+        let stripped = strip_case_number_annotations(token);
+        return stripped != token && is_case_number_like(stripped);
+    }
+    // 끝 괄호 주석을 떼되, 주석 뒤에 다른 문자가 붙으면 거부한다.
+    let core = if token.ends_with(')') {
+        let Some(open) = token.rfind('(') else {
+            return false;
+        };
+        if open + 1 >= token.len() - 1 {
+            return false;
+        }
+        &token[..open]
+    } else if token.contains(['(', ')']) {
+        return false;
+    } else {
+        token
+    };
+    let rest = core
+        .strip_prefix("내지")
+        .or_else(|| core.strip_prefix(['-', '~', '∼', '의']))
+        .unwrap_or(core);
+    !rest.is_empty()
+        && (rest.bytes().all(|b| b.is_ascii_digit()) || is_case_number_like(rest))
 }
 
 /// `prec` 사건번호 표기 동등성([`prec_case_number_equivalent`])을
@@ -3478,6 +3512,10 @@ mod tests {
             ("bunri_trailing_hangul", "2018노723", "2018노723(분리)대법원"),
             ("gt_pure_digits", ">12345", "12345"),
             ("bracket_court_name", "대법원", "[대법원,117](분리)"),
+            ("bunri_trailing_after_number", "2018노723", "2018노723-1(분리)대법원"),
+            ("merged_trailing_hangul", "2018노723", "2018노723,2018노724(병합)대법원"),
+            ("range_trailing_hangul", "80다3155", "80다3155~3160대법원"),
+            ("bracket_pure_digit_want", "12345", "[12345,117](분리)"),
         ] {
             let verdict = validate_body_xml(
                 body(&full(body_kind)).as_bytes(),
