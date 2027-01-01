@@ -3428,6 +3428,58 @@ mod tests {
         }
     }
 
+    /// #118 validNB-2: 단기(檀紀, 서기+2333) 날짜 허용은 `prec` 타깃 전용이다.
+    /// 다른 타깃(`detc`)은 정확 일치를 유지해야 하므로 같은 날짜쌍
+    /// (카탈로그 19511231 / 본문 42841231)도 거부해야 한다 (INV-10).
+    ///
+    /// 본문에 `<판례정보일련번호>` 를 넣는 이유: 단기 허용의 신원 조건이
+    /// `<판례정보일련번호>`/`<판례일련번호>` 존재이므로 그 태그가 없으면 타깃
+    /// 가드(`spec.dir_name != "prec"`)가 발동하기 전에 신원 검사에서 이미 거부
+    /// 되어 가드 제거가 관측되지 않는다. `<헌재결정례일련번호>` 는 `detc` 필수
+    /// 신원 태그다.
+    #[test]
+    fn dangi_date_tolerance_is_prec_only() {
+        let item = CatalogItem {
+            serial: "7002".to_string(),
+            body_id: None,
+            law_id: "7002".to_string(),
+            name: "시험결정례".to_string(),
+            kind: "2026헌마1".to_string(),
+            eff: "19511231".to_string(),
+            source: None,
+            detail_link: None,
+            org_name: None,
+            org_code: None,
+            evt_kind: None,
+            evt_kind_code: None,
+        };
+
+        // 음성: `detc` 는 단기 환원을 적용하지 않는다.
+        let detc_spec = find_target("detc").unwrap();
+        let detc_body = r#"<?xml version="1.0" encoding="UTF-8"?><DetcService><헌재결정례일련번호>7002</헌재결정례일련번호><판례정보일련번호>7002</판례정보일련번호><사건번호>2026헌마1</사건번호><종국일자>42841231</종국일자><전문>결정 전문 텍스트가 충분히 존재합니다.</전문></DetcService>"#;
+        let verdict = validate_body_xml(detc_body.as_bytes(), detc_spec, &item, "7002", true);
+        assert!(
+            matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body date mismatch")),
+            "detc 단기 날짜쌍은 거부해야 함: {verdict:?}"
+        );
+
+        // 양성 대조군: 같은 날짜쌍·같은 신원 태그는 `prec` 에서만 허용된다.
+        let prec_spec = find_target("prec").unwrap();
+        let prec_item = CatalogItem {
+            serial: "7001".to_string(),
+            law_id: "7001".to_string(),
+            name: "시험판례".to_string(),
+            kind: "1955다1".to_string(),
+            ..item.clone()
+        };
+        let prec_body = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>7001</판례정보일련번호><사건번호>1955다1</사건번호><선고일자>42841231</선고일자><판례내용>판례 본문 텍스트가 충분히 존재합니다.</판례내용></PrecService>"#;
+        assert_eq!(
+            validate_body_xml(prec_body.as_bytes(), prec_spec, &prec_item, "7001", true),
+            XmlVerdict::Valid,
+            "prec 단기 날짜쌍은 허용해야 함"
+        );
+    }
+
     #[test]
     fn validate_xml_rejects_unescape_errors_and_duplicate_attributes() {
         // 미정의 엔티티를 버리면 손상 본문이 통과한다 (#767)
