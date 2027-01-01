@@ -672,6 +672,12 @@ done
 # 속이는 PATH shim 으로 이 스크립트를 다시 실행해, root 분기가 고지 한 줄을 내고
 # chmod 000 단언 2건만 건너뛰는지 stdout 으로 확인한다.
 if [ "$(id -u)" -ne 0 ]; then
+  # root 모의 재실행이 이 블록에 다시 들어오면 id shim 이나 root 분기 가드가 함께
+  # 회귀한 것이다. 한 번만 재실행해야 하므로 즉시 FAIL 해 무한 재귀를 끊는다 (#115 적대 검증 validNB1).
+  if [ -n "${KLAW_ROOT_SIM_CHILD:-}" ]; then
+    echo "FAIL - root 모의 재실행이 재귀했습니다 (root 분기 가드·id shim 회귀)" >&2
+    exit 1
+  fi
   mkdir -p "$work/fakeid"
   real_id="$(command -v id)"
   cat > "$work/fakeid/id" <<EOS
@@ -681,8 +687,12 @@ exec "$real_id" "\$@"
 EOS
   chmod +x "$work/fakeid/id"
   ok_before=$passes
-  out="$(env -i PATH="$work/fakeid:$PATH" HOME="$work/home" \
-    bash "$here/test_fetch_wrappers.sh" 2>&1)"; rc=$?
+  # 내부 재실행이 정지·장기 행에 빠져도 CI 작업 timeout 까지 기다리지 않도록 상한을 둔다
+  # (#115 적대 검증 validNB1). timeout 이 없는 환경에서는 종전처럼 상한 없이 실행한다.
+  timeout_wrap=""
+  if command -v timeout >/dev/null 2>&1; then timeout_wrap="timeout 120"; fi
+  out="$(env -i PATH="$work/fakeid:$PATH" HOME="$work/home" KLAW_ROOT_SIM_CHILD=1 \
+    $timeout_wrap bash "$here/test_fetch_wrappers.sh" 2>&1)"; rc=$?
   inner_ok="$(printf '%s\n' "$out" | grep -c '^ok - ')"
   inner_skip="$(printf '%s\n' "$out" | grep -c '^skip - ')"
   expect_rc "root 모의 실행 정상 종료" 0
