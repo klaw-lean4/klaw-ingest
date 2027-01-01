@@ -372,14 +372,30 @@ fn load_prior_failures(
 /// 재시도 래퍼(`failed after N attempts for <url>: <last_err>`)에서 마지막 시도의
 /// 오류 문구만 떼어낸다. 이 코드가 생성한 래퍼가 아니면 원문 그대로 돌려준다 (#122).
 fn last_attempt_error(error: &str) -> &str {
-    if let Some(rest) = error.strip_prefix("failed after ") {
-        if let Some((_, after_attempts)) = rest.split_once(" attempts for ") {
-            if let Some((_, detail)) = after_attempts.split_once(": ") {
-                return detail;
-            }
+    let mut cur = error;
+    while let Some(rest) = cur.strip_prefix("failed after ") {
+        let Some((attempts, after_attempts)) = rest.split_once(" attempts for ") else {
+            break;
+        };
+        if attempts.is_empty()
+            || !attempts.bytes().all(|b| b.is_ascii_digit())
+            || attempts.bytes().all(|b| b == b'0')
+        {
+            break;
         }
+        let Some((url, detail)) = after_attempts.split_once(": ") else {
+            break;
+        };
+        let has_http_host = url
+            .strip_prefix("http://")
+            .or_else(|| url.strip_prefix("https://"))
+            .is_some_and(|host| !host.is_empty());
+        if !has_http_host || url.bytes().any(|b| b.is_ascii_whitespace()) || detail.is_empty() {
+            break;
+        }
+        cur = detail;
     }
-    error
+    cur
 }
 
 /// 실패 오류 문구에서 `body serial mismatch ... got '<숫자>'` 의 본문 serial 을 뽑는다.
@@ -5865,6 +5881,103 @@ mod tests {
                 .is_none(),
             "음성 대조: 과거 범주 불일치"
         );
+    }
+
+    /// #130 (validNB 1): 재시도 래퍼가 이중·다중으로 중첩되어도 생성 래퍼 문법(`N > 0` ASCII 숫자,
+    /// 공백 없는 `http(s)://<host>` URL, 비어 있지 않은 내부 오류)을 만족하는 바깥 계층만
+    /// 결정론적으로 벗겨 마지막 시도 오류를 복원하고, 위조·비래퍼 문맥은 그대로 보존한다 (INV-10).
+    #[test]
+    fn issue_130_last_attempt_error_unwraps_nested_retry_wrappers_deterministically() {
+        let bare_drift =
+            "body serial mismatch on <법령일련번호>: expected '290519', got '293987'";
+        let single_drift = format!(
+            "failed after 6 attempts for https://example.test/DRF/lawService.do: {bare_drift}"
+        );
+        let double_drift = format!(
+            "failed after 2 attempts for http://example.test/proxy/lawService.do: {single_drift}"
+        );
+        let triple_500 = "failed after 4 attempts for https://example.test/outer: failed after 3 attempts for http://example.test/mid: failed after 6 attempts for https://example.test/inner: HTTP 500 Internal Server Error";
+
+        // 양성: 이중·삼중 래퍼 모두 마지막 시도 오류까지 정확히 벗겨지고 범주·반복 판정이 일치한다.
+        assert_eq!(last_attempt_error(&double_drift), bare_drift);
+        assert_eq!(last_attempt_error(triple_500), "HTTP 500 Internal Server Error");
+        assert_eq!(failure_category(&double_drift), Some("serial_drift"));
+        assert_eq!(failure_category(triple_500), Some("http_500"));
+
+        let double_404 = "failed after 2 attempts for https://example.test/outer: failed after 6 attempts for http://example.test/inner: HTTP 404 Not Found";
+        let double_html = "failed after 2 attempts for https://example.test/outer: failed after 6 attempts for https://example.test/inner: received HTML instead of API XML";
+        let double_xml = "failed after 2 attempts for https://example.test/outer: failed after 6 attempts for https://example.test/inner: unclosed XML tag";
+        assert_eq!(failure_category(double_404), Some("http_404"));
+        assert_eq!(failure_category(double_html), Some("html"));
+        assert_eq!(failure_category(double_xml), Some("ill_formed_xml"));
+
+        let ls_stmd = find_target("lsStmd").unwrap();
+        for (current, prior_err) in [
+            (double_drift.as_str(), single_drift.as_str()),
+            (single_drift.as_str(), double_drift.as_str()),
+            (double_drift.as_str(), bare_drift),
+            (bare_drift, double_drift.as_str()),
+        ] {
+            let prior = prior_one("290519", prior_err);
+            let (cat, _) = deterministic_unavailable_reason(ls_stmd, "290519", current, &prior)
+                .unwrap_or_else(|| panic!("양성 대조(다중 래퍼 교차 반복): current={current}"));
+            assert_eq!(cat, "serial_drift");
+        }
+
+        // 음성 1: 바깥 1겹 뒤에 상류 ApiError·네트워크 문구가 끼어든 내부 가짜 래퍼는 벗기지 않는다.
+        for embedded_spoof in [
+            format!("failed after 6 attempts for https://example.test/a: API error message errMsg={single_drift}"),
+            format!("failed after 6 attempts for https://example.test/a: connection refused: {single_drift}"),
+            "failed after 6 attempts for https://example.test/a: API <Error>: failed after 6 attempts for https://example.test/b: HTTP 500 Internal Server Error".to_string(),
+        ] {
+            assert!(
+                failure_category(&embedded_spoof).is_none(),
+                "음성 대조(중간 비래퍼 문맥 투과 금지): {embedded_spoof}"
+            );
+            let prior = prior_one("290519", &single_drift);
+            assert!(
+                deterministic_unavailable_reason(ls_stmd, "290519", &embedded_spoof, &prior)
+                    .is_none(),
+                "음성 대조(중간 비래퍼 unavailable 오승격 금지): {embedded_spoof}"
+            );
+        }
+
+        // 음성 2: attempts(양의 ASCII 정수) 또는 URL(공백 없는 http/https + 비어 있지 않은 호스트) 위반은 거부한다.
+        for malformed in [
+            "failed after  attempts for https://example.test/a: HTTP 500 Internal Server Error",
+            "failed after 0 attempts for https://example.test/a: HTTP 500 Internal Server Error",
+            "failed after 00 attempts for https://example.test/a: HTTP 500 Internal Server Error",
+            "failed after six attempts for https://example.test/a: HTTP 500 Internal Server Error",
+            "failed after 6x attempts for https://example.test/a: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for upstream-service: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for ftp://example.test/a: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for http://: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for https://: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for https://example.test/a spoof: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for https://example.test/a\tspoof: HTTP 500 Internal Server Error",
+        ] {
+            assert_eq!(
+                last_attempt_error(malformed),
+                malformed,
+                "음성 대조(위조 래퍼 불변 유지): {malformed}"
+            );
+            assert!(
+                failure_category(malformed).is_none(),
+                "음성 대조(위조 래퍼 범주 분류 금지): {malformed}"
+            );
+        }
+
+        // 음성 3: 빈 detail(`: ` 뒤 빈 문자열)은 언랩하지 않고 멈춰 빈 문자열로 소실되지 않는다.
+        let single_empty = "failed after 6 attempts for https://example.test/a: ";
+        assert_eq!(last_attempt_error(single_empty), single_empty);
+        assert!(failure_category(single_empty).is_none());
+        let nested_empty =
+            "failed after 6 attempts for https://example.test/a: failed after 3 attempts for https://example.test/b: ";
+        assert_eq!(
+            last_attempt_error(nested_empty),
+            "failed after 3 attempts for https://example.test/b: "
+        );
+        assert!(failure_category(nested_empty).is_none());
     }
 
     /// #119: 과거 실패 기록은 같은 스냅샷과 reuse_from 양쪽에서 읽고, 깨진 JSONL 은
