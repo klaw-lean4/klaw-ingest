@@ -1057,13 +1057,53 @@ struct ReassembledList {
     first_unallowable_duplicate: Option<IdenticalDuplicate>,
 }
 
+/// 이름이 공백·가운뎃점(`·`·`ㆍ`) 표기만 다른 변형인지 판정한다 (#14).
+/// 정규화 결과가 비어 있거나 원문이 같으면 변형이 아니다(fail-closed).
+fn name_variant_equivalent(first: &str, other: &str) -> bool {
+    if first == other {
+        return false;
+    }
+    let norm = |v: &str| -> String {
+        v.chars()
+            .filter(|c| !c.is_whitespace() && *c != '·' && *c != 'ㆍ')
+            .collect()
+    };
+    let (a, b) = (norm(first), norm(other));
+    !a.is_empty() && a == b
+}
+
+/// opt-in 타깃의 페이지 횡단 메타 상이 중복 허용 조건 (#14).
+///
+/// 목록 이동(offset shift) 서명은 완전 동일 행의 횡단 재등장이며 그 경우는
+/// 종전대로 unallowable 이다. 이름 표기 변형 행은 상류 카탈로그에 실제로
+/// 따로 세어진 행(totalCnt 회계에 포함)이라, 아래를 모두 만족할 때만
+/// 첫 행을 유지하고 초과 행을 `metadata_differing_duplicates` 에 기록해
+/// 버린다. 기록과 회계식(`items + 중복 == totalCnt`)이 침묵 누락을 막는다.
+///
+/// - 상이 필드가 `name` 을 포함하고 `name`·`kind` 부분집합이어야 한다.
+///   `eff`·`law_id` 등 다른 필드가 다르면 어느 쪽이 참인지 알 수 없어 거부한다.
+/// - 이름은 공백·가운뎃점 표기만 달라야 한다([`name_variant_equivalent`]).
+fn cross_page_name_variant_allowed(
+    first: &CatalogItem,
+    other: &CatalogItem,
+    differing: &[&'static str],
+) -> bool {
+    differing.contains(&"name")
+        && differing.iter().all(|f| matches!(*f, "name" | "kind"))
+        && name_variant_equivalent(&first.name, &other.name)
+}
+
 /// 페이지 순서대로 재조립하며 serial 기준으로 중복을 분류한다.
 ///
 /// - 같은 페이지 안에서 첫 행과 CatalogItem 전 필드가 완전히 동일한 중복 행은
 ///   인접 여부와 무관하게 dedupe 한다 (#14).
 /// - `allow_metadata_differing_duplicates` 가 켜진 opt-in 타깃(lstrm·lsAbrv)에서는
 ///   같은 페이지 안 serial 동일·메타 상이 초과 행을 버리고 첫 행을 유지한다 (#14).
-/// - 그 밖의 메타 상이 중복(비 opt-in 동일 페이지, 페이지 횡단)은 어느 쪽이 참인지
+/// - opt-in 타깃의 페이지 횡단 메타 상이 중복은 이름 표기 변형일 때만 허용한다
+///   ([`cross_page_name_variant_allowed`]). lstrm 목록은 이름순이라 띄어쓰기·가운뎃점
+///   변형 행(예: `2차 피해`/`2차피해`)이 페이지 경계를 넘어 재등장하며, 2026-12-31
+///   스냅샷 실측으로 횡단 중복 139건 전건이 이 형태였다(최대 10페이지 거리).
+/// - 그 밖의 메타 상이 중복(비 opt-in, 이름 변형이 아닌 횡단)은 어느 쪽이 참인지
 ///   알 수 없어 즉시 거부한다 (#767).
 /// - 페이지를 넘어 재등장한 완전 동일 중복은 이동 서명과 같아 unallowable 로 센다.
 ///
@@ -1074,7 +1114,11 @@ fn reassemble_list_pages(
     mut page_items_map: HashMap<usize, Vec<CatalogItem>>,
     allow_metadata_differing_duplicates: bool,
 ) -> Result<ReassembledList> {
-    let mut seen: HashMap<String, (CatalogItem, usize)> = HashMap::new();
+    // serial -> (첫 행, 첫 페이지, 관측한 모든 행). 변형 중복으로 기록된 행이
+    // 다른 페이지에서 바이트 동일하게 재등장하면 이동 서명이므로, 첫 행만이
+    // 아니라 관측 행 전체와 동일성을 대조한다.
+    let mut seen: HashMap<String, (CatalogItem, usize, Vec<(usize, CatalogItem)>)> =
+        HashMap::new();
     let mut items = Vec::new();
     let mut raw_total = 0usize;
     let mut page_counts: HashMap<usize, usize> = HashMap::new();
@@ -1091,12 +1135,33 @@ fn reassemble_list_pages(
             let mut new_on_page = 0usize;
             for (idx, it) in pg_items.into_iter().enumerate() {
                 let position = idx + 1;
-                if let Some((first, first_page)) = seen.get(&it.serial) {
-                    let differing = differing_metadata_fields(first, &it);
-                    if differing.is_empty() {
+                if seen.contains_key(&it.serial) {
+                    let (first, first_page, identical_cross_page) = {
+                        let (first, first_page, observed) = seen.get(&it.serial).unwrap();
+                        (
+                            first.clone(),
+                            *first_page,
+                            observed
+                                .iter()
+                                .any(|(page, row)| *page != pg && row == &it),
+                        )
+                    };
+                    let differing = differing_metadata_fields(&first, &it);
+                    if identical_cross_page {
+                        // 첫 행과 달라도(변형 기록 행과 동일) 다른 페이지에서 본
+                        // 행과 바이트 동일하면 이동 서명이라 unallowable 이다.
+                        unallowable_duplicates += 1;
+                        if first_unallowable_duplicate.is_none() {
+                            first_unallowable_duplicate = Some(IdenticalDuplicate {
+                                serial: it.serial.clone(),
+                                page: pg,
+                                position,
+                            });
+                        }
+                    } else if differing.is_empty() {
                         // 모든 필드가 완전히 동일한 중복: 같은 페이지 안이면 dedupe,
                         // 다른 페이지에서 재등장하면 허용하지 않는다.
-                        if *first_page == pg {
+                        if first_page == pg {
                             identical_same_page_duplicates.push(IdenticalDuplicate {
                                 serial: it.serial.clone(),
                                 page: pg,
@@ -1112,8 +1177,12 @@ fn reassemble_list_pages(
                                 });
                             }
                         }
-                    } else if allow_metadata_differing_duplicates && *first_page == pg {
-                        // opt-in 타깃의 같은 페이지 메타 상이 중복: 첫 행 유지, 초과 행 버림.
+                    } else if allow_metadata_differing_duplicates
+                        && (first_page == pg
+                            || cross_page_name_variant_allowed(&first, &it, &differing))
+                    {
+                        // opt-in 타깃의 같은 페이지 메타 상이 중복, 또는 이름 표기 변형인
+                        // 페이지 횡단 중복: 첫 행 유지, 초과 행은 기록하고 버림.
                         metadata_differing_duplicates.push(MetadataDifferingDuplicate {
                             serial: it.serial.clone(),
                             page: pg,
@@ -1121,7 +1190,7 @@ fn reassemble_list_pages(
                             fields: differing,
                         });
                     } else {
-                        // 비 opt-in 메타 상이 중복, 또는 opt-in이어도 페이지 횡단 메타 상이 중복은 거부한다.
+                        // 비 opt-in 메타 상이 중복, 또는 이름 변형이 아닌 페이지 횡단 중복은 거부한다.
                         return Err(anyhow!(
                             "{} list has duplicate serial {} on page {pg} position {position} with different metadata from first row on page {first_page} (differing fields: {})",
                             dir_name,
@@ -1129,8 +1198,12 @@ fn reassemble_list_pages(
                             differing.join(", ")
                         ));
                     }
+                    seen.get_mut(&it.serial)
+                        .unwrap()
+                        .2
+                        .push((pg, it.clone()));
                 } else {
-                    seen.insert(it.serial.clone(), (it.clone(), pg));
+                    seen.insert(it.serial.clone(), (it.clone(), pg, vec![(pg, it.clone())]));
                     items.push(it.clone());
                     new_on_page += 1;
                 }
@@ -3937,6 +4010,129 @@ mod tests {
         .to_string();
         assert!(err.contains("different metadata"), "{err}");
         assert!(err.contains("from first row on page 1"), "{err}");
+        assert!(err.contains("differing fields: name"), "{err}");
+    }
+
+    #[test]
+    fn opt_in_cross_page_name_variant_duplicate_is_deduped_and_recorded() {
+        // lstrm 실측 형태: 이름순 목록에서 띄어쓰기 변형 행이 페이지 경계를 넘어
+        // 재등장한다. opt-in 타깃에서는 첫 행을 유지하고 초과 행을 기록한다 (#14).
+        let mut first = catalog_item("1");
+        first.name = "2차 피해".to_string();
+        let mut variant = catalog_item("1");
+        variant.name = "2차피해".to_string();
+        variant.kind = "011402".to_string();
+        let list = reassemble_opt_in(vec![
+            vec![catalog_item("9"), first],
+            vec![variant, catalog_item("2")],
+        ])
+        .unwrap();
+        assert_eq!(list.items.len(), 3);
+        assert_eq!(list.items[1].name, "2차 피해");
+        assert_eq!(list.unallowable_duplicates, 0);
+        assert_eq!(
+            list.metadata_differing_duplicates,
+            vec![MetadataDifferingDuplicate {
+                serial: "1".to_string(),
+                page: 2,
+                position: 1,
+                fields: vec!["name", "kind"],
+            }]
+        );
+        validate_reassembled_list("lstrm", 4, 2, 2, &list).unwrap();
+
+        // 가운뎃점 변형이 여러 페이지 뒤에 재등장해도 같은 규칙으로 기록한다
+        // (2026-12-31 실측 최대 거리 10페이지).
+        let mut first = catalog_item("1");
+        first.name = "교육ㆍ훈련".to_string();
+        let mut variant = catalog_item("1");
+        variant.name = "교육훈련".to_string();
+        let list = reassemble_opt_in(vec![
+            vec![first, catalog_item("2")],
+            vec![catalog_item("3"), catalog_item("4")],
+            vec![catalog_item("5"), variant],
+        ])
+        .unwrap();
+        assert_eq!(list.items.len(), 5);
+        assert_eq!(list.metadata_differing_duplicates.len(), 1);
+        assert_eq!(list.metadata_differing_duplicates[0].page, 3);
+        validate_reassembled_list("lstrm", 6, 3, 2, &list).unwrap();
+
+        // 비 opt-in 타깃의 횡단 이름 변형은 종전대로 거부한다.
+        let mut first = catalog_item("1");
+        first.name = "2차 피해".to_string();
+        let mut variant = catalog_item("1");
+        variant.name = "2차피해".to_string();
+        let err = reassemble(vec![vec![first], vec![variant]])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("different metadata"), "{err}");
+
+        // opt-in이어도 eff 가 함께 다르면 거부한다(어느 판본이 참인지 모름).
+        let mut first = catalog_item("1");
+        first.name = "2차 피해".to_string();
+        let mut variant = catalog_item("1");
+        variant.name = "2차피해".to_string();
+        variant.eff = "20260202".to_string();
+        let err = reassemble_opt_in(vec![vec![first], vec![variant]])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("differing fields: name, eff"), "{err}");
+
+        // opt-in이어도 이름이 표기 변형이 아닌 횡단 중복은 거부한다.
+        let mut other_name = catalog_item("1");
+        other_name.name = "다른용어".to_string();
+        let err = reassemble_opt_in(vec![vec![catalog_item("1")], vec![other_name]])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("differing fields: name"), "{err}");
+
+        // 이름이 같고 kind 만 다른 횡단 중복은 변형이 아니므로 거부한다.
+        let mut kind_dup = catalog_item("1");
+        kind_dup.kind = "011402".to_string();
+        let err = reassemble_opt_in(vec![vec![catalog_item("1")], vec![kind_dup]])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("differing fields: kind"), "{err}");
+
+        // 완전 동일 행의 횡단 재등장은 opt-in이어도 이동 서명이라 unallowable 이다.
+        let list = reassemble_opt_in(vec![
+            vec![catalog_item("1"), catalog_item("2")],
+            vec![catalog_item("2"), catalog_item("3")],
+        ])
+        .unwrap();
+        assert_eq!(list.unallowable_duplicates, 1);
+        assert_eq!(list.metadata_differing_duplicates.len(), 0);
+
+        // 변형으로 기록된 행이 다음 페이지에서 바이트 동일하게 재등장하면
+        // 첫 행과 달라도 이동 서명이라 unallowable 이다.
+        let mut first = catalog_item("1");
+        first.name = "2차 피해".to_string();
+        let mut variant = catalog_item("1");
+        variant.name = "2차피해".to_string();
+        let list = reassemble_opt_in(vec![
+            vec![first, catalog_item("2")],
+            vec![variant.clone(), catalog_item("3")],
+            vec![variant, catalog_item("4")],
+        ])
+        .unwrap();
+        assert_eq!(list.items.len(), 4);
+        assert_eq!(list.metadata_differing_duplicates.len(), 1);
+        assert_eq!(list.unallowable_duplicates, 1);
+        assert_eq!(
+            list.first_unallowable_duplicate.as_ref().map(|d| (d.page, d.position)),
+            Some((3, 1))
+        );
+        assert!(validate_reassembled_list("lstrm", 6, 3, 2, &list).is_err());
+
+        // 공백뿐인 이름은 정규화 결과가 비어 변형이 아니다(fail-closed).
+        let mut blank = catalog_item("1");
+        blank.name = " ".to_string();
+        let mut blank2 = catalog_item("1");
+        blank2.name = "   ".to_string();
+        let err = reassemble_opt_in(vec![vec![blank], vec![blank2]])
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("differing fields: name"), "{err}");
     }
 
