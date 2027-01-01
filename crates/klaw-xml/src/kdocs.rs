@@ -741,16 +741,21 @@ pub fn jumun(text: &str) -> String {
         .unwrap_or_default()
 }
 
-/// 단기(단기) 연도 -> 서기 연도 환원 오프셋. prec 선고일자는 단기 연도(서기+2333)로
+/// 단기(檀紀) 연도 -> 서기 연도 환원 오프셋. prec 선고일자는 단기 연도(서기+2333)로
 /// 들어오므로 `valid_ymd`의 `1900..=2200` 게이트에 걸려 빈 문자열이 된다 (#118 validNB-2b).
 const DANGI_OFFSET: u32 = 2333;
 
+/// 단기 환원 상한(서기 연도). `klaw-fetch`의 단기 허용 경계(`xml_util.rs`의
+/// `want_year > 1961` 거부)와 같은 값을 쓴다 — 이보다 큰 서기 연도로 환원하면
+/// fetch가 거부하는 날짜를 kdocs가 침묵 환원한다 (#118 validNB-1).
+const DANGI_MAX_GY: u32 = 1961;
+
 /// `valid_ymd` 게이트를 통과하지 못하는 연도 중 단기 연도만 서기 연도로 환원한다.
-/// 환원 실패(달력 불능·범위 밖)는 입력을 그대로 돌려준다.
+/// 환원 실패(달력 불능·범위 밖·상한 초과)는 입력을 그대로 돌려준다.
 fn normalize_ymd(y: u32, m: u32, d: u32) -> (u32, u32, u32) {
     if y > 2200 && y >= DANGI_OFFSET {
         let gy = y - DANGI_OFFSET;
-        if valid_ymd(gy, m, d) {
+        if gy <= DANGI_MAX_GY && valid_ymd(gy, m, d) {
             return (gy, m, d);
         }
     }
@@ -3844,6 +3849,10 @@ mod tests {
         // 음성 6: 환원 후 윤달 검증(1919 비윤년 / 1920 윤년).
         assert_eq!(doc_date("42520229"), "");
         assert_eq!(doc_date("42530229"), "19200229");
+        // 음성 7: 환원 상한 — fetch 단기 허용(서기 1961 이하, xml_util.rs:591)을 넘는
+        // 표기는 침묵 환원하지 않는다 (#118 validNB-1).
+        assert_eq!(doc_date("42950101"), "");
+        assert_eq!(doc_date("44000101"), "");
     }
 
     #[test]
