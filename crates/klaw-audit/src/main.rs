@@ -2538,10 +2538,15 @@ fn run_snapshot_audit(
         let mut body_ids: BTreeMap<String, u64> = BTreeMap::new();
         for p in bf {
             if let Some(stem) = p.file_stem().and_then(|x| x.to_str()) {
-                let serial = stem_to_serial
-                    .get(stem)
-                    .cloned()
-                    .unwrap_or_else(|| stem.to_string());
+                // 해시가 필요한 serial 의 비표준 파일명은 역매핑하지 않는다.
+                // raw stem 으로 넣으면 catalog 밖 본문으로 구조 오류가 된다.
+                let serial = stem_to_serial.get(stem).cloned().unwrap_or_else(|| {
+                    if body_file_name(stem) == format!("{stem}.xml") {
+                        stem.to_string()
+                    } else {
+                        format!("noncanonical:{stem}")
+                    }
+                });
                 *body_ids.entry(serial).or_insert(0) += 1;
             }
         }

@@ -340,6 +340,9 @@ mod tests {
         // 해시 파일명 모양의 짧은 serial 도 해시해 충돌을 막는다.
         let fake = format!("long-sha256-{}", "a".repeat(64));
         assert_ne!(body_file_name(&fake), format!("{fake}.xml"));
+        let fake_upper = format!("long-sha256-{}", "A".repeat(64));
+        assert_ne!(body_file_name(&fake_upper), format!("{fake_upper}.xml"));
+        assert!(safe_body_path(Path::new("/tmp/body"), &"../".repeat(100)).is_err());
         // 짧은 serial 은 종전 파일명을 유지한다.
         assert_eq!(
             safe_body_path(Path::new("/tmp/body"), "253527").unwrap(),
