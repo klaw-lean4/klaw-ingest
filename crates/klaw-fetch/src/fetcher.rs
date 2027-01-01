@@ -332,6 +332,11 @@ fn load_unavailable_status_items(path: &Path) -> Result<Vec<serde_json::Value>> 
 
 /// 같은 스냅샷 `out_dir/failed.jsonl` 과 `reuse_from/<target>/failed.jsonl` 에서
 /// `serial -> 과거 오류 목록` 을 읽는다 (#119). 깨진 JSONL 이면 오류로 멈춘다(fail-closed).
+///
+/// 이전 스냅샷에서 이미 결정적 unavailable 로 승격돼 `failed.jsonl` 이 지워진
+/// 항목은 `reuse_from/<target>/unavailable.jsonl` 의 사유에 남은 원 오류를
+/// 반복 증거로 되살린다. 그러지 않으면 새 스냅샷마다 분류까지 두 번의 실행이
+/// 필요한 진동이 생긴다. 원 오류 범주가 기록 범주와 맞을 때만 되살린다.
 fn load_prior_failures(
     out_dir: &Path,
     prev_target_dir: Option<&Path>,
@@ -366,15 +371,47 @@ fn load_prior_failures(
                 .push(error.to_string());
         }
     }
+    if let Some(d) = prev_target_dir {
+        for entry in parse_unavailable_entries(&d.join("unavailable.jsonl"))? {
+            let Some(original) = [
+                "deterministic upstream failure repeated from prior run: ",
+                "confirmed by in-run refetch: ",
+                "repeated from prior run: ",
+            ]
+            .iter()
+            .find_map(|marker| entry.reason.split_once(marker).map(|(_, rest)| rest))
+            else {
+                continue;
+            };
+            if failure_category(original) == Some(entry.category.as_str()) {
+                map.entry(entry.serial).or_default().push(original.to_string());
+            }
+        }
+    }
     Ok(map)
 }
 
+/// 재시도 래퍼(`failed after N attempts for <url>: <last_err>`)에서 마지막 시도의
+/// 오류 문구만 떼어낸다. 이 코드가 생성한 래퍼가 아니면 원문 그대로 돌려준다 (#122).
+fn last_attempt_error(error: &str) -> &str {
+    if let Some(rest) = error.strip_prefix("failed after ") {
+        if let Some((_, after_attempts)) = rest.split_once(" attempts for ") {
+            if let Some((_, detail)) = after_attempts.split_once(": ") {
+                return detail;
+            }
+        }
+    }
+    error
+}
+
 /// 실패 오류 문구에서 `body serial mismatch ... got '<숫자>'` 의 본문 serial 을 뽑는다.
-/// `got` 값이 0 이거나 숫자가 아니면 드리프트가 아니므로 `None` (#119).
+/// 이 코드가 생성한 문구의 접두사(`body serial mismatch on <`)로 시작할 때만 읽고,
+/// `got` 값이 0 이거나 숫자가 아니면 드리프트가 아니므로 `None` (#119, #122).
 fn serial_drift_got(error: &str) -> Option<&str> {
-    let after = error.split("body serial mismatch on <").nth(1)?;
-    let got = after.split(", got '").nth(1)?;
-    let got = got.split('\'').next()?;
+    let after = error.strip_prefix("body serial mismatch on <")?;
+    let (_, after) = after.split_once(">: expected '")?;
+    let (_, got) = after.split_once(", got '")?;
+    let got = got.strip_suffix('\'')?;
     if !got.is_empty() && got.bytes().all(|b| b.is_ascii_digit()) && got != "0" {
         Some(got)
     } else {
@@ -382,31 +419,45 @@ fn serial_drift_got(error: &str) -> Option<&str> {
     }
 }
 
-/// 결정적 상류 결함의 실패 범주 (#119).
+/// 결정적 상류 결함의 실패 범주 (#119, #122).
 ///
-/// - `http_500`, `http_404`, `html`(`received HTML ...`·`received <html> root ...`),
-///   `ill_formed_xml`, `serial_drift`(lsStmd 본문 serial 불일치, got 이 0 아닌 숫자),
-///   `prec_kind_mismatch`(prec 사건번호 동등성을 확정할 수 없는 불일치),
-///   `nts_identity_mismatch`(NTS 응답 신원이 요청과 다름)만 범주가 있다.
-/// - HTTP 429/502/503/504·네트워크 오류·인증·날짜 불일치는 범주가 없어( `None` )
+/// 상류 ApiError 메시지 본문에는 임의 텍스트가 들어올 수 있으므로 `contains` 로 훑지
+/// 않고, 이 코드가 생성한 문구·접두사에만 맞춘다(#122). `failed after N attempts for
+/// <url>: ...` 래퍼는 벗겨 마지막 시도 오류에서 판정한다.
+///
+/// - `http_500`, `http_404`: `HTTP 500 [reason]`·`HTTP 404 [reason]`
+/// - `html`: `received HTML instead of API XML`·`received <html> root instead of API XML`
+/// - `ill_formed_xml`: `XML parse error: ...`·`unclosed XML tag`·`unexpected closing tag`
+/// - `serial_drift`: lsStmd 본문 serial 불일치 생성 문구, got 이 0 아닌 숫자
+/// - `prec_kind_mismatch`: prec 사건번호 동등성을 확정할 수 없는 불일치 생성 문구
+/// - `nts_identity_mismatch`: NTS 응답 신원 불일치 생성 문구
+/// - HTTP 429/502/503/504·네트워크 오류·인증·날짜/종류 불일치는 범주가 없어( `None` )
 ///   기존 failed 로 남는다.
 fn failure_category(error: &str) -> Option<&'static str> {
-    if error.contains("HTTP 500") {
+    let detail = last_attempt_error(error);
+    if detail == "HTTP 500" || detail.starts_with("HTTP 500 ") {
         Some("http_500")
-    } else if error.contains("HTTP 404") {
+    } else if detail == "HTTP 404" || detail.starts_with("HTTP 404 ") {
         Some("http_404")
-    } else if error.contains("HTML") || error.contains("<html>") {
+    } else if detail == "received HTML instead of API XML"
+        || detail == "received <html> root instead of API XML"
+    {
         Some("html")
-    } else if error.contains("XML parse error")
-        || error.contains("unclosed XML")
-        || error.contains("unexpected closing")
+    } else if detail.starts_with("XML parse error: ")
+        || detail == "unclosed XML tag"
+        || detail == "unexpected closing tag"
     {
         Some("ill_formed_xml")
-    } else if serial_drift_got(error).is_some() {
+    } else if serial_drift_got(detail).is_some() {
         Some("serial_drift")
-    } else if error.contains("body kind mismatch on <사건번호>") {
+    } else if detail.starts_with("body kind mismatch on <사건번호>: expected '")
+        && detail.contains("', got '")
+        && detail.ends_with('\'')
+    {
         Some("prec_kind_mismatch")
-    } else if error.contains("nts identity mismatch") {
+    } else if detail.starts_with("IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId ")
+        || detail.starts_with("nts identity mismatch: expected ntstDcmId ")
+    {
         Some("nts_identity_mismatch")
     } else {
         None
@@ -464,9 +515,10 @@ fn deterministic_unavailable_reason(
     }
     let prior = prior_failures.get(serial)?;
     let repeated = if category == "serial_drift" {
-        let got = serial_drift_got(error)?;
+        let got = serial_drift_got(last_attempt_error(error))?;
         prior.iter().any(|pe| {
-            failure_category(pe) == Some("serial_drift") && serial_drift_got(pe) == Some(got)
+            failure_category(pe) == Some("serial_drift")
+                && serial_drift_got(last_attempt_error(pe)) == Some(got)
         })
     } else if category == "prec_kind_mismatch" {
         // 사건번호 불일치는 기대/실제 쌍이 완전히 같은 기록만 반복 증거다.
@@ -492,7 +544,7 @@ fn deterministic_unavailable_reason(
         return None;
     }
     let reason = if category == "serial_drift" {
-        let got = serial_drift_got(error).unwrap_or("");
+        let got = serial_drift_got(last_attempt_error(error)).unwrap_or("");
         format!(
             "[unavailable_drift] catalog serial {serial} but body serial {got} repeated from prior run: {error}"
         )
@@ -2904,7 +2956,9 @@ async fn run_nts_batch(
                     let (category, reason) =
                         deterministic_unavailable_reason(spec, &it.serial, &err, &prior_failures)
                             .unwrap();
-                    consec_fails.store(0, Ordering::Relaxed);
+                    // 결정적 분류는 성공이 아니므로 연속 실패 스트릭을 리셋하지 않는다.
+                    // 상류 세션 회귀로 전건 신원 불일치가 나면 회로 차단이 늦어지기
+                    // 때문이다. 그렇다고 실패로 세지도 않는다(명시 unavailable 이다).
                     let rec = UnavailRecord {
                         serial: it.serial.clone(),
                         name: it.name.clone(),
@@ -3163,6 +3217,13 @@ mod tests {
     }
 
     async fn spawn_mock_nts_server(fail_all: bool) -> (String, tokio::task::JoinHandle<()>) {
+        spawn_mock_nts_server_mode(fail_all, false).await
+    }
+
+    async fn spawn_mock_nts_server_mode(
+        fail_all: bool,
+        identity_mismatch: bool,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -3233,12 +3294,17 @@ mod tests {
                                 best
                             })
                             .unwrap_or_default();
+                        let response_id = if identity_mismatch {
+                            "990002".to_string()
+                        } else {
+                            echo_id
+                        };
                         let body = serde_json::json!({
                             "status": "SUCCESS",
                             "data": {
                                 "ASIQTB002PR01": {
                                     "dcmDVO": {
-                                        "ntstDcmId": echo_id,
+                                        "ntstDcmId": response_id,
                                         "ntstDcmTtl": "모의 국세 판례/해석 제목",
                                         "ntstDcmDscmCntn": "대법원-2025-두-1234",
                                         "ntstDcmRgtDt": "2025.05.10",
@@ -4882,6 +4948,96 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// NTS 신원 불일치가 과거에도 같았으면 run_nts_batch 가 failed 대신
+    /// route=nts 명시 unavailable 로 기록하고 본문은 쓰지 않는다 (#14).
+    /// 과거 증거가 없으면 failed/incomplete 로 남는다(음성 대조).
+    #[tokio::test]
+    async fn nts_identity_mismatch_with_prior_evidence_becomes_unavailable() {
+        let (base, srv) = spawn_mock_nts_server_mode(false, true).await;
+        let prec_list = r#"<?xml version="1.0" encoding="UTF-8"?><PrecSearch><totalCnt>1</totalCnt><prec><판례일련번호>1002</판례일련번호><사건명>B</사건명><사건번호>2</사건번호><선고일자>20250102</선고일자><데이터출처명>국세법령정보시스템</데이터출처명><사건종류명>일반행정</사건종류명><사건종류코드>400107</사건종류코드></prec></PrecSearch>"#;
+        let prior_error =
+            "IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId 990001, got 990002";
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(20.0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        // 양성: 같은 신원 불일치 반복 증거가 있으면 unavailable 로 분류돼 done.
+        let tmp = std::env::temp_dir().join(format!("klaw_nts_ident_unavail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("prec/list")).unwrap();
+        std::fs::write(snap.join("prec/list/page_00001.xml"), prec_list).unwrap();
+        std::fs::write(
+            snap.join("prec/failed.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"serial": "1002", "name": "B", "error": prior_error})
+            ),
+        )
+        .unwrap();
+        let mut cfg = fetch_cfg("http://127.0.0.1:1/unused".into(), snap.clone());
+        cfg.include_nts = true;
+        cfg.nts_endpoints = NtsEndpointConfig {
+            action_url: format!("{base}/action.do"),
+            law_prec_url: format!("{base}/precInfoP.do"),
+        };
+        let status = Arc::new(StatusStore::new(&snap));
+        run_target(&client, &limiter, &status, &cfg, find_target("prec").unwrap(), &shutdown)
+            .await
+            .unwrap();
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap.join("status.json")).unwrap())
+                .unwrap();
+        assert_eq!(st["prec"]["phase"], "done", "{}", st["prec"]);
+        assert_eq!(st["prec"]["unavailable"], 1, "{}", st["prec"]);
+        assert_eq!(st["prec"]["failed"], 0, "{}", st["prec"]);
+        assert_eq!(
+            st["prec"]["unavailable_items"][0]["category"], "nts_identity_mismatch",
+            "{}", st["prec"]
+        );
+        assert!(!snap.join("prec/body/1002.xml").exists(), "신원 다른 본문 저장 금지");
+        let unavail = std::fs::read_to_string(snap.join("prec/unavailable.jsonl")).unwrap();
+        let rec: serde_json::Value =
+            serde_json::from_str(unavail.lines().next().unwrap()).unwrap();
+        assert_eq!(rec["route"], "nts");
+        assert_eq!(rec["category"], "nts_identity_mismatch");
+
+        // 음성: 과거 증거가 없으면 같은 불일치도 failed/incomplete 로 남는다.
+        let tmp2 = std::env::temp_dir().join(format!("klaw_nts_ident_failed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp2);
+        let snap2 = tmp2.join("snap");
+        std::fs::create_dir_all(snap2.join("prec/list")).unwrap();
+        std::fs::write(snap2.join("prec/list/page_00001.xml"), prec_list).unwrap();
+        let mut cfg2 = fetch_cfg("http://127.0.0.1:1/unused".into(), snap2.clone());
+        cfg2.include_nts = true;
+        cfg2.nts_endpoints = NtsEndpointConfig {
+            action_url: format!("{base}/action.do"),
+            law_prec_url: format!("{base}/precInfoP.do"),
+        };
+        let status2 = Arc::new(StatusStore::new(&snap2));
+        let err = run_target(
+            &client,
+            &limiter,
+            &status2,
+            &cfg2,
+            find_target("prec").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("incomplete"), "{err}");
+        let st2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap2.join("status.json")).unwrap())
+                .unwrap();
+        assert_eq!(st2["prec"]["phase"], "incomplete", "{}", st2["prec"]);
+        assert_eq!(st2["prec"]["failed"], 1, "{}", st2["prec"]);
+        assert!(!snap2.join("prec/body/1002.xml").exists());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&tmp2);
+    }
+
     #[tokio::test]
     async fn unavailable_records_are_scoped_by_route_and_eff() {
         let (base, srv) = spawn_mock_nts_server(false).await;
@@ -5550,6 +5706,90 @@ mod tests {
         assert!(
             deterministic_unavailable_reason(prec, "625429", nts_err, &HashMap::new()).is_none()
         );
+        // 음성: 상류 텍스트에 생성 문구가 섞여도 범주로 분류하지 않는다 (#122 앵커).
+        for spoof in [
+            "API error message errMsg=body kind mismatch on <사건번호>: expected '92누1', got '92누3120'",
+            "API error message errMsg=nts identity mismatch: expected ntstDcmId 1, got missing",
+        ] {
+            assert!(failure_category(spoof).is_none(), "부분문자열 오분류 금지: {spoof}");
+        }
+    }
+
+    /// #122 (validNB 1): `failure_category` 는 상류 ApiError 메시지 본문의 임의 텍스트를
+    /// 부분문자열로 훑지 않고, 이 코드가 생성한 정확한 문구·접두사에만 맞춘다 (INV-10).
+    #[test]
+    fn issue_122_failure_category_anchors_generated_phrases_only() {
+        // 양성: 생성 문구(재시도 래퍼 뒤 포함)는 그대로 분류된다.
+        let positive: &[(&str, &str)] = &[
+            (
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 500 Internal Server Error",
+                "http_500",
+            ),
+            ("HTTP 500 Internal Server Error", "http_500"),
+            (
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 404 Not Found",
+                "http_404",
+            ),
+            (
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: received HTML instead of API XML",
+                "html",
+            ),
+            (
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: received <html> root instead of API XML",
+                "html",
+            ),
+            (
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: XML parse error: Expecting </법률조문> found </위임조문삼단비교>",
+                "ill_formed_xml",
+            ),
+            (
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: unclosed XML tag",
+                "ill_formed_xml",
+            ),
+            (
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: unexpected closing tag",
+                "ill_formed_xml",
+            ),
+            (
+                "body serial mismatch on <법령일련번호>: expected '290519', got '293987'",
+                "serial_drift",
+            ),
+        ];
+        for (err, want) in positive {
+            assert_eq!(failure_category(err), Some(*want), "양성 대조: {err}");
+        }
+
+        // 음성: 상류 ApiError 메시지에 생성 문구가 텍스트로 섞여도 분류하지 않는다.
+        for err in [
+            "API error XML root <Error>: HTTP 500 Internal Server Error",
+            "API <Law> error payload: received HTML instead of API XML",
+            "API error message errMsg=upstream says HTTP 500 and HTML <html>",
+            "API error message resultMsg=XML parse error: boom",
+            "API error message errMsg=body serial mismatch on <법령일련번호>: expected '290519', got '293987'",
+            "failed after 6 attempts for https://example.test/DRF/lawService.do: connection refused: HTTP 500 HTML",
+            "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 5000 not a status",
+        ] {
+            assert!(
+                failure_category(err).is_none(),
+                "음성 대조(부분문자열 오분류 금지): {err}"
+            );
+        }
+
+        // 음성: 행렬 적중 타깃의 과거 기록이 있어도 상류 텍스트가 만든 범주는 unavailable 로
+        // 분류되지 않는다. 양성 대조로 같은 타깃의 생성 문구는 분류된다.
+        let ls_deleg = find_target("lsDelegated").unwrap();
+        let spoof = "API error XML root <Error>: HTTP 500 Internal Server Error";
+        assert!(
+            deterministic_unavailable_reason(ls_deleg, "1", spoof, &prior_one("1", spoof)).is_none(),
+            "상류 ApiError 텍스트는 반복 기록이 있어도 http_500 으로 분류하지 않는다"
+        );
+        let genuine = "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 500 Internal Server Error";
+        assert_eq!(
+            deterministic_unavailable_reason(ls_deleg, "1", genuine, &prior_one("1", genuine))
+                .map(|(c, _)| c),
+            Some("http_500"),
+            "양성 대조: 생성 문구는 과거 기록과 함께 분류된다"
+        );
     }
 
     /// #119: 과거 실패 기록은 같은 스냅샷과 reuse_from 양쪽에서 읽고, 깨진 JSONL 은
@@ -5572,9 +5812,40 @@ mod tests {
             "{\"serial\":\"2204403\",\"name\":\"a\",\"error\":\"HTTP 404\"}\n{\"serial\":\"2200181\",\"name\":\"b\",\"error\":\"HTTP 500\"}\n",
         )
         .unwrap();
+        // 이전 스냅샷에서 결정적 unavailable 로 승격된 항목은 사유의 원 오류가
+        // 반복 증거로 되살아난다. 명시 unavailable·범주 불일치는 되살리지 않는다.
+        std::fs::write(
+            prev.join("unavailable.jsonl"),
+            concat!(
+                "{\"serial\":\"203105\",\"name\":\"a\",\"category\":\"prec_kind_mismatch\",\"reason\":\"[prec_kind_mismatch] deterministic upstream failure repeated from prior run: body kind mismatch on <사건번호>: expected '92누1', got '92누3120'\"}\n",
+                "{\"serial\":\"625429\",\"name\":\"b\",\"category\":\"nts_identity_mismatch\",\"reason\":\"[nts_identity_mismatch] deterministic upstream failure repeated from prior run: IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId 24151, got missing\"}\n",
+                "{\"serial\":\"1\",\"name\":\"c\",\"reason\":\"empty NTS content\"}\n",
+                "{\"serial\":\"2\",\"name\":\"d\",\"category\":\"http_500\",\"reason\":\"[http_500] deterministic upstream failure repeated from prior run: HTTP 404 Not Found\"}\n",
+            ),
+        )
+        .unwrap();
         let map = load_prior_failures(&out, Some(&prev)).unwrap();
         assert_eq!(map.get("2204403").map(Vec::len), Some(2));
         assert_eq!(map.get("2200181").map(Vec::len), Some(1));
+        assert_eq!(
+            map.get("203105").map(|v| v[0].as_str()),
+            Some("body kind mismatch on <사건번호>: expected '92누1', got '92누3120'")
+        );
+        assert_eq!(
+            map.get("625429").map(|v| v[0].as_str()),
+            Some("IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId 24151, got missing")
+        );
+        assert!(map.get("1").is_none(), "명시 unavailable 은 증거가 아니다");
+        assert!(map.get("2").is_none(), "범주가 어긋난 사유는 되살리지 않는다");
+        // 되살린 증거로 새 스냅샷 첫 실행에서 바로 분류된다(두 번 실행 진동 없음).
+        let prec = find_target("prec").unwrap();
+        assert!(deterministic_unavailable_reason(
+            prec,
+            "203105",
+            "body kind mismatch on <사건번호>: expected '92누1', got '92누3120'",
+            &map,
+        )
+        .is_some());
         assert!(load_prior_failures(&out, None).unwrap().get("2200181").is_none());
         // 깨진 JSONL 은 조용히 버리지 않는다.
         std::fs::write(out.join("failed.jsonl"), "not json\n").unwrap();

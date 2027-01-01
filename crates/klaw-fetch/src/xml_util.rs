@@ -621,8 +621,8 @@ fn prec_dangi_date_allowed(
 /// - 대체 태그 값이 존재하고 전부 카탈로그 `eff` 와 정확히 같아야 한다(다른 값 혼입 거부).
 /// - 버전 신원은 `<결정문일련번호>` 다. 태그가 실제로 존재해 전부 카탈로그와 일치할
 ///   때만 허용한다(태그 없음·불일치 거부).
-/// - 본문에 `의결일자` 값이 있으면 전부 8자리 날짜로 해석 가능해야 한다(해석 불가
-///   값 혼입 거부).
+/// - 본문에 `의결일자` 값이 있으면 전부 8자리이면서 실제 달력 날짜여야 한다
+///   (해석 불가·비달력 값 혼입 거부, INV-06, #122).
 ///
 /// 대체 필드의 정확 일치와 결정문일련번호 일치가 모두 검증 가능한 날짜 근거이므로
 /// 출처가 확인되지 않은 캐시(`require_xml_date`)에도 `law` 허용과 달리 이 검사는
@@ -664,7 +664,10 @@ fn committee_alt_date_allowed(
         return false;
     }
     if let Some(vals) = top_fields.get("의결일자") {
-        if vals.iter().any(|v| norm_ymd8(v).is_none()) {
+        if vals
+            .iter()
+            .any(|v| !norm_ymd8(v).is_some_and(|ymd| is_valid_ymd8(&ymd)))
+        {
             return false;
         }
     }
@@ -867,7 +870,9 @@ fn prec_case_number_equivalent(want: &str, got: &str) -> bool {
     }
     // 카탈로그 `>` 접두 오염: 나머지가 사건번호 형태일 때만.
     if let Some(rest) = want.strip_prefix('>') {
-        return rest == got && is_case_number_like(got);
+        return rest == got
+            && is_case_number_like(got)
+            && got.chars().any(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c));
     }
     // 중해심 표기: `2008중해심26` vs `중해심제2008-26호`.
     if let Some((year, num)) = parse_junghaesim(want) {
@@ -892,8 +897,12 @@ fn prec_case_number_equivalent(want: &str, got: &str) -> bool {
         .strip_prefix('[')
         .and_then(|g| g.strip_suffix("](분리)"))
     {
+        if !is_case_number_like(want) {
+            return false;
+        }
         let mut tokens = inner.split(',');
-        return tokens.next() == Some(want) && tokens.all(|t| !t.is_empty());
+        return tokens.next() == Some(want)
+            && tokens.all(|tok| is_case_number_like(strip_case_number_annotations(tok)));
     }
     // 카탈로그가 병합 목록이고 본문이 대표번호 하나인 경우.
     if want.contains(',') && !got.contains([',', '(', ')']) {
@@ -1004,8 +1013,28 @@ fn prec_expansion_suffix_ok(suffix: &str) -> bool {
     }) {
         return false;
     }
-    if suffix.matches('(').count() != suffix.matches(')').count() {
+    // 괄호는 순서까지 맞아야 한다. `)분리(` 같은 역순은 오염이다.
+    let mut depth = 0i32;
+    for c in suffix.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
         return false;
+    }
+    // `(분리)` 뒤에 구분자 없이 한글·숫자가 이어 붙으면 표기가 아니다.
+    if let Some(rest) = suffix.strip_prefix("(분리)") {
+        if !rest.is_empty() && !rest.starts_with(',') {
+            return false;
+        }
     }
     // 빈 토큰은 목록 손상이다. 끝 쉼표 하나만 표기 흔적으로 허용한다
     // (실측 `83고합1053,1166,1208,84고합42,`).
@@ -3444,6 +3473,11 @@ mod tests {
             ("year_mismatch", "1963도256-1", "64도256-1"),
             // 의N 변형은 분리 번호가 같아야 한다.
             ("ui_mismatch", "73나555-1", "73나555의2"),
+            // 괄호 역순·(분리) 뒤 무구분자 한글·순수숫자 > 오염·법원명 대괄호 목록은 거부한다.
+            ("inverted_paren", "2018노723", "2018노723-1)분리("),
+            ("bunri_trailing_hangul", "2018노723", "2018노723(분리)대법원"),
+            ("gt_pure_digits", ">12345", "12345"),
+            ("bracket_court_name", "대법원", "[대법원,117](분리)"),
         ] {
             let verdict = validate_body_xml(
                 body(&full(body_kind)).as_bytes(),
@@ -3930,6 +3964,83 @@ mod tests {
             matches!(&decc_verdict, XmlVerdict::ApiError(m) if m.contains("body date mismatch")),
             "decc 는 정확 일치를 유지해야 함: {decc_verdict:?}"
         );
+    }
+
+    /// #122 (validNB 2): ftc/ppc 대체 날짜 허용은 본문 `의결일자` 가 전부 실제
+    /// 달력 날짜일 때만 성립한다 (INV-06, INV-10). 8자리 숫자이기만 한 비달력 값
+    /// (예: 20260230)은 거부한다.
+    #[test]
+    fn issue_122_committee_alt_date_requires_calendar_valid_decided_date() {
+        let ftc = find_target("ftc").unwrap();
+        let item = item_119("9001", "", "", "20260601");
+        let ftc_body = |decided: &str, decision: &str, serial: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><FtcService><결정문일련번호>{serial}</결정문일련번호><의결일자>{decided}</의결일자><결정일자>{decision}</결정일자><사건명>시험 건</사건명><주문>주문 내용입니다.</주문></FtcService>"#
+            )
+        };
+
+        // 양성 대조: 실제 달력 날짜(평년 2월 28일·윤년 2월 29일·12월 31일)는 허용된다.
+        for decided in ["20260101", "20260228", "20240229", "20261231"] {
+            assert_eq!(
+                validate_body_xml(
+                    ftc_body(decided, "20260601", "9001").as_bytes(),
+                    ftc,
+                    &item,
+                    "9001",
+                    true
+                ),
+                XmlVerdict::Valid,
+                "양성 대조: 의결일자 {decided}"
+            );
+        }
+        // 음성: 8자리여도 달력에 없는 날짜(비윤년 2월 29일·2월 30일·13월·0월·4월 31일)는
+        // 거부한다.
+        for decided in ["20260230", "20260229", "20261301", "20260010", "20260431"] {
+            let verdict = validate_body_xml(
+                ftc_body(decided, "20260601", "9001").as_bytes(),
+                ftc,
+                &item,
+                "9001",
+                true,
+            );
+            assert!(
+                matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body date mismatch")),
+                "음성 대조: 비달력 의결일자 {decided} 는 거부되어야 함: {verdict:?}"
+            );
+        }
+
+        // 함수 직접 대조.
+        let mut fields: HashMap<String, Vec<String>> = HashMap::new();
+        fields.insert("결정일자".to_string(), vec!["20260601".to_string()]);
+        fields.insert("결정문일련번호".to_string(), vec!["9001".to_string()]);
+        fields.insert("의결일자".to_string(), vec!["20240229".to_string()]);
+        assert!(committee_alt_date_allowed(
+            ftc,
+            &fields,
+            &item,
+            "9001",
+            "20260601"
+        ));
+        fields.insert("의결일자".to_string(), vec!["20260230".to_string()]);
+        assert!(!committee_alt_date_allowed(
+            ftc,
+            &fields,
+            &item,
+            "9001",
+            "20260601"
+        ));
+        // 음성: 정상 값과 비달력 값이 섞여도 거부한다.
+        fields.insert(
+            "의결일자".to_string(),
+            vec!["20260101".to_string(), "20250229".to_string()],
+        );
+        assert!(!committee_alt_date_allowed(
+            ftc,
+            &fields,
+            &item,
+            "9001",
+            "20260601"
+        ));
     }
 
     #[test]
