@@ -1189,7 +1189,9 @@ fn valid_case_annotation(inner: &str) -> bool {
     ) {
         return true;
     }
-    if is_case_number_like(inner) {
+    if is_case_number_like(inner)
+        && inner.chars().any(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c))
+    {
         return true;
     }
     // 주1·반소134 같은 한글+숫자 주석.
@@ -1224,7 +1226,7 @@ fn strip_case_number_annotations(token: &str) -> &str {
                     | "천안" | "공주" | "논산" | "서산" | "홍성" | "전주" | "군산" | "익산"
                     | "정읍" | "남원" | "목포" | "순천" | "여수" | "해남" | "포항" | "경주"
                     | "김해" | "진주" | "통영" | "밀양" | "거창" | "서귀포" | "여주" | "영동"
-                    | "안동" | "김천" | "상주" | "의성" | "영덕" | "마산" | "장흥"
+                    | "안동" | "김천" | "상주" | "의성" | "영덕" | "마산" | "장흥" | "인천북부"
             );
             if !prefix_ok {
                 return token;
@@ -3525,6 +3527,8 @@ mod tests {
             ("banso_number_annotation", "2018노723", "2018노723,2018노724(반소134)"),
             ("andong_prefix", "2018노723", "(안동)2018노723,2018노724"),
             ("masan_prefix", "2018노723", "(마산)2018노723,2018노724"),
+            ("seoul_central_prefix", "2018노723", "(서울중앙)2018노723,2018노724"),
+            ("bansimpan", "2018노723", "2018노723(반심판)"),
             // 지원 괄호 접두사
             ("branch_prefix", "2025르10202", "(인천)2025르10202"),
             (
@@ -3649,6 +3653,8 @@ mod tests {
             ("ganada_prefix", "2018노723", "(가나다)2018노723"),
             ("court_prefix", "2018노723", "(대법원)2018노723"),
             ("gakbyeong_prefix", "2018노723", "(각병)2018노723"),
+            ("gabunri_prefix", "2018노723", "(가분리)2018노723"),
+            ("pure_digit_annotation", "2018노723", "2018노723(12345)"),
             ("arbitrary_digit_annotation", "2018노723", "2018노723(아무거나999)"),
             (
                 "arbitrary_comma_annotation",
