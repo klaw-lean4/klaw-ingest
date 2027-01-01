@@ -489,6 +489,37 @@ fn deterministic_unavailable_reason(
     Some((category, reason))
 }
 
+/// 같은 실행 안에서 본문을 한 번 더 받아 같은 serial 드리프트가 재현되면
+/// unavailable 사유를 돌려준다 (#14).
+///
+/// 2026-12-31 스냅샷 lsStmd 290519 는 과거 실행에서 네트워크 오류로만
+/// 실패해 같은 범주의 반복 증거가 없었고, 드리프트(본문 serial 293987)를
+/// 처음 본 실행에서는 failed 로 남았다. 드리프트는 본문 신원이 카탈로그와
+/// 다른 결정적 응답이라, 같은 실행의 재요청에서 같은 got serial 이 다시
+/// 나오면 두 번의 신선한 관측으로 반복 증거를 대신할 수 있다. 재요청이
+/// 정상 본문을 주면 호출자가 그 본문을 쓰고, 다른 got·다른 오류면
+/// 종전대로 failed 로 남긴다(fail-closed). 행렬 밖 타깃은 분류하지 않는다.
+fn in_run_serial_drift_reason(
+    spec: &TargetSpec,
+    serial: &str,
+    first_error: &str,
+    second_error: &str,
+) -> Option<String> {
+    if !DETERMINISTIC_UNAVAILABLE_MATRIX
+        .iter()
+        .any(|(target, cat)| *target == spec.dir_name && *cat == "serial_drift")
+    {
+        return None;
+    }
+    let got = serial_drift_got(first_error)?;
+    if serial_drift_got(second_error) != Some(got) {
+        return None;
+    }
+    Some(format!(
+        "[unavailable_drift] catalog serial {serial} but body serial {got} confirmed by in-run refetch: {second_error}"
+    ))
+}
+
 /// unavailable 기록을 파일에 쓰고 flush·fsync 까지 마쳐야 성공으로 본다 (#911).
 /// 쓰기 오류를 버리고 카운터만 올리면 phase 가 done 이 되고 기록만 조용히 사라진다.
 fn write_unavail_record(uf: &mut std::fs::File, rec: &UnavailRecord) -> Result<(), String> {
@@ -2345,6 +2376,53 @@ pub async fn run_target(
                                 verdict = validate_body_xml(&data, spec, &it, exp_serial, true);
                             }
                         }
+                        // serial 드리프트인데 과거 반복 증거가 없으면 같은 실행에서 한 번 더
+                        // 받아 확인한다 (#14). 재요청이 정상 본문이면 그 본문을 쓰고, 같은
+                        // got serial 이 재현되면 unavailable 로 분류하며, 그 밖의 결과는
+                        // 원래 실패를 그대로 남긴다.
+                        let mut in_run_drift_reason: Option<String> = None;
+                        if let XmlVerdict::ApiError(msg) = &verdict {
+                            let msg = redact_oc(msg);
+                            if serial_drift_got(&msg).is_some()
+                                && DETERMINISTIC_UNAVAILABLE_MATRIX.iter().any(|(target, cat)| {
+                                    *target == spec.dir_name && *cat == "serial_drift"
+                                })
+                                && deterministic_unavailable_reason(
+                                    spec,
+                                    &it.serial,
+                                    &msg,
+                                    &prior_failures,
+                                )
+                                .is_none()
+                            {
+                                if let Ok(data2) = fetch_xml_url(
+                                    &client,
+                                    &limiter,
+                                    &url,
+                                    &shutdown,
+                                    body_request_timeout(spec),
+                                    Some(&repair_ctx),
+                                )
+                                .await
+                                {
+                                    match validate_body_xml(&data2, spec, &it, exp_serial, true) {
+                                        XmlVerdict::Valid => {
+                                            data = data2;
+                                            verdict = XmlVerdict::Valid;
+                                        }
+                                        XmlVerdict::ApiError(msg2) => {
+                                            in_run_drift_reason = in_run_serial_drift_reason(
+                                                spec,
+                                                &it.serial,
+                                                &msg,
+                                                &redact_oc(&msg2),
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
                         match verdict {
                             XmlVerdict::Valid => {}
                             XmlVerdict::Unavailable(reason) => {
@@ -2377,6 +2455,24 @@ pub async fn run_target(
                                         name: it.name.clone(),
                                         reason,
                                         category: category.to_string(),
+                                        eff: item_eff.clone(),
+                                        route,
+                                    };
+                                    record_unavailable(
+                                        &unavail_file,
+                                        &unavail_now,
+                                        &failed_vec,
+                                        rec,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                if let Some(reason) = in_run_drift_reason.take() {
+                                    let rec = UnavailRecord {
+                                        serial: it.serial.clone(),
+                                        name: it.name.clone(),
+                                        reason,
+                                        category: "serial_drift".to_string(),
                                         eff: item_eff.clone(),
                                         route,
                                     };
@@ -5631,6 +5727,67 @@ mod tests {
         (base, handle)
     }
 
+    /// 본문 요청마다 순서대로 다른 응답을 주는 모의 서버. 본문 요청 횟수도 센다.
+    /// 재요청 복구/추가 요청 금지 같은 요청 횟수 자체가 계약인 경우에 쓴다.
+    async fn spawn_target_body_sequence_server(
+        target: &'static str,
+        list_xml: &'static str,
+        bodies: Vec<&'static str>,
+    ) -> (String, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}/DRF");
+        let body_count = Arc::new(AtomicUsize::new(0));
+        let count = body_count.clone();
+        let bodies = Arc::new(bodies);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let count = count.clone();
+                let bodies = bodies.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path_q = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("");
+                    let parsed = Url::parse(&format!("http://localhost{path_q}")).unwrap();
+                    let qp: HashMap<String, String> =
+                        parsed.query_pairs().into_owned().collect();
+                    let got_target = qp.get("target").map(String::as_str).unwrap_or("");
+                    let ok_xml = |xml: &str| {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            xml.len(),
+                            xml
+                        )
+                    };
+                    let resp = if parsed.path() == "/DRF/lawSearch.do" && got_target == target {
+                        ok_xml(list_xml)
+                    } else if parsed.path() == "/DRF/lawService.do" && got_target == target {
+                        let idx = count.fetch_add(1, Ordering::Relaxed);
+                        ok_xml(bodies[idx.min(bodies.len() - 1)])
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (base, handle, body_count)
+    }
+
     const ORDIN_119_LIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?><OrdinSearch><totalCnt>1</totalCnt><law><자치법규일련번호>2204403</자치법규일련번호><자치법규ID>38888</자치법규ID><자치법규명>시험조례</자치법규명><자치법규종류>조례</자치법규종류><시행일자>20260101</시행일자></law></OrdinSearch>"#;
 
     /// #119: prior failed.jsonl 에 같은 serial·같은 범주(http_404) 기록이 있으면 ordin 404 1건이
@@ -5772,6 +5929,7 @@ mod tests {
 
     const LSSTMD_119_LIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?><LsStmdSearch><totalCnt>1</totalCnt><law><법령일련번호>290519</법령일련번호><법령ID>001234</법령ID><법령명>시험법</법령명><법령구분명>법률</법령구분명><시행일자>20261002</시행일자></law></LsStmdSearch>"#;
     const LSSTMD_119_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보><법령일련번호>293987</법령일련번호><법령ID>001234</법령ID><법령명_한글>시험법</법령명_한글><시행일자>20270101</시행일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조 목적</조문내용></조문단위></조문></법령>"#;
+    const LSSTMD_VALID_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보><법령일련번호>290519</법령일련번호><법령ID>001234</법령ID><법령명_한글>시험법</법령명_한글><시행일자>20261002</시행일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조 목적</조문내용></조문단위></조문></법령>"#;
 
     /// #119: lsStmd serial 드리프트는 과거 같은 got serial 기록이 있을 때만 unavailable
     /// (category=serial_drift) 로 분류되고 phase=done 이 된다. 본문은 한 번에 받으므로 빠르다.
@@ -5829,6 +5987,294 @@ mod tests {
             "드리프트 본문을 현재 카탈로그 본문으로 쓰면 안 된다"
         );
 
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn in_run_serial_drift_reason_requires_same_got_and_matrix_target() {
+        let ls = find_target("lsStmd").unwrap();
+        let first = "body serial mismatch on <법령일련번호>: expected '290519', got '293987'";
+        let reason = in_run_serial_drift_reason(ls, "290519", first, first).unwrap();
+        assert!(
+            reason.starts_with(
+                "[unavailable_drift] catalog serial 290519 but body serial 293987 confirmed by in-run refetch:"
+            ),
+            "{reason}"
+        );
+        // got serial 이 바뀌면 재현이 아니다.
+        let other_got =
+            "body serial mismatch on <법령일련번호>: expected '290519', got '294000'";
+        assert!(in_run_serial_drift_reason(ls, "290519", first, other_got).is_none());
+        // got 0(placeholder 계열)과 비드리프트 오류는 분류하지 않는다.
+        let zero = "body serial mismatch on <법령일련번호>: expected '290519', got '0'";
+        assert!(in_run_serial_drift_reason(ls, "290519", zero, zero).is_none());
+        assert!(in_run_serial_drift_reason(ls, "290519", first, "HTTP 500").is_none());
+        // 행렬 밖 타깃은 같은 드리프트가 재현돼도 분류하지 않는다.
+        let law = find_target("law").unwrap();
+        assert!(in_run_serial_drift_reason(law, "290519", first, first).is_none());
+    }
+
+    /// 과거 반복 증거가 없어도(과거에는 네트워크 오류만) 같은 실행 재요청에서
+    /// 같은 드리프트가 재현되면 unavailable_drift 로 분류돼 done 이 된다 (#14).
+    #[tokio::test]
+    async fn lsstmd_serial_drift_confirmed_by_in_run_refetch_becomes_unavailable() {
+        let (base, srv) =
+            spawn_target_body_server("lsStmd", LSSTMD_119_LIST, Some(LSSTMD_119_BODY)).await;
+        let tmp = std::env::temp_dir().join(format!("klaw_lsstmd_inrun_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("lsStmd")).unwrap();
+        // 과거 실패는 네트워크 오류뿐이라 같은 범주 반복 증거가 없다(실측 형태).
+        std::fs::write(
+            snap.join("lsStmd/failed.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"serial": "290519", "name": "시험법", "error": "failed after 6 attempts: error sending request"})
+            ),
+        )
+        .unwrap();
+
+        let cfg = fetch_cfg(base, snap.clone());
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(50.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("lsStmd").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap();
+
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap.join("status.json")).unwrap())
+                .unwrap();
+        let s = &st["lsStmd"];
+        assert_eq!(s["phase"], "done", "{s}");
+        assert_eq!(s["unavailable"], 1, "{s}");
+        assert_eq!(s["failed"], 0, "{s}");
+        assert_eq!(s["unavailable_items"][0]["category"], "serial_drift");
+        let reason = s["unavailable_items"][0]["reason"].as_str().unwrap();
+        assert!(reason.contains("confirmed by in-run refetch"), "{reason}");
+        assert!(!snap.join("lsStmd/body/290519.xml").exists());
+        assert!(!snap.join("lsStmd/failed.jsonl").exists());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 재요청이 정상 본문을 주면 unavailable 로 굳히지 않고 그 본문을 쓴다 (#14).
+    /// 본문 요청은 최초 1회 + 확인 재요청 1회 = 2회여야 한다.
+    #[tokio::test]
+    async fn lsstmd_serial_drift_refetch_recovery_writes_valid_body() {
+        let (base, srv, body_count) = spawn_target_body_sequence_server(
+            "lsStmd",
+            LSSTMD_119_LIST,
+            vec![LSSTMD_119_BODY, LSSTMD_VALID_BODY],
+        )
+        .await;
+        let tmp = std::env::temp_dir().join(format!("klaw_lsstmd_recover_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("lsStmd")).unwrap();
+        std::fs::write(
+            snap.join("lsStmd/failed.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"serial": "290519", "name": "시험법", "error": "failed after 6 attempts: error sending request"})
+            ),
+        )
+        .unwrap();
+
+        let cfg = fetch_cfg(base, snap.clone());
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(50.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("lsStmd").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap();
+
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap.join("status.json")).unwrap())
+                .unwrap();
+        let s = &st["lsStmd"];
+        assert_eq!(s["phase"], "done", "{s}");
+        assert_eq!(s["unavailable"], 0, "{s}");
+        assert_eq!(s["failed"], 0, "{s}");
+        let body = std::fs::read_to_string(snap.join("lsStmd/body/290519.xml")).unwrap();
+        assert!(body.contains("<법령일련번호>290519</법령일련번호>"), "{body}");
+        assert_eq!(
+            body_count.load(Ordering::Relaxed),
+            2,
+            "최초 요청 + 확인 재요청"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 과거 반복 증거가 이미 있으면 확인 재요청을 하지 않는다 (#14).
+    /// 두 번째 응답이 정상 본문이어도 요청 횟수는 1회이고 unavailable 로 분류된다.
+    #[tokio::test]
+    async fn lsstmd_serial_drift_with_prior_evidence_does_not_refetch() {
+        let (base, srv, body_count) = spawn_target_body_sequence_server(
+            "lsStmd",
+            LSSTMD_119_LIST,
+            vec![LSSTMD_119_BODY, LSSTMD_VALID_BODY],
+        )
+        .await;
+        let tmp = std::env::temp_dir().join(format!("klaw_lsstmd_norefetch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("lsStmd")).unwrap();
+        let prior_error =
+            "body serial mismatch on <법령일련번호>: expected '290519', got '293987'";
+        std::fs::write(
+            snap.join("lsStmd/failed.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"serial": "290519", "name": "시험법", "error": prior_error})
+            ),
+        )
+        .unwrap();
+
+        let cfg = fetch_cfg(base, snap.clone());
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(50.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("lsStmd").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap();
+
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap.join("status.json")).unwrap())
+                .unwrap();
+        let s = &st["lsStmd"];
+        assert_eq!(s["phase"], "done", "{s}");
+        assert_eq!(s["unavailable"], 1, "{s}");
+        assert_eq!(s["failed"], 0, "{s}");
+        assert!(!snap.join("lsStmd/body/290519.xml").exists());
+        assert_eq!(
+            body_count.load(Ordering::Relaxed),
+            1,
+            "과거 증거가 있으면 추가 요청 금지"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 재요청의 두 번째 오류가 다른 got 이면 확인이 아니므로 원래 failed 를
+    /// 유지한다. 호출부가 첫 오류를 다시 넘기는 배선 오류를 고정한다 (#14).
+    #[tokio::test]
+    async fn lsstmd_serial_drift_refetch_other_got_stays_failed() {
+        const OTHER_GOT_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보><법령일련번호>294000</법령일련번호><법령ID>001234</법령ID><법령명_한글>시험법</법령명_한글><시행일자>20270101</시행일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조 목적</조문내용></조문단위></조문></법령>"#;
+        let (base, srv, body_count) = spawn_target_body_sequence_server(
+            "lsStmd",
+            LSSTMD_119_LIST,
+            vec![LSSTMD_119_BODY, OTHER_GOT_BODY],
+        )
+        .await;
+        let tmp = std::env::temp_dir().join(format!("klaw_lsstmd_othergot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("lsStmd")).unwrap();
+
+        let cfg = fetch_cfg(base, snap.clone());
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(50.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let err = run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("lsStmd").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("incomplete"), "{err}");
+
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap.join("status.json")).unwrap())
+                .unwrap();
+        let s = &st["lsStmd"];
+        assert_eq!(s["phase"], "incomplete", "{s}");
+        assert_eq!(s["unavailable"], 0, "{s}");
+        assert_eq!(s["failed"], 1, "{s}");
+        assert!(!snap.join("lsStmd/body/290519.xml").exists());
+        assert_eq!(body_count.load(Ordering::Relaxed), 2);
+        let failed = std::fs::read_to_string(snap.join("lsStmd/failed.jsonl")).unwrap();
+        assert!(failed.contains("293987"), "원래 드리프트 오류 유지: {failed}");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 비-행렬 타깃(law)의 serial 드리프트는 확인 재요청을 하지 않는다 (#14).
+    /// 두 번째 응답이 정상 본문이어도 요청 횟수는 1회이고 failed 로 남는다.
+    #[tokio::test]
+    async fn law_serial_drift_does_not_refetch() {
+        const LAW_LIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?><LawSearch><totalCnt>1</totalCnt><law><법령일련번호>290519</법령일련번호><법령ID>001234</법령ID><법령명한글>시험법</법령명한글><법령구분명>법률</법령구분명><시행일자>20261002</시행일자></law></LawSearch>"#;
+        let (base, srv, body_count) = spawn_target_body_sequence_server(
+            "law",
+            LAW_LIST,
+            vec![LSSTMD_119_BODY, LSSTMD_VALID_BODY],
+        )
+        .await;
+        let tmp = std::env::temp_dir().join(format!("klaw_law_norefetch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("law")).unwrap();
+        let cfg = fetch_cfg(base, snap.clone());
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(50.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let err = run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("law").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("incomplete"), "{err}");
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap.join("status.json")).unwrap())
+                .unwrap();
+        assert_eq!(st["law"]["failed"], 1, "{}", st["law"]);
+        assert_eq!(st["law"]["unavailable"], 0, "{}", st["law"]);
+        assert_eq!(
+            body_count.load(Ordering::Relaxed),
+            1,
+            "비-행렬 타깃은 확인 재요청 금지"
+        );
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
