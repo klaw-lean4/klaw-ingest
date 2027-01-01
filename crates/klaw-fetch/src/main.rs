@@ -211,24 +211,70 @@ fn order_targets(specs: Vec<&'static TargetSpec>) -> Vec<&'static TargetSpec> {
     ordered
 }
 
-/// `--include-nts` 없이 국세법령정보시스템 본문이 필요한 타깃을 고르면 그
-/// 본문은 전부 건너뛰어져(`skipped_source`) 타깃이 `incomplete` 로 끝난다
-/// (#14, 2026-12-31 스냅샷에서 `prec` 51,033건이 이 경로로 빠졌다). 래퍼는
-/// 기본으로 `--include-nts` 를 붙이지만 바이너리 직접 실행은 기본값이 꺼져
-/// 있어, 수집 시작 전에 경고해 몇 시간 뒤에야 드러나지 않게 한다. 목록만
-/// 받는 실행(`--list-only`)과 이미 켠 실행은 경고하지 않는다.
+/// `--include-nts` 없이 NTS 연동 타깃을 고를 때 모드별로 실제 종료 상태가 다르다 (#14, #118):
+/// - `NtsMode::PrecFallback` (`prec`): 국세법령정보시스템 출처 본문이 `skipped_source` 로
+///   건너뛰어져 타깃이 `incomplete` 로 끝난다 (2026-12-31 스냅샷에서 51,033건 누락).
+/// - `NtsMode::CgmExpcBody` (`moefCgmExpc`, `ntsCgmExpc`): 기본 모드가 `TargetMode::ListOnly` 라
+///   본문 수집 없이 목록 전용(`done_list_only`, `skipped_source` 없음)으로 끝난다.
+///
+/// 래퍼는 기본으로 `--include-nts` 를 붙이지만 바이너리 직접 실행은 기본값이 꺼져 있으므로,
+/// 수집 시작 전에 모드별 실제 결과를 정확히 구분해 경고한다. 목록만 받는 실행(`--list-only`)과
+/// 이미 `--include-nts` 를 켠 실행은 경고하지 않는다.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MissingIncludeNtsTargets {
+    prec_fallback: Vec<&'static str>,
+    cgm_expc_body: Vec<&'static str>,
+}
+
+impl MissingIncludeNtsTargets {
+    fn is_empty(&self) -> bool {
+        self.prec_fallback.is_empty() && self.cgm_expc_body.is_empty()
+    }
+}
+
 fn nts_targets_without_include_nts(
     cli: &Cli,
     selected: &[&'static TargetSpec],
-) -> Vec<&'static str> {
+) -> MissingIncludeNtsTargets {
     if cli.include_nts || cli.list_only {
-        return Vec::new();
+        return MissingIncludeNtsTargets::default();
     }
-    selected
-        .iter()
-        .filter(|t| !matches!(t.nts_mode, NtsMode::None))
-        .map(|t| t.dir_name)
-        .collect()
+    let mut out = MissingIncludeNtsTargets::default();
+    for t in selected {
+        match t.nts_mode {
+            NtsMode::None => {}
+            NtsMode::PrecFallback => out.prec_fallback.push(t.dir_name),
+            NtsMode::CgmExpcBody { .. } => out.cgm_expc_body.push(t.dir_name),
+        }
+    }
+    out
+}
+
+fn format_missing_include_nts_warning(
+    cli: &Cli,
+    selected: &[&'static TargetSpec],
+) -> Option<String> {
+    let missing = nts_targets_without_include_nts(cli, selected);
+    if missing.is_empty() {
+        return None;
+    }
+    let mut clauses = Vec::new();
+    if !missing.prec_fallback.is_empty() {
+        clauses.push(format!(
+            "국세법령정보시스템 bodies for {} will be skipped (skipped_source) and those targets will end incomplete",
+            missing.prec_fallback.join(",")
+        ));
+    }
+    if !missing.cgm_expc_body.is_empty() {
+        clauses.push(format!(
+            "NTS bodies for {} will not be collected and those targets will finish list-only (done_list_only, no skipped_source)",
+            missing.cgm_expc_body.join(",")
+        ));
+    }
+    Some(format!(
+        "WARN: --include-nts is off; {}. Pass --include-nts (the fetch wrapper enables it by default) to collect them.",
+        clauses.join("; ")
+    ))
 }
 
 /// `--base-url` 은 API 루트여야 한다. 쿼리·조각·자격 증명이 붙으면 URL 조립이 어긋나고,
@@ -347,12 +393,8 @@ async fn main() -> Result<()> {
         return Err(anyhow!("no targets selected"));
     }
     let validated_urls = validate_args(&cli)?;
-    let nts_skipped = nts_targets_without_include_nts(&cli, &selected);
-    if !nts_skipped.is_empty() {
-        eprintln!(
-            "WARN: --include-nts is off; 국세법령정보시스템 bodies for {} will be skipped (skipped_source) and those targets will end incomplete. Pass --include-nts (the fetch wrapper enables it by default) to collect them.",
-            nts_skipped.join(",")
-        );
+    if let Some(warn) = format_missing_include_nts_warning(&cli, &selected) {
+        eprintln!("{warn}");
     }
     fetcher::mark_run_started();
 
@@ -509,39 +551,114 @@ mod tests {
 
     #[test]
     fn warns_when_nts_targets_selected_without_include_nts() {
-        // #14: 바이너리 직접 실행에서 --include-nts 를 빠뜨리면 prec 국세
-        // 본문이 전부 skipped_source 로 빠져 incomplete 가 된다. 시작 전
-        // 경고 대상 판정을 고정한다 (INV-10).
+        // #14, #118 validNB1: --include-nts 누락 시작 경고는 NtsMode 별로 실제 종료 상태를
+        // 정확히 구분해야 한다 — PrecFallback(prec)만 skipped_source / incomplete 이고,
+        // CgmExpcBody(moefCgmExpc, ntsCgmExpc)는 본문 미수집 목록 전용(done_list_only,
+        // no skipped_source)이다 (INV-10 양성·음성 대조).
         let snap = std::env::temp_dir()
             .join("klaw_nts_warn_snap")
             .to_string_lossy()
             .into_owned();
         let prec = find_target("prec").unwrap();
+        let moef = find_target("moefCgmExpc").unwrap();
+        let nts_cgm = find_target("ntsCgmExpc").unwrap();
         let law = find_target("law").unwrap();
+        let expc = find_target("expc").unwrap();
 
-        let cli = cli_from(&["klaw-fetch", "--snapshot", &snap, "--targets", "prec"]);
-        assert_eq!(nts_targets_without_include_nts(&cli, &[prec]), vec!["prec"]);
-        assert!(nts_targets_without_include_nts(&cli, &[law]).is_empty());
+        // 양성 1 (PrecFallback 단독): skipped_source + incomplete 문구만 나가고 done_list_only 는 없다.
+        let cli_prec = cli_from(&["klaw-fetch", "--snapshot", &snap, "--targets", "prec"]);
+        assert_eq!(
+            nts_targets_without_include_nts(&cli_prec, &[prec]),
+            MissingIncludeNtsTargets {
+                prec_fallback: vec!["prec"],
+                cgm_expc_body: Vec::new(),
+            }
+        );
+        let warn_prec = format_missing_include_nts_warning(&cli_prec, &[prec]).unwrap();
+        assert!(
+            warn_prec.contains("bodies for prec will be skipped (skipped_source)")
+                && warn_prec.contains("end incomplete"),
+            "{warn_prec}"
+        );
+        assert!(!warn_prec.contains("done_list_only"), "{warn_prec}");
 
-        let cli = cli_from(&[
+        // 양성 2 (CgmExpcBody 단독): 본문 미수집 + done_list_only 문구만 나가고
+        // skipped_source 로 건너뛴다거나 incomplete 로 끝난다는 거짓 주장을 하지 않는다.
+        let cli_cgm = cli_from(&[
             "klaw-fetch",
             "--snapshot",
             &snap,
             "--targets",
-            "prec",
+            "moefCgmExpc,ntsCgmExpc",
+        ]);
+        assert_eq!(
+            nts_targets_without_include_nts(&cli_cgm, &[moef, nts_cgm]),
+            MissingIncludeNtsTargets {
+                prec_fallback: Vec::new(),
+                cgm_expc_body: vec!["moefCgmExpc", "ntsCgmExpc"],
+            }
+        );
+        let warn_cgm = format_missing_include_nts_warning(&cli_cgm, &[moef, nts_cgm]).unwrap();
+        assert!(
+            warn_cgm.contains("NTS bodies for moefCgmExpc,ntsCgmExpc will not be collected")
+                && warn_cgm.contains("done_list_only, no skipped_source"),
+            "{warn_cgm}"
+        );
+        assert!(
+            !warn_cgm.contains("will be skipped (skipped_source)")
+                && !warn_cgm.contains("end incomplete"),
+            "{warn_cgm}"
+        );
+
+        // 양성 3 (혼합 선택 — 기본 전체 티어 선택 포함): 두 절이 세미콜론으로 분리돼 각각 정확히 기술된다.
+        let cli_all = cli_from(&["klaw-fetch", "--snapshot", &snap]);
+        let selected_all = order_targets(select_targets(&cli_all).unwrap());
+        assert_eq!(
+            nts_targets_without_include_nts(&cli_all, &selected_all),
+            MissingIncludeNtsTargets {
+                prec_fallback: vec!["prec"],
+                cgm_expc_body: vec!["moefCgmExpc", "ntsCgmExpc"],
+            }
+        );
+        let warn_all = format_missing_include_nts_warning(&cli_all, &selected_all).unwrap();
+        assert!(
+            warn_all.contains("bodies for prec will be skipped (skipped_source) and those targets will end incomplete; NTS bodies for moefCgmExpc,ntsCgmExpc will not be collected and those targets will finish list-only (done_list_only, no skipped_source)"),
+            "{warn_all}"
+        );
+
+        // 음성 1 (비-NTS 타깃): 경고 없음.
+        assert!(nts_targets_without_include_nts(&cli_prec, &[law, expc]).is_empty());
+        assert_eq!(format_missing_include_nts_warning(&cli_prec, &[law, expc]), None);
+
+        // 음성 2 (--include-nts 활성): PrecFallback·CgmExpcBody 모두 경고 없음.
+        let cli_with_nts = cli_from(&[
+            "klaw-fetch",
+            "--snapshot",
+            &snap,
+            "--targets",
+            "prec,moefCgmExpc,ntsCgmExpc",
             "--include-nts",
         ]);
-        assert!(nts_targets_without_include_nts(&cli, &[prec]).is_empty());
+        assert!(nts_targets_without_include_nts(&cli_with_nts, &[prec, moef, nts_cgm]).is_empty());
+        assert_eq!(
+            format_missing_include_nts_warning(&cli_with_nts, &[prec, moef, nts_cgm]),
+            None
+        );
 
-        let cli = cli_from(&[
+        // 음성 3 (--list-only 활성): PrecFallback·CgmExpcBody 모두 경고 없음.
+        let cli_list_only = cli_from(&[
             "klaw-fetch",
             "--snapshot",
             &snap,
             "--targets",
-            "prec",
+            "prec,moefCgmExpc,ntsCgmExpc",
             "--list-only",
         ]);
-        assert!(nts_targets_without_include_nts(&cli, &[prec]).is_empty());
+        assert!(nts_targets_without_include_nts(&cli_list_only, &[prec, moef, nts_cgm]).is_empty());
+        assert_eq!(
+            format_missing_include_nts_warning(&cli_list_only, &[prec, moef, nts_cgm]),
+            None
+        );
     }
 
     #[test]
