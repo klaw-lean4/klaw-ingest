@@ -5802,12 +5802,17 @@ mod tests {
         let long_serial = vec!["5413257"; 60].join(",");
         let long_path = safe_body_path(&tmp, &long_serial).unwrap();
         std::fs::write(&long_path, b"<Law/>").unwrap();
+        // 카탈로그 밖 stale 해시 본문은 삭제한다.
+        let stale_serial = vec!["9999999"; 60].join(",");
+        let stale_path = safe_body_path(&tmp, &stale_serial).unwrap();
+        std::fs::write(&stale_path, b"<Law/>").unwrap();
         let items = vec![
             item_915("A", ""),
             item_915("B", ""),
             item_915(&long_serial, ""),
         ];
-        assert_eq!(prune_stale_bodies(&tmp, &items).unwrap(), 1);
+        assert_eq!(prune_stale_bodies(&tmp, &items).unwrap(), 2);
+        assert!(!stale_path.exists(), "stale 해시 본문이 남음");
         assert!(tmp.join("A.xml").is_file() && tmp.join("B.xml").is_file());
         assert!(long_path.is_file(), "해시 본문이 정리 단계에서 삭제됐다");
         assert!(!tmp.join("Z.xml").exists(), "카탈로그에서 빠진 Z.xml 이 남음");

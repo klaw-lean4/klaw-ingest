@@ -4106,3 +4106,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 }
+
+
+#[cfg(test)]
+mod body_file_name_tests {
+    use super::body_file_name;
+
+    #[test]
+    fn long_serial_body_file_name_matches_fetch_rule() {
+        assert_eq!(body_file_name("253527"), "253527.xml");
+        assert_eq!(body_file_name(&"1".repeat(200)), format!("{}.xml", "1".repeat(200)));
+        let long = vec!["5413257"; 60].join(",");
+        let name = body_file_name(&long);
+        assert!(name.starts_with("long-sha256-") && name.ends_with(".xml"), "{name}");
+        assert_eq!(name, body_file_name(&long));
+        let fake = format!("long-sha256-{}", "a".repeat(64));
+        assert_ne!(body_file_name(&fake), format!("{fake}.xml"));
+    }
+}
