@@ -498,6 +498,9 @@ scan_cargo_config() {
     BEGIN { table = ""; pending = "" }
     {
       sub(/\r$/, "", $0)
+      # 선행 BOM(U+FEFF) 제거. 8진 이스케이프는 로케일과 무관하게 3바이트로
+      # 일치한다 — substr($0,4) 는 UTF-8 로케일에서 BOM 1글자라 어긋난다 (#108).
+      sub(/^\357\273\277/, "", $0)
       line = strip_comment($0)
       if (pending != "") line = pending " " line
       if (balance(line) > 0) { pending = line; next }

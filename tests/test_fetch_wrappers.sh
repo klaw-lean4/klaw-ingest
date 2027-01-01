@@ -501,6 +501,36 @@ out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
 expect_rc "CRLF 무관한 테이블 target-dir 통과" 0
 expect_contains "CRLF 무관한 테이블 바이너리 실행" "BIN"
 
+# 선행 BOM(U+FEFF): BOM 을 지우지 못하면 [build] 테이블 이름을 놓쳐
+# target-dir 가 통과한다(fail-open). 8진 이스케이프 정규식은 로케일과
+# 무관하게 3바이트로 일치하므로 C·UTF-8 로케일 모두에서 동작한다 (#108).
+for bom_cfg in \
+  $'\xef\xbb\xbf[build]\ntarget-dir = "/tmp/x"' \
+  $'\xef\xbb\xbfbuild = { target-dir = "/tmp/x" }' \
+  $'\xef\xbb\xbf[build]\nrustflags = ["-C", "target-cpu=native"]'
+do
+  make_repo
+  mkdir -p "$work/repo/.cargo"
+  printf '%s\n' "$bom_cfg" > "$work/repo/.cargo/config.toml"
+  touch -t 202001010000 "$work/repo/.cargo/config.toml"
+  out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+    CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+    bash "$rs" snap 2>&1)"; rc=$?
+  expect_rc "BOM 설정 거부: $(printf '%s' "$bom_cfg" | tail -1)" nonzero
+  expect_not_contains "BOM 설정 바이너리 미실행" "BIN"
+done
+
+# BOM 무관 테이블은 통과한다 (양성 대조).
+make_repo
+mkdir -p "$work/repo/.cargo"
+printf '\xef\xbb\xbf[package.metadata]\ntarget-dir = "/tmp/x"\n' > "$work/repo/.cargo/config.toml"
+touch -t 202001010000 "$work/repo/.cargo/config.toml"
+out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+  bash "$rs" snap 2>&1)"; rc=$?
+expect_rc "BOM 무관 테이블 target-dir 통과" 0
+expect_contains "BOM 무관 테이블 바이너리 실행" "BIN"
+
 # 유니코드 이스케이프 키: TOML 기본 문자열 키의 \uXXXX 는 디코딩해 대조한다.
 for cfg in \
   '[build]
