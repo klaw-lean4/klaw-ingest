@@ -70,6 +70,9 @@ pub struct TargetSpec {
     pub org_code_tag: Option<&'static str>,
     pub evt_kind_tag: Option<&'static str>,
     pub evt_kind_code_tag: Option<&'static str>,
+    /// 같은 페이지 안에서 serial 이 같고 메타 필드가 다른 초과 행을 허용할지 여부 (#14).
+    /// 기본 false. 정확히 lstrm·lsAbrv 두 타깃만 true 다.
+    pub allow_metadata_differing_duplicates: bool,
     pub nts_mode: NtsMode,
 }
 
@@ -108,8 +111,15 @@ const fn list_only(
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     }
+}
+
+/// 같은 페이지 안 메타 상이 중복(first 유지)을 허용하는 opt-in 타깃 표시 (#14).
+const fn allow_metadata_differing(mut spec: TargetSpec) -> TargetSpec {
+    spec.allow_metadata_differing_duplicates = true;
+    spec
 }
 
 const fn derived_body(
@@ -148,6 +158,7 @@ const fn derived_body(
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     }
 }
@@ -177,6 +188,7 @@ const fn committee(dir_name: &'static str, item_tag: &'static str) -> TargetSpec
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     }
 }
@@ -206,6 +218,7 @@ const fn cgm_expc(dir_name: &'static str) -> TargetSpec {
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     }
 }
@@ -235,6 +248,7 @@ const fn special_decc(dir_name: &'static str) -> TargetSpec {
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     }
 }
@@ -264,6 +278,7 @@ const fn school_pub(dir_name: &'static str) -> TargetSpec {
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     }
 }
@@ -296,6 +311,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     },
     TargetSpec {
@@ -322,6 +338,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     },
     TargetSpec {
@@ -348,6 +365,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     },
     TargetSpec {
@@ -374,6 +392,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: Some("사건종류명"),
         evt_kind_code_tag: Some("사건종류코드"),
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::PrecFallback,
     },
     TargetSpec {
@@ -400,6 +419,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     },
     TargetSpec {
@@ -426,6 +446,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     },
     TargetSpec {
@@ -452,6 +473,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     },
     TargetSpec {
@@ -478,6 +500,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     },
     list_only(
@@ -548,7 +571,7 @@ pub const TARGETS: &[TargetSpec] = &[
         &["자치법규종류"],
         &["시행일자"],
     ),
-    list_only(
+    allow_metadata_differing(list_only(
         "lsAbrv",
         Tier::Core,
         "lsAbrv",
@@ -558,7 +581,7 @@ pub const TARGETS: &[TargetSpec] = &[
         &["법령명한글"],
         &["법령약칭명"],
         &["시행일자"],
-    ),
+    )),
     list_only(
         "delHst",
         Tier::Core,
@@ -605,6 +628,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: Some("해석기관코드"),
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::CgmExpcBody {
             default_org_code: "1053000",
             default_org_name: "재정경제부",
@@ -634,6 +658,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: Some("해석기관코드"),
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::CgmExpcBody {
             default_org_code: "1210000",
             default_org_name: "국세청",
@@ -667,6 +692,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     },
     TargetSpec {
@@ -696,6 +722,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     },
     TargetSpec {
@@ -722,6 +749,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     },
     TargetSpec {
@@ -748,6 +776,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     },
     TargetSpec {
@@ -774,6 +803,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     },
     TargetSpec {
@@ -800,6 +830,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     },
     TargetSpec {
@@ -826,6 +857,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     },
     TargetSpec {
@@ -852,6 +884,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     },
     derived_body(
@@ -901,6 +934,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     },
     // 12 Committees (12)
@@ -984,6 +1018,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: true,
         nts_mode: NtsMode::None,
     },
     // ===================== Tier 3: Bulk (6) =====================
@@ -1042,6 +1077,7 @@ pub const TARGETS: &[TargetSpec] = &[
         org_code_tag: None,
         evt_kind_tag: None,
         evt_kind_code_tag: None,
+        allow_metadata_differing_duplicates: false,
         nts_mode: NtsMode::None,
     },
     derived_body(
@@ -1102,6 +1138,17 @@ mod tests {
         let core = TARGETS.iter().filter(|t| t.tier == Tier::Core).count();
         let bulk = TARGETS.iter().filter(|t| t.tier == Tier::Bulk).count();
         assert_eq!((ex, core, bulk), (9, 78, 6));
+    }
+
+    #[test]
+    fn metadata_differing_duplicate_opt_in_is_exactly_lstrm_and_ls_abrv() {
+        let mut opt_in: Vec<&str> = TARGETS
+            .iter()
+            .filter(|t| t.allow_metadata_differing_duplicates)
+            .map(|t| t.dir_name)
+            .collect();
+        opt_in.sort_unstable();
+        assert_eq!(opt_in, vec!["lsAbrv", "lstrm"]);
     }
 
     #[test]
