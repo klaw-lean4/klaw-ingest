@@ -1143,9 +1143,36 @@ fn prec_case_number_list_allowed(
 /// 주석(`2025나55476(본소)`, `2011고합165-1(분리)`)을 떼어 대표 사건번호만
 /// 남긴다. 괄호가 짝이 맞지 않거나 안이 비면 원문을 그대로 돌려줘 정확
 /// 일치에 실패하게 한다(fail-closed).
-/// 괄호 주석 내용이 실측된 표기인지 판정한다.
+/// 괄호 주석 내용이 실측된 표기인지 판정한다. 2026-12-31 스냅샷 prec
+/// 재수집에서 확인된 주석 어휘와 사건번호형 주석(`91도307`)만 허용한다.
 fn valid_case_annotation(inner: &str) -> bool {
-    matches!(inner, "분리" | "병합" | "각병합" | "본소" | "반소")
+    if matches!(
+        inner,
+        "분리" | "병합" | "각병합" | "본소" | "반소" | "참가" | "독립당사자참가의소"
+            | "반심판" | "반심" | "본심판" | "공동소송참가" | "본심" | "중간확인의소"
+            | "독립당사자참가" | "반소병합" | "당사자참가" | "병합심판" | "재반소"
+            | "병합반소" | "승계참가" | "잔부판결" | "참가에대한반소" | "일부"
+            | "분리,병합" | "반송" | "독립당사자참여" | "원고의반소" | "부대항소"
+    ) {
+        return true;
+    }
+    if is_case_number_like(inner) {
+        return true;
+    }
+    // 주1·반소134 같은 한글+숫자 주석.
+    let split = inner
+        .char_indices()
+        .find(|(_, c)| c.is_ascii_digit())
+        .map(|(idx, _)| idx);
+    match split {
+        Some(idx) if idx > 0 => {
+            inner[..idx]
+                .chars()
+                .all(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c))
+                && inner[idx..].bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    }
 }
 
 fn strip_case_number_annotations(token: &str) -> &str {
@@ -3454,6 +3481,9 @@ mod tests {
             // 단일 토큰 주석
             ("single_bunri", "2024노6885", "2024노6885(분리)"),
             ("gakbyeonghap", "2018노723", "2018노723(각병합)"),
+            ("chamga", "94다53587", "94다53587,94다53594(참가)"),
+            ("bansim", "92스17", "92스17,18(반심)"),
+            ("case_annotation", "91초43", "91초43(91도307),44(91도307)"),
             // 지원 괄호 접두사
             ("branch_prefix", "2025르10202", "(인천)2025르10202"),
             (
