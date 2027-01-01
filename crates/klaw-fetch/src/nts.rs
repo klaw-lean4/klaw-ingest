@@ -1422,6 +1422,16 @@ fn normalized_dcm_id(value: &Value) -> Option<String> {
 
 /// 응답이 요청한 `dcm_id` 의 문서인지 대조한다. 신원 부재·불일치는 모두 거짓이라
 /// 타 사건 본문이 요청 serial 로 저장되는 침묵 오염을 막는다 (#14, INV-04).
+/// 신원 불일치 사유. 기대 신원만이 아니라 실제 응답 신원(없으면 `missing`)까지
+/// 남겨야 반복 증거 대조와 원인 분류가 가능하다 (#14).
+fn identity_mismatch_msg(dvo: &Value, requested_dcm_id: &str) -> String {
+    let got = dvo
+        .get("ntstDcmId")
+        .and_then(normalized_dcm_id)
+        .unwrap_or_else(|| "missing".to_string());
+    format!("nts identity mismatch: expected ntstDcmId {requested_dcm_id}, got {got}")
+}
+
 fn identity_matches(dvo: &Value, requested_dcm_id: &str) -> bool {
     let Some(expected) = normalized_dcm_id(&Value::String(requested_dcm_id.to_string())) else {
         return false;
@@ -1472,7 +1482,7 @@ pub fn parse_prec_response(
         return PrecRecord {
             serial: serial.to_string(),
             status: STATUS_IDENTITY_MISMATCH.to_string(),
-            msg: format!("nts identity mismatch: expected ntstDcmId {dcm_id}"),
+            msg: identity_mismatch_msg(&dvo, &dcm_id),
             ntst_dcm_id: dcm_id,
             title: String::new(),
             case_no: String::new(),
@@ -1616,7 +1626,7 @@ pub fn parse_cgm_expc_response(
         return CgmExpcRecord {
             serial: serial.to_string(),
             status: STATUS_IDENTITY_MISMATCH.to_string(),
-            msg: format!("nts identity mismatch: expected ntstDcmId {dcm_id}"),
+            msg: identity_mismatch_msg(&dvo, &dcm_id),
             ntst_dcm_id: dcm_id,
             title: String::new(),
             doc_no: String::new(),
@@ -2868,6 +2878,10 @@ mod tests {
         });
         let rec = parse_prec_response("1002", "990001".into(), &empty_other, None);
         assert_eq!(rec.status, STATUS_IDENTITY_MISMATCH);
+        assert_eq!(
+            rec.msg,
+            "nts identity mismatch: expected ntstDcmId 990001, got 990002"
+        );
         assert!(rec.xml.is_empty());
 
         // Negative: dcmDVO 부재 + 본문 존재여도 OK 아님, XML 생성 금지 (#14).
@@ -2879,6 +2893,10 @@ mod tests {
         });
         let rec = parse_prec_response("1002", "990001".into(), &no_dvo, None);
         assert_eq!(rec.status, STATUS_IDENTITY_MISMATCH, "missing identity must not be OK");
+        assert_eq!(
+            rec.msg,
+            "nts identity mismatch: expected ntstDcmId 990001, got missing"
+        );
         assert!(rec.xml.is_empty(), "missing identity must not produce XML");
 
         // Negative: 다른 사건 신원 + 본문이면 OK 아님.
