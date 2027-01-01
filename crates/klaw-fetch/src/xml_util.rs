@@ -926,7 +926,7 @@ fn prec_case_number_equivalent(want: &str, got: &str) -> bool {
         return tokens.first() == Some(&want)
             && tokens[1..]
                 .iter()
-                .all(|tok| is_case_number_like(strip_case_number_annotations(tok)));
+                .all(|tok| prec_expansion_token_ok(tok, false));
     }
     // 카탈로그가 병합 목록이고 본문이 대표번호 하나인 경우.
     if want.contains(',') && !got.contains([',', '(', ')']) {
@@ -1120,7 +1120,10 @@ fn prec_expansion_token_ok(token: &str, allow_standalone_annotation: bool) -> bo
         && (rest.bytes().all(|b| b.is_ascii_digit())
             || is_case_number_like(rest)
             || rest.rsplit_once('-').is_some_and(|(base, digits)| {
-                is_case_number_like(base)
+                // 앞 접두(-/~/의/내지)를 떼어낸 뒤에는 이중 대시를 허용하지 않는다.
+                rest.len() == core.len()
+                    && is_case_number_like(base)
+                    && base.chars().any(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c))
                     && !digits.is_empty()
                     && digits.bytes().all(|b| b.is_ascii_digit())
             }))
@@ -3528,6 +3531,12 @@ mod tests {
             ("andong_prefix", "2018노723", "(안동)2018노723,2018노724"),
             ("masan_prefix", "2018노723", "(마산)2018노723,2018노724"),
             ("seoul_central_prefix", "2018노723", "(서울중앙)2018노723,2018노724"),
+            ("incheon_bukbu_prefix", "2018노723", "(인천북부)2018노723,2018노724"),
+            (
+                "bracket_subcase_token",
+                "2009고합109",
+                "[2009고합109,2010고합1446-1(분리,병합)](분리)",
+            ),
             ("bansimpan", "2018노723", "2018노723(반심판)"),
             // 지원 괄호 접두사
             ("branch_prefix", "2025르10202", "(인천)2025르10202"),
@@ -3655,6 +3664,8 @@ mod tests {
             ("gakbyeong_prefix", "2018노723", "(각병)2018노723"),
             ("gabunri_prefix", "2018노723", "(가분리)2018노723"),
             ("pure_digit_annotation", "2018노723", "2018노723(12345)"),
+            ("double_dash_suffix", "4287민상383", "4287민상383-384-384"),
+            ("range_dash_suffix", "80다3155", "80다3155~3160-1"),
             ("arbitrary_digit_annotation", "2018노723", "2018노723(아무거나999)"),
             (
                 "arbitrary_comma_annotation",
