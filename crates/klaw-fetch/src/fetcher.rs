@@ -249,7 +249,12 @@ fn unavailable_category(category_field: Option<&str>, reason: &str) -> String {
         if let Some(end) = rest.find(']') {
             let tag = rest[..end].trim();
             if !tag.is_empty() {
-                return tag.to_string();
+                // 구 기록의 [unavailable_drift] 태그는 serial_drift 범주와 같다.
+                return if tag == "unavailable_drift" {
+                    "serial_drift".to_string()
+                } else {
+                    tag.to_string()
+                };
             }
         }
     }
@@ -270,7 +275,11 @@ fn parse_unavailable_entries(path: &Path) -> Result<Vec<UnavailEntry>> {
             format!("{} line {} is not JSON", path.display(), idx + 1)
         })?;
         let Some(serial) = v.get("serial").and_then(|x| x.as_str()) else {
-            continue;
+            return Err(anyhow!(
+                "{} line {} has no serial",
+                path.display(),
+                idx + 1
+            ));
         };
         let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("");
         // 예전 기록에는 eff/route 가 없다. eff 가 없는 기록은 어느 시행일과도 맞추고(구 스냅샷 호환),
@@ -332,6 +341,11 @@ fn load_unavailable_status_items(path: &Path) -> Result<Vec<serde_json::Value>> 
 
 /// 같은 스냅샷 `out_dir/failed.jsonl` 과 `reuse_from/<target>/failed.jsonl` 에서
 /// `serial -> 과거 오류 목록` 을 읽는다 (#119). 깨진 JSONL 이면 오류로 멈춘다(fail-closed).
+///
+/// 이전 스냅샷에서 이미 결정적 unavailable 로 승격돼 `failed.jsonl` 이 지워진
+/// 항목은 `reuse_from/<target>/unavailable.jsonl` 의 사유에 남은 원 오류를
+/// 반복 증거로 되살린다. 그러지 않으면 새 스냅샷마다 분류까지 두 번의 실행이
+/// 필요한 진동이 생긴다. 원 오류 범주가 기록 범주와 맞을 때만 되살린다.
 fn load_prior_failures(
     out_dir: &Path,
     prev_target_dir: Option<&Path>,
@@ -364,6 +378,23 @@ fn load_prior_failures(
             map.entry(serial.to_string())
                 .or_default()
                 .push(error.to_string());
+        }
+    }
+    if let Some(d) = prev_target_dir {
+        for entry in parse_unavailable_entries(&d.join("unavailable.jsonl"))? {
+            let Some(original) = [
+                "deterministic upstream failure repeated from prior run: ",
+                "confirmed by in-run refetch: ",
+                "repeated from prior run: ",
+            ]
+            .iter()
+            .find_map(|marker| entry.reason.split_once(marker).map(|(_, rest)| rest))
+            else {
+                continue;
+            };
+            if failure_category(original) == Some(entry.category.as_str()) {
+                map.entry(entry.serial).or_default().push(original.to_string());
+            }
         }
     }
     Ok(map)
@@ -407,6 +438,8 @@ fn serial_drift_got(error: &str) -> Option<&str> {
 /// - `html`: `received HTML instead of API XML`·`received <html> root instead of API XML`
 /// - `ill_formed_xml`: `XML parse error: ...`·`unclosed XML tag`·`unexpected closing tag`
 /// - `serial_drift`: lsStmd 본문 serial 불일치 생성 문구, got 이 0 아닌 숫자
+/// - `prec_kind_mismatch`: prec 사건번호 동등성을 확정할 수 없는 불일치 생성 문구
+/// - `nts_identity_mismatch`: NTS 응답 신원 불일치 생성 문구
 /// - HTTP 429/502/503/504·네트워크 오류·인증·날짜/종류 불일치는 범주가 없어( `None` )
 ///   기존 failed 로 남는다.
 fn failure_category(error: &str) -> Option<&'static str> {
@@ -426,6 +459,15 @@ fn failure_category(error: &str) -> Option<&'static str> {
         Some("ill_formed_xml")
     } else if serial_drift_got(detail).is_some() {
         Some("serial_drift")
+    } else if detail.starts_with("body kind mismatch on <사건번호>: expected '")
+        && detail.contains("', got '")
+        && detail.ends_with('\'')
+    {
+        Some("prec_kind_mismatch")
+    } else if detail.starts_with("IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId ")
+        || detail.starts_with("nts identity mismatch: expected ntstDcmId ")
+    {
+        Some("nts_identity_mismatch")
     } else {
         None
     }
@@ -443,7 +485,23 @@ const DETERMINISTIC_UNAVAILABLE_MATRIX: &[(&str, &str)] = &[
     ("eflaw_history", "http_500"),
     ("ordin", "http_404"),
     ("lsStmd", "serial_drift"),
+    ("prec", "prec_kind_mismatch"),
+    ("prec", "nts_identity_mismatch"),
 ];
+
+/// NTS 신원 불일치 오류에서 기대/실제 `ntstDcmId` 를 뽑는다 (#14).
+/// 구 기록은 `got` 이 없을 수 있어 그 경우 `None` 이다.
+fn nts_identity_id<'a>(error: &'a str, marker: &str) -> Option<&'a str> {
+    let after = error.split(marker).nth(1)?;
+    let token = after
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .next()?;
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
 
 /// 이번 실행의 실패가 "같은 serial 이 과거에도 같은 범주로 실패"한 결정적 상류 결함이면
 /// (범주, unavailable 사유)를 돌려준다 (#119).
@@ -472,6 +530,21 @@ fn deterministic_unavailable_reason(
             failure_category(pe) == Some("serial_drift")
                 && serial_drift_got(last_attempt_error(pe)) == Some(got)
         })
+    } else if category == "prec_kind_mismatch" {
+        // 사건번호 불일치는 기대/실제 쌍이 완전히 같은 기록만 반복 증거다.
+        // 다른 불일치가 새로 생긴 경우를 과거 기록으로 굳히지 않는다.
+        prior.iter().any(|pe| pe == error)
+    } else if category == "nts_identity_mismatch" {
+        // 기대 신원이 같고, 실제 신원이 양쪽에 기록돼 있으면 그것도 같아야 한다.
+        // 구 기록(`got` 없음)은 기대 신원 일치만으로 반복 증거로 본다.
+        let expected = nts_identity_id(error, "expected ntstDcmId ");
+        let got = nts_identity_id(error, ", got ");
+        expected.is_some()
+            && prior.iter().any(|pe| {
+                failure_category(pe) == Some("nts_identity_mismatch")
+                    && nts_identity_id(pe, "expected ntstDcmId ") == expected
+                    && nts_identity_id(pe, ", got ").is_none_or(|pg| Some(pg) == got)
+            })
     } else {
         prior
             .iter()
@@ -2699,6 +2772,7 @@ pub async fn run_target(
             &body_dir,
             &unavail_file,
             &failed_vec,
+            &prior_failures,
             shutdown,
         )
         .await?
@@ -2870,6 +2944,7 @@ async fn run_nts_batch(
     body_dir: &Path,
     unavail_file: &Arc<Mutex<std::fs::File>>,
     failed_vec: &Arc<Mutex<Vec<FailRecord>>>,
+    prior_failures: &Arc<HashMap<String, Vec<String>>>,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<(usize, usize, bool)> {
     let nts_client = Arc::new(make_nts_client()?);
@@ -2908,6 +2983,7 @@ async fn run_nts_batch(
         let nts_unavail = nts_unavail.clone();
         let done_cnt = done_cnt.clone();
         let consec_fails = consec_fails.clone();
+        let prior_failures = prior_failures.clone();
 
         join_set.spawn(async move {
             let _permit = permit;
@@ -3030,6 +3106,43 @@ async fn run_nts_batch(
                         name: it.name.clone(),
                         reason,
                         category: String::new(),
+                        eff: it.eff.clone(),
+                        route: ROUTE_NTS,
+                    };
+                    let mut uf = unavail_file.lock().await;
+                    match write_unavail_record(&mut uf, &rec) {
+                        Ok(()) => {
+                            drop(uf);
+                            nts_unavail.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            drop(uf);
+                            failed_vec.lock().await.push(FailRecord {
+                                serial: it.serial.clone(),
+                                name: it.name.clone(),
+                                error: format!("unavailable 기록 실패: {e}"),
+                            });
+                        }
+                    }
+                }
+                Some(Err(err))
+                    if deterministic_unavailable_reason(spec, &it.serial, &err, &prior_failures)
+                        .is_some() =>
+                {
+                    // 반복 증거가 있는 결정적 결함(NTS 신원 불일치 등)은 failed 대신
+                    // unavailable 로 명시 기록해 완료를 막지 않는다 (#14). 본문은
+                    // 신원이 달라 저장하지 않는다.
+                    let (category, reason) =
+                        deterministic_unavailable_reason(spec, &it.serial, &err, &prior_failures)
+                            .unwrap();
+                    // 결정적 분류는 성공이 아니므로 연속 실패 스트릭을 리셋하지 않는다.
+                    // 상류 세션 회귀로 전건 신원 불일치가 나면 회로 차단이 늦어지기
+                    // 때문이다. 그렇다고 실패로 세지도 않는다(명시 unavailable 이다).
+                    let rec = UnavailRecord {
+                        serial: it.serial.clone(),
+                        name: it.name.clone(),
+                        reason,
+                        category: category.to_string(),
                         eff: it.eff.clone(),
                         route: ROUTE_NTS,
                     };
@@ -3283,6 +3396,13 @@ mod tests {
     }
 
     async fn spawn_mock_nts_server(fail_all: bool) -> (String, tokio::task::JoinHandle<()>) {
+        spawn_mock_nts_server_mode(fail_all, false).await
+    }
+
+    async fn spawn_mock_nts_server_mode(
+        fail_all: bool,
+        identity_mismatch: bool,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -3353,12 +3473,17 @@ mod tests {
                                 best
                             })
                             .unwrap_or_default();
+                        let response_id = if identity_mismatch {
+                            "990002".to_string()
+                        } else {
+                            echo_id
+                        };
                         let body = serde_json::json!({
                             "status": "SUCCESS",
                             "data": {
                                 "ASIQTB002PR01": {
                                     "dcmDVO": {
-                                        "ntstDcmId": echo_id,
+                                        "ntstDcmId": response_id,
                                         "ntstDcmTtl": "모의 국세 판례/해석 제목",
                                         "ntstDcmDscmCntn": "대법원-2025-두-1234",
                                         "ntstDcmRgtDt": "2025.05.10",
@@ -5125,6 +5250,161 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// NTS 신원 불일치가 과거에도 같았으면 run_nts_batch 가 failed 대신
+    /// route=nts 명시 unavailable 로 기록하고 본문은 쓰지 않는다 (#14).
+    /// 과거 증거가 없으면 failed/incomplete 로 남는다(음성 대조).
+    #[tokio::test]
+    async fn nts_identity_mismatch_with_prior_evidence_becomes_unavailable() {
+        let (base, srv) = spawn_mock_nts_server_mode(false, true).await;
+        let prec_list = r#"<?xml version="1.0" encoding="UTF-8"?><PrecSearch><totalCnt>1</totalCnt><prec><판례일련번호>1002</판례일련번호><사건명>B</사건명><사건번호>2</사건번호><선고일자>20250102</선고일자><데이터출처명>국세법령정보시스템</데이터출처명><사건종류명>일반행정</사건종류명><사건종류코드>400107</사건종류코드></prec></PrecSearch>"#;
+        let prior_error =
+            "IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId 990001, got 990002";
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(20.0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        // 양성: 같은 신원 불일치 반복 증거가 있으면 unavailable 로 분류돼 done.
+        let tmp = std::env::temp_dir().join(format!("klaw_nts_ident_unavail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("prec/list")).unwrap();
+        std::fs::write(snap.join("prec/list/page_00001.xml"), prec_list).unwrap();
+        std::fs::write(
+            snap.join("prec/failed.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"serial": "1002", "name": "B", "error": prior_error})
+            ),
+        )
+        .unwrap();
+        let mut cfg = fetch_cfg("http://127.0.0.1:1/unused".into(), snap.clone());
+        cfg.include_nts = true;
+        cfg.nts_endpoints = NtsEndpointConfig {
+            action_url: format!("{base}/action.do"),
+            law_prec_url: format!("{base}/precInfoP.do"),
+        };
+        let status = Arc::new(StatusStore::new(&snap));
+        run_target(&client, &limiter, &status, &cfg, find_target("prec").unwrap(), &shutdown)
+            .await
+            .unwrap();
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap.join("status.json")).unwrap())
+                .unwrap();
+        assert_eq!(st["prec"]["phase"], "done", "{}", st["prec"]);
+        assert_eq!(st["prec"]["unavailable"], 1, "{}", st["prec"]);
+        assert_eq!(st["prec"]["failed"], 0, "{}", st["prec"]);
+        assert_eq!(
+            st["prec"]["unavailable_items"][0]["category"], "nts_identity_mismatch",
+            "{}", st["prec"]
+        );
+        assert!(!snap.join("prec/body/1002.xml").exists(), "신원 다른 본문 저장 금지");
+        let unavail = std::fs::read_to_string(snap.join("prec/unavailable.jsonl")).unwrap();
+        let rec: serde_json::Value =
+            serde_json::from_str(unavail.lines().next().unwrap()).unwrap();
+        assert_eq!(rec["route"], "nts");
+        assert_eq!(rec["category"], "nts_identity_mismatch");
+
+        // 음성: 과거 증거가 없으면 같은 불일치도 failed/incomplete 로 남는다.
+        let tmp2 = std::env::temp_dir().join(format!("klaw_nts_ident_failed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp2);
+        let snap2 = tmp2.join("snap");
+        std::fs::create_dir_all(snap2.join("prec/list")).unwrap();
+        std::fs::write(snap2.join("prec/list/page_00001.xml"), prec_list).unwrap();
+        let mut cfg2 = fetch_cfg("http://127.0.0.1:1/unused".into(), snap2.clone());
+        cfg2.include_nts = true;
+        cfg2.nts_endpoints = NtsEndpointConfig {
+            action_url: format!("{base}/action.do"),
+            law_prec_url: format!("{base}/precInfoP.do"),
+        };
+        let status2 = Arc::new(StatusStore::new(&snap2));
+        let err = run_target(
+            &client,
+            &limiter,
+            &status2,
+            &cfg2,
+            find_target("prec").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("incomplete"), "{err}");
+        let st2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap2.join("status.json")).unwrap())
+                .unwrap();
+        assert_eq!(st2["prec"]["phase"], "incomplete", "{}", st2["prec"]);
+        assert_eq!(st2["prec"]["failed"], 1, "{}", st2["prec"]);
+        assert!(!snap2.join("prec/body/1002.xml").exists());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&tmp2);
+    }
+
+    /// 결정적 unavailable 분류가 연속 실패 스트릭을 리셋하지 않는다 (#14).
+    /// 실패-결정적-실패 순서에서 회로 차단(max=2)이 걸려 네 번째 항목은
+    /// 처리되지 않아야 한다. 리셋하면 네 번째까지 실패로 기록된다.
+    #[tokio::test]
+    async fn nts_deterministic_unavailable_does_not_reset_consecutive_fails() {
+        let (base, srv) = spawn_mock_nts_server_mode(false, true).await;
+        let tmp = std::env::temp_dir().join(format!("klaw_nts_consec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("prec/list")).unwrap();
+        let mut prec_list = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><PrecSearch><totalCnt>4</totalCnt>"#,
+        );
+        for serial in [1001, 1002, 1003, 1004] {
+            prec_list.push_str(&format!(
+                "<prec><판례일련번호>{serial}</판례일련번호><사건명>B{serial}</사건명><사건번호>{serial}</사건번호><선고일자>20250102</선고일자><데이터출처명>국세법령정보시스템</데이터출처명><사건종류명>일반행정</사건종류명><사건종류코드>400107</사건종류코드></prec>"
+            ));
+        }
+        prec_list.push_str("</PrecSearch>");
+        std::fs::write(snap.join("prec/list/page_00001.xml"), prec_list).unwrap();
+        // 1002 만 과거 증거가 있어 결정적 unavailable 이 된다.
+        std::fs::write(
+            snap.join("prec/failed.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"serial": "1002", "name": "B1002", "error": "IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId 990001, got 990002"})
+            ),
+        )
+        .unwrap();
+        let mut cfg = fetch_cfg("http://127.0.0.1:1/unused".into(), snap.clone());
+        cfg.include_nts = true;
+        cfg.nts_workers = 1;
+        cfg.nts_max_consecutive_fails = 2;
+        cfg.nts_endpoints = NtsEndpointConfig {
+            action_url: format!("{base}/action.do"),
+            law_prec_url: format!("{base}/precInfoP.do"),
+        };
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(20.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let err = run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("prec").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("incomplete"), "{err}");
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap.join("status.json")).unwrap())
+                .unwrap();
+        assert_eq!(st["prec"]["unavailable"], 1, "{}", st["prec"]);
+        assert_eq!(
+            st["prec"]["failed"], 2,
+            "스트릭이 유지돼 1004 처리 전에 차단돼야 한다: {}",
+            st["prec"]
+        );
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[tokio::test]
     async fn unavailable_records_are_scoped_by_route_and_eff() {
         let (base, srv) = spawn_mock_nts_server(false).await;
@@ -5726,6 +6006,82 @@ mod tests {
         assert_eq!(failure_category("unexpected closing tag"), Some("ill_formed_xml"));
     }
 
+    /// prec 잔여 분류 (#14): 동등성을 확정할 수 없는 사건번호 불일치 2건과
+    /// NTS 신원 불일치 11건은 같은 실패가 반복될 때만 명시 unavailable 이 된다.
+    #[test]
+    fn prec_kind_and_nts_identity_mismatch_need_exact_repeat_evidence() {
+        let prec = find_target("prec").unwrap();
+        let kind_err = "body kind mismatch on <사건번호>: expected '92누1', got '92누3120'";
+        let (cat, reason) =
+            deterministic_unavailable_reason(prec, "203105", kind_err, &prior_one("203105", kind_err))
+                .unwrap();
+        assert_eq!(cat, "prec_kind_mismatch");
+        assert!(reason.starts_with("[prec_kind_mismatch]"), "{reason}");
+        // 과거 증거 없음·다른 불일치 쌍·다른 타깃은 분류하지 않는다.
+        assert!(
+            deterministic_unavailable_reason(prec, "203105", kind_err, &HashMap::new()).is_none()
+        );
+        let other_kind = "body kind mismatch on <사건번호>: expected '대법원', got '2008다72318'";
+        assert!(deterministic_unavailable_reason(
+            prec,
+            "203105",
+            kind_err,
+            &prior_one("203105", other_kind)
+        )
+        .is_none());
+        let detc = find_target("detc").unwrap();
+        assert!(deterministic_unavailable_reason(
+            detc,
+            "203105",
+            kind_err,
+            &prior_one("203105", kind_err)
+        )
+        .is_none());
+
+        let nts_err =
+            "IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId 200000000000024151, got missing";
+        let (cat, reason) =
+            deterministic_unavailable_reason(prec, "625429", nts_err, &prior_one("625429", nts_err))
+                .unwrap();
+        assert_eq!(cat, "nts_identity_mismatch");
+        assert!(reason.starts_with("[nts_identity_mismatch]"), "{reason}");
+        // 구 기록(got 없음)은 기대 신원 일치만으로 반복 증거가 된다.
+        let legacy = "IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId 200000000000024151";
+        assert!(
+            deterministic_unavailable_reason(prec, "625429", nts_err, &prior_one("625429", legacy))
+                .is_some()
+        );
+        // 실제 신원이 바뀌거나 기대 신원이 다르면 분류하지 않는다.
+        let other_got =
+            "IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId 200000000000024151, got 123";
+        assert!(deterministic_unavailable_reason(
+            prec,
+            "625429",
+            nts_err,
+            &prior_one("625429", other_got)
+        )
+        .is_none());
+        let other_expected =
+            "IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId 999, got missing";
+        assert!(deterministic_unavailable_reason(
+            prec,
+            "625429",
+            nts_err,
+            &prior_one("625429", other_expected)
+        )
+        .is_none());
+        assert!(
+            deterministic_unavailable_reason(prec, "625429", nts_err, &HashMap::new()).is_none()
+        );
+        // 음성: 상류 텍스트에 생성 문구가 섞여도 범주로 분류하지 않는다 (#122 앵커).
+        for spoof in [
+            "API error message errMsg=body kind mismatch on <사건번호>: expected '92누1', got '92누3120'",
+            "API error message errMsg=nts identity mismatch: expected ntstDcmId 1, got missing",
+        ] {
+            assert!(failure_category(spoof).is_none(), "부분문자열 오분류 금지: {spoof}");
+        }
+    }
+
     /// #122 (validNB 1): `failure_category` 는 상류 ApiError 메시지 본문의 임의 텍스트를
     /// 부분문자열로 훑지 않고, 이 코드가 생성한 정확한 문구·접두사에만 맞춘다 (INV-10).
     #[test]
@@ -5887,13 +6243,54 @@ mod tests {
             "{\"serial\":\"2204403\",\"name\":\"a\",\"error\":\"HTTP 404\"}\n{\"serial\":\"2200181\",\"name\":\"b\",\"error\":\"HTTP 500\"}\n",
         )
         .unwrap();
+        // 이전 스냅샷에서 결정적 unavailable 로 승격된 항목은 사유의 원 오류가
+        // 반복 증거로 되살아난다. 명시 unavailable·범주 불일치는 되살리지 않는다.
+        std::fs::write(
+            prev.join("unavailable.jsonl"),
+            concat!(
+                "{\"serial\":\"203105\",\"name\":\"a\",\"category\":\"prec_kind_mismatch\",\"reason\":\"[prec_kind_mismatch] deterministic upstream failure repeated from prior run: body kind mismatch on <사건번호>: expected '92누1', got '92누3120'\"}\n",
+                "{\"serial\":\"625429\",\"name\":\"b\",\"category\":\"nts_identity_mismatch\",\"reason\":\"[nts_identity_mismatch] deterministic upstream failure repeated from prior run: IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId 24151, got missing\"}\n",
+                "{\"serial\":\"1\",\"name\":\"c\",\"reason\":\"empty NTS content\"}\n",
+                "{\"serial\":\"2\",\"name\":\"d\",\"category\":\"http_500\",\"reason\":\"[http_500] deterministic upstream failure repeated from prior run: HTTP 404 Not Found\"}\n",
+                "{\"serial\":\"290519\",\"name\":\"e\",\"reason\":\"[unavailable_drift] catalog serial 290519 but body serial 293987 confirmed by in-run refetch: body serial mismatch on <법령일련번호>: expected '290519', got '293987'\"}\n",
+            ),
+        )
+        .unwrap();
         let map = load_prior_failures(&out, Some(&prev)).unwrap();
         assert_eq!(map.get("2204403").map(Vec::len), Some(2));
         assert_eq!(map.get("2200181").map(Vec::len), Some(1));
+        assert_eq!(
+            map.get("203105").map(|v| v[0].as_str()),
+            Some("body kind mismatch on <사건번호>: expected '92누1', got '92누3120'")
+        );
+        assert_eq!(
+            map.get("625429").map(|v| v[0].as_str()),
+            Some("IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId 24151, got missing")
+        );
+        assert_eq!(
+            map.get("290519").map(|v| v[0].as_str()),
+            Some("body serial mismatch on <법령일련번호>: expected '290519', got '293987'"),
+            "구 [unavailable_drift] 기록도 되살린다"
+        );
+        assert!(map.get("1").is_none(), "명시 unavailable 은 증거가 아니다");
+        assert!(map.get("2").is_none(), "범주가 어긋난 사유는 되살리지 않는다");
+        // 되살린 증거로 새 스냅샷 첫 실행에서 바로 분류된다(두 번 실행 진동 없음).
+        let prec = find_target("prec").unwrap();
+        assert!(deterministic_unavailable_reason(
+            prec,
+            "203105",
+            "body kind mismatch on <사건번호>: expected '92누1', got '92누3120'",
+            &map,
+        )
+        .is_some());
         assert!(load_prior_failures(&out, None).unwrap().get("2200181").is_none());
         // 깨진 JSONL 은 조용히 버리지 않는다.
         std::fs::write(out.join("failed.jsonl"), "not json\n").unwrap();
         assert!(load_prior_failures(&out, Some(&prev)).is_err());
+        // serial 없는 unavailable 기록도 조용히 건너뛰지 않는다.
+        let bad_unavail = tmp.join("bad_unavailable.jsonl");
+        std::fs::write(&bad_unavail, "{\"name\":\"x\",\"reason\":\"old\"}\n").unwrap();
+        assert!(parse_unavailable_entries(&bad_unavail).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

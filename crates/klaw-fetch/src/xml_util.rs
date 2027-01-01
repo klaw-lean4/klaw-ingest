@@ -847,33 +847,257 @@ fn ordin_kind_code_allowed(
     kind_vals.iter().all(|v| norm_ws_stripped(v) == got_kind)
 }
 
-/// `prec` 카탈로그의 사건번호는 대표 사건번호 하나이고 본문 `<사건번호>` 는
-/// 병합·반소·참가 사건까지 쉼표로 나열한 목록일 수 있다 (#14, 2026-12-31
-/// 스냅샷 수집 실패 4,318건 중 4,275건이 이 불일치였다). 실측 분해:
+/// `prec` 카탈로그 사건번호와 본문 `<사건번호>` 의 표기 동등성 (#14).
 ///
-/// - 3,486건: 첫 토큰이 카탈로그 사건번호와 정확히 같고 뒤에 병합 사건이
-///   붙는다. 뒤 토큰은 전체 사건번호(`2026전도71`)이거나 연도·사건종류를
-///   생략한 번호만(`218245`)이거나 `(병합)`·`(반소)` 등 괄호 주석이 붙는다.
-/// - 561건: 첫 토큰에 `(본소)`·`(분리)` 같은 괄호 주석만 붙어 있다.
-/// - 179건: 첫 토큰 앞에 `(창원)` 같은 지원(支院) 괄호 접두사가 붙어 있다.
+/// 2026-12-31 스냅샷 재수집에서 남은 kind mismatch 48건을 분류하면:
+/// 카탈로그가 병합 목록이고 본문이 대표번호인 경우 12건, 본문이 카탈로그
+/// 번호에 분리·병합·범위 확장이 붙은 경우 27건, 카탈로그 `>` 접두 오염
+/// 1건, 그 밖의 표기 변형(대괄호 분리 목록·`의N`·연도 2/4자리·중해심
+/// 표기·`내지` 범위) 6건, 동등성을 확정할 수 없는 경우 2건(카탈로그가
+/// 법원명 `대법원`, `92누1` vs `92누3120`)이다. 아래 동등성은 앞의
+/// 46건만 허용하고 마지막 2건은 거부한다(거부된 건은 fetcher 의 반복
+/// 증거 규칙으로 명시 unavailable 이 된다).
 ///
-/// 위 4,226건 중 끝 쉼표로 빈 토큰이 생기는 1건을 빼면, 첫 토큰에서 괄호
-/// 접두사·주석을 떼면 카탈로그 사건번호와 정확히 일치한다(허용 4,225건).
-/// 나머지 50건(끝 쉼표 1건 포함)은
-/// 카탈로그 자체가 목록이거나(`2021두51973,2021두51980(병합),…` vs 본문
-/// 대표번호 하나), 분리번호(`2018노723-1(분리)`)·범위 표기(`80다3155~3160`)·
-/// 카탈로그 오염(`대법원`, `>2019두58896`)처럼 의미가 확정되지 않아 허용하지
-/// 않는다(fail-closed). 허용 범위를 최소로 좁힌다:
+/// 허용 근거는 표기 동등성만이 아니다. 호출자
+/// ([`prec_case_number_list_allowed`])가 본문 serial 태그의 명시 일치를
+/// 함께 요구하므로, 다른 판례 본문은 serial 불일치로 거부된다. 카탈로그
+/// 원문(병합 목록 포함)은 catalog.jsonl 에 그대로 남고 본문 XML 도
+/// 원문 그대로 보존되므로, 대표번호 본문을 받아도 병합 사건 정보가
+/// 침묵 누락되지 않는다.
+fn prec_case_number_equivalent(want: &str, got: &str) -> bool {
+    if want.is_empty() || got.is_empty() {
+        return false;
+    }
+    // 카탈로그 `>` 접두 오염: 나머지가 사건번호 형태일 때만.
+    if let Some(rest) = want.strip_prefix('>') {
+        return rest == got
+            && is_case_number_like(got)
+            && got.chars().any(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c));
+    }
+    // 중해심 표기: `2008중해심26` vs `중해심제2008-26호`.
+    if let Some((year, num)) = parse_junghaesim(want) {
+        return got == format!("중해심제{year}-{num}호");
+    }
+    // 연도 2자리/4자리 표기: `1963도256-1` vs `63도256-1`, `62민공45` vs `1962민공45`.
+    if prec_year_variant(want, got) {
+        return true;
+    }
+    // 분리번호 `의N` 표기: `73나555-1` vs `73나555의1`.
+    if let Some((base, digits)) = want.rsplit_once('-') {
+        if !base.is_empty()
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && got == format!("{base}의{digits}")
+        {
+            return true;
+        }
+    }
+    // 대괄호 분리 목록: `[2009고합109,117(병합),...](분리)` 의 첫 토큰이 대표번호.
+    if let Some(inner) = got
+        .strip_prefix('[')
+        .and_then(|g| g.strip_suffix("](분리)"))
+    {
+        if !is_case_number_like(want)
+            || !want.chars().any(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c))
+        {
+            return false;
+        }
+        let mut tokens = inner.split(',');
+        return tokens.next() == Some(want)
+            && tokens.all(|tok| is_case_number_like(strip_case_number_annotations(tok)));
+    }
+    // 카탈로그가 병합 목록이고 본문이 대표번호 하나인 경우.
+    if want.contains(',') && !got.contains([',', '(', ')']) {
+        let mut tokens = want.split(',').map(str::trim);
+        return tokens.next() == Some(got)
+            && tokens.all(|t| is_case_number_like(strip_case_number_annotations(t)));
+    }
+    // 본문이 카탈로그 번호에 분리·병합·범위 확장이 붙은 경우.
+    if !want.contains([',', '(', ')']) {
+        if let Some(suffix) = got.strip_prefix(want) {
+            if prec_expansion_suffix_ok(suffix) {
+                return true;
+            }
+        }
+    }
+    // 기존 규칙: 본문 병합 목록의 첫 토큰(대표번호)이 카탈로그와 일치.
+    if !want.contains(['(', ')']) {
+        let mut tokens = got.split(',');
+        if let Some(first) = tokens.next() {
+            return strip_case_number_annotations(first) == want
+                && tokens.all(|tok| prec_expansion_token_ok(tok, false));
+        }
+    }
+    false
+}
+
+/// 사건번호 토큰 형태인지: 숫자로 시작·종료하고 숫자·한글 음절만으로 이뤄진다.
+/// `대법원` 같은 법원명이나 빈 토큰은 사건번호가 아니다.
+fn is_case_number_like(token: &str) -> bool {
+    let mut chars = token.chars();
+    match (chars.next(), token.chars().last()) {
+        (Some(first), Some(last)) if first.is_ascii_digit() && last.is_ascii_digit() => {}
+        _ => return false,
+    }
+    token
+        .chars()
+        .all(|c| c.is_ascii_digit() || ('\u{ac00}'..='\u{d7a3}').contains(&c))
+}
+
+/// `2008중해심26` 형태를 (연도, 번호)로 나눈다.
+fn parse_junghaesim(want: &str) -> Option<(&str, &str)> {
+    let (year, num) = want.split_once("중해심")?;
+    if year.len() == 4
+        && year.bytes().all(|b| b.is_ascii_digit())
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some((year, num))
+    } else {
+        None
+    }
+}
+
+/// 한쪽은 4자리 연도(19xx/20xx), 다른 쪽은 같은 끝 2자리 연도이고
+/// 나머지가 완전히 같은 경우만 연도 표기 변형으로 본다.
+fn prec_year_variant(want: &str, got: &str) -> bool {
+    fn split_year(v: &str) -> Option<(usize, &str, &str)> {
+        let digits = v.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 || digits == v.len() {
+            return None;
+        }
+        Some((digits, &v[..digits], &v[digits..]))
+    }
+    let (Some((wd, wy, wr)), Some((gd, gy, gr))) = (split_year(want), split_year(got)) else {
+        return false;
+    };
+    if wr != gr || wr.is_empty() {
+        return false;
+    }
+    let (long, short) = if wd == 4 && gd == 2 {
+        (wy, gy)
+    } else if gd == 4 && wd == 2 {
+        (gy, wy)
+    } else {
+        return false;
+    };
+    (long.starts_with("19") || long.starts_with("20")) && &long[2..] == short
+}
+
+/// 본문 사건번호가 카탈로그 번호 뒤에 붙인 확장 접미사가 분리·병합·범위
+/// 표기인지 판정한다. 숫자만 이어 붙은 경우(`92누1` -> `92누3120`)는
+/// 다른 사건번호이므로 거부한다.
+fn prec_expansion_suffix_ok(suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return false;
+    }
+    let starts_ok = suffix.starts_with("(분리)")
+        || suffix.starts_with(',')
+        || suffix
+            .strip_prefix(['-', '~', '∼'])
+            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+        || suffix
+            .strip_prefix('의')
+            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+        || suffix
+            .strip_prefix("내지")
+            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+    if !starts_ok {
+        return false;
+    }
+    // 확장 표기에 쓰이는 문자만 허용한다. 뒤 토큰은 병합 사건번호 전체형
+    // (`2013고단306(병합)`)일 수 있어 한글 음절은 허용하되, 영문·공백·
+    // 그 밖의 기호가 섞이면 오염으로 거부한다.
+    if !suffix.chars().all(|c| {
+        c.is_ascii_digit()
+            || matches!(c, ',' | '-' | '~' | '∼' | '(' | ')')
+            || ('\u{ac00}'..='\u{d7a3}').contains(&c)
+    }) {
+        return false;
+    }
+    // 괄호는 순서까지 맞아야 한다. `)분리(` 같은 역순은 오염이다.
+    // 토큰 문법도 같은 입력을 거부하지만, 계층 방어로 유지한다.
+    let mut depth = 0i32;
+    for c in suffix.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return false;
+    }
+    // 빈 토큰은 목록 손상이다. 끝 쉼표 하나만 표기 흔적으로 허용한다
+    // (실측 `83고합1053,1166,1208,84고합42,`).
+    let mut tokens: Vec<&str> = suffix
+        .strip_prefix(',')
+        .unwrap_or(suffix)
+        .split(',')
+        .collect();
+    if tokens.last() == Some(&"") {
+        tokens.pop();
+    }
+    !tokens.is_empty()
+        && tokens.iter().enumerate().all(|(idx, tok)| {
+            prec_expansion_token_ok(tok, idx == 0 && !suffix.starts_with(','))
+        })
+}
+
+/// 확장 접미사의 쉼표 토큰 하나가 분리·병합·범위 표기인지 판정한다.
+/// 괄호 주석 뒤에 구분자 없이 한글·숫자가 이어 붙은 토큰
+/// (`-1(분리)대법원`, `~3160대법원`)은 표기가 아니라 오염이다.
+fn prec_expansion_token_ok(token: &str, allow_standalone_annotation: bool) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    // 주석만으로 된 토큰은 (분리)/(병합) 정확 표기만 허용한다.
+    if token.starts_with('(') {
+        if matches!(token, "(분리)" | "(병합)") {
+            return allow_standalone_annotation;
+        }
+        // (분리)번호/(병합)번호 접두 형태는 표기가 아니다.
+        if token.starts_with("(분리)") || token.starts_with("(병합)") {
+            return false;
+        }
+        // (창원)2020나14713(반소) 같은 지역 접두사+사건번호+주석 형태만 허용한다.
+        let stripped = strip_case_number_annotations(token);
+        return stripped != token && is_case_number_like(stripped);
+    }
+    // 끝 괄호 주석을 떼되, 주석 뒤에 다른 문자가 붙으면 거부한다.
+    let core = if token.ends_with(')') {
+        let Some(open) = token.rfind('(') else {
+            return false;
+        };
+        if open + 1 >= token.len() - 1
+            || !valid_case_annotation(&token[open + 1..token.len() - 1])
+        {
+            return false;
+        }
+        &token[..open]
+    } else if token.contains(['(', ')']) {
+        return false;
+    } else {
+        token
+    };
+    let rest = core
+        .strip_prefix("내지")
+        .or_else(|| core.strip_prefix(['-', '~', '∼', '의']))
+        .unwrap_or(core);
+    !rest.is_empty()
+        && (rest.bytes().all(|b| b.is_ascii_digit()) || is_case_number_like(rest))
+}
+
+/// `prec` 사건번호 표기 동등성([`prec_case_number_equivalent`])을
+/// serial 신원 명시 일치와 함께만 허용한다 (#14).
 ///
 /// - 타깃은 `prec` 뿐이다. `detc`·`decc` 의 사건번호는 실측 전까지 정확
 ///   일치를 유지한다.
-/// - 카탈로그 사건번호 자체가 단일 토큰이어야 한다(쉼표·괄호 없음 — 괄호는
-///   아래 가드가, 쉼표는 첫 토큰 완전 일치가 거부한다). 목록 카탈로그를
-///   대표번호 본문으로 통과시키면 병합 사건이 침묵 누락된다.
-/// - 본문 목록의 첫 토큰에서 괄호 접두사 하나와 괄호 주석을 떼면 카탈로그
-///   사건번호와 정확히 같아야 한다. 순서가 바뀌어 대표번호가 뒤에 있거나
-///   목록에 없으면 거부한다. 뒤 토큰은 본문 원문 그대로 보존되므로 형태를
-///   강제하지 않되, 빈 토큰(연속·끝 쉼표)은 목록 손상으로 보고 거부한다.
 /// - 버전 신원은 serial 이 근거다. 본문에 `<판례정보일련번호>` 또는
 ///   `<판례일련번호>` 가 실제로 존재해 전부 카탈로그와 일치할 때만 허용한다.
 ///   다른 판례 본문은 serial 불일치로 이미 거부되며, 태그가 없어 대조를
@@ -887,23 +1111,7 @@ fn prec_case_number_list_allowed(
     want_kind: &str,
     got_kind: &str,
 ) -> bool {
-    if spec.dir_name != "prec" {
-        return false;
-    }
-    // 카탈로그가 괄호 주석 형태면 대표번호 하나로 확정할 수 없다. 쉼표는 여기서
-    // 따로 막지 않는다: 첫 토큰은 `split(',')` 결과라 쉼표를 포함할 수 없으므로,
-    // 쉼표가 든 카탈로그는 아래 첫 토큰 완전 일치에서 항상 거부된다(등가).
-    if want_kind.contains(['(', ')']) {
-        return false;
-    }
-    let mut tokens = got_kind.split(',');
-    let Some(first) = tokens.next() else {
-        return false;
-    };
-    if tokens.any(|t| t.is_empty()) {
-        return false;
-    }
-    if strip_case_number_annotations(first) != want_kind {
+    if spec.dir_name != "prec" || !prec_case_number_equivalent(want_kind, got_kind) {
         return false;
     }
     let mut saw_serial = false;
@@ -918,6 +1126,8 @@ fn prec_case_number_list_allowed(
             }
         }
     }
+    // 본문 신원 태그 검사가 앞단에서 이미 거부하지만, 직접 호출 경로를
+    // 막는 계층 방어로 유지한다.
     if !saw_serial {
         return false;
     }
@@ -933,21 +1143,40 @@ fn prec_case_number_list_allowed(
 /// 주석(`2025나55476(본소)`, `2011고합165-1(분리)`)을 떼어 대표 사건번호만
 /// 남긴다. 괄호가 짝이 맞지 않거나 안이 비면 원문을 그대로 돌려줘 정확
 /// 일치에 실패하게 한다(fail-closed).
+/// 괄호 주석 내용이 실측된 표기인지 판정한다.
+fn valid_case_annotation(inner: &str) -> bool {
+    matches!(inner, "분리" | "병합" | "각병합" | "본소" | "반소")
+}
+
 fn strip_case_number_annotations(token: &str) -> &str {
     let mut s = token;
     if let Some(rest) = s.strip_prefix('(') {
         if let Some(end) = rest.find(')') {
-            if end > 0 {
-                s = &rest[end + 1..];
+            // 접두사는 (창원) 같은 지역명 형태(한글 2~3음절)만 허용한다.
+            // 분리/병합/본소/반소로 시작하는 접두는 표기가 아니므로 거부한다.
+            let prefix = &rest[..end];
+            let prefix_ok = (2..=3).contains(&prefix.chars().count())
+                && prefix
+                    .chars()
+                    .all(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c))
+                && !["분리", "병합", "각병합", "본소", "반소"]
+                    .iter()
+                    .any(|bad| prefix.starts_with(bad));
+            if !prefix_ok {
+                return token;
             }
+            s = &rest[end + 1..];
         }
     }
-    while s.ends_with(')') {
-        let Some(open) = s.rfind('(') else { break };
-        if open + 1 == s.len() - 1 {
-            break;
+    // 뒤쪽 주석은 하나만 떼어낸다. (분리)(병합)처럼 겹친 주석은 표기가 아니다.
+    if s.ends_with(')') {
+        if let Some(open) = s.rfind('(') {
+            if open + 1 < s.len() - 1 && valid_case_annotation(&s[open + 1..s.len() - 1]) {
+                s = &s[..open];
+            } else {
+                return token;
+            }
         }
-        s = &s[..open];
     }
     s
 }
@@ -3219,6 +3448,7 @@ mod tests {
             ),
             // 단일 토큰 주석
             ("single_bunri", "2024노6885", "2024노6885(분리)"),
+            ("gakbyeonghap", "2018노723", "2018노723(각병합)"),
             // 지원 괄호 접두사
             ("branch_prefix", "2025르10202", "(인천)2025르10202"),
             (
@@ -3226,6 +3456,41 @@ mod tests {
                 "2020나14690",
                 "(창원)2020나14690(본소),(창원)2020나14713(반소)",
             ),
+            // 카탈로그가 병합 목록, 본문이 대표번호 (2026-12-31 잔여 12건 형태).
+            // 카탈로그 목록 원문은 catalog.jsonl 에 남으므로 침묵 누락이 아니다.
+            (
+                "catalog_list",
+                "2021두51973,2021두51980(병합)",
+                "2021두51973",
+            ),
+            ("catalog_comma_only", "2021두51973,2021두51980", "2021두51973"),
+            (
+                "catalog_list_bare_merged",
+                "2019구합77422,77439(병합),77484(병합)",
+                "2019구합77422",
+            ),
+            // 본문이 분리·병합·범위 확장 (잔여 27건 형태).
+            ("bunri_number", "2018노723", "2018노723-1(분리)"),
+            (
+                "bunri_merged",
+                "2012고단372",
+                "2012고단372-1(분리),2013고단306(병합)",
+            ),
+            ("range", "80다3155", "80다3155~3160"),
+            ("range_dash", "83브192", "83브192-197"),
+            ("range_naeji", "4285민상169", "4285민상169내지177"),
+            ("trailing_comma", "83고합1053", "83고합1053,1166,1208,84고합42,"),
+            // 카탈로그 오염·표기 변형 (잔여 7건 형태).
+            ("catalog_gt", ">2019두58896", "2019두58896"),
+            (
+                "bracket_bunri_list",
+                "2009고합109",
+                "[2009고합109,117(병합),140(병합)](분리)",
+            ),
+            ("ui_bunri", "73나555-1", "73나555의1"),
+            ("year_4_to_2", "1963도256-1", "63도256-1"),
+            ("year_2_to_4", "62민공45", "1962민공45"),
+            ("junghaesim", "2008중해심26", "중해심제2008-26호"),
             // 정확 일치 대조군
             ("exact", "2026도1", "2026도1"),
         ] {
@@ -3255,34 +3520,55 @@ mod tests {
                 "2025다111111",
                 "2025다218244,218245",
             ),
-            // 카탈로그 자체가 목록이면 대표번호 본문으로 통과시키지 않는다
-            // (병합 사건 침묵 누락 방지).
-            (
-                "catalog_list",
-                "2021두51973,2021두51980(병합)",
-                "2021두51973",
-            ),
-            // 괄호 없이 쉼표만 있는 카탈로그 목록도 거부한다. 괄호 가드가 아니라
-            // 첫 토큰 완전 일치가 거부하는 경로를 고정한다.
-            (
-                "catalog_comma_only",
-                "2021두51973,2021두51980",
-                "2021두51973",
-            ),
             // 카탈로그 사건번호 자체에 괄호가 있으면 대표번호 하나로 확정할
             // 수 없어 거부한다(목록 표기를 단일 번호로 오인 방지).
             ("catalog_paren", "2025다(가)1", "2025다(가)1,2025다2"),
-            // 닫는 괄호만 있는 카탈로그도 같은 가드가 거부해야 한다
-            // (여는 괄호만 검사하면 이 형태가 통과한다).
+            // 닫는 괄호만 있는 카탈로그도 같은 가드가 거부해야 한다.
             ("catalog_close_paren", "2025다가1)", "2025다가1),2025다2"),
-            // 분리번호·범위 표기는 의미가 확정되지 않아 거부한다.
-            ("bunri_number", "2018노723", "2018노723-1(분리)"),
-            ("range", "80다3155", "80다3155~3160"),
-            // 빈 토큰(끝 쉼표)은 목록 손상으로 거부한다.
-            ("trailing_comma", "83고합1053", "83고합1053,1166,"),
-            // 카탈로그 오염은 거부한다.
+            // 동등성을 확정할 수 없는 잔여 2건 형태는 거부한다. fetcher 의
+            // 반복 증거 규칙이 명시 unavailable 로 기록한다.
             ("catalog_garbage", "대법원", "2008다72318"),
-            ("catalog_gt", ">2019두58896", "2019두58896"),
+            ("different_number", "92누1", "92누3120"),
+            // 숫자만 이어 붙은 확장은 다른 사건번호다.
+            ("digit_extension", "2013고합447", "2013고합4470"),
+            // 빈 토큰이 중간에 있으면 목록 손상이다(끝 쉼표 하나만 허용).
+            ("empty_middle_token", "2025다1", "2025다1,,2025다2"),
+            // 카탈로그 목록 뒤 토큰이 사건번호 형태가 아니면 거부한다.
+            ("catalog_list_garbage", "2021두51973,대법원", "2021두51973"),
+            // 연도 변형은 끝 2자리가 같아야 한다.
+            ("year_mismatch", "1963도256-1", "64도256-1"),
+            // 의N 변형은 분리 번호가 같아야 한다.
+            ("ui_mismatch", "73나555-1", "73나555의2"),
+            // 괄호 역순·(분리) 뒤 무구분자 한글·순수숫자 > 오염·법원명 대괄호 목록은 거부한다.
+            ("inverted_paren", "2018노723", "2018노723-1)분리("),
+            ("bunri_trailing_hangul", "2018노723", "2018노723(분리)대법원"),
+            ("gt_pure_digits", ">12345", "12345"),
+            ("bracket_court_name", "대법원", "[대법원,117](분리)"),
+            ("bunri_trailing_after_number", "2018노723", "2018노723-1(분리)대법원"),
+            ("merged_trailing_hangul", "2018노723", "2018노723,2018노724(병합)대법원"),
+            ("range_trailing_hangul", "80다3155", "80다3155~3160대법원"),
+            ("bracket_pure_digit_want", "12345", "[12345,117](분리)"),
+            ("standalone_annotation_in_list", "2018노723", "2018노723,(병합)"),
+            ("annotation_prefix_number", "2018노723", "2018노723,(분리)2018노724"),
+            ("double_annotation", "2018노723", "2018노723(분리)(병합)"),
+            ("bunri_prefix_first", "2018노723", "(분리)2018노723"),
+            ("byeonghap_prefix_first", "2018노723", "(병합)2018노723"),
+            ("arbitrary_prefix_first", "2018노723", "(아무거나)2018노723"),
+            ("bunri_prefix_list", "2018노723", "(분리)2018노723,2018노724"),
+            ("broken_annotation", "2018노723", "2018노723(분)리)"),
+            ("broken_annotation_list", "2018노723", "2018노723,2018노724(분)리)"),
+            ("english_annotation", "2018노723", "2018노723(ERROR: wrong)"),
+            ("broken_bracket_annotation", "2018노723", "[2018노723,117(분)리)](분리)"),
+            ("arbitrary_annotation", "2018노723", "2018노723(아무거나)"),
+            ("court_annotation", "2018노723", "2018노723(대법원)"),
+            ("single_syllable_annotation", "2018노723", "2018노723(가)"),
+            ("bunri_jung_prefix", "2018노723", "(분리중)2018노723"),
+            ("byeonghap_hu_prefix", "2018노723", "(병합후)2018노723"),
+            ("english_prefix", "2018노723", "(ab)2018노723"),
+            ("digit_prefix", "2018노723", "(12)2018노723"),
+            ("bonso_prefix", "2018노723", "(본소)2018노723"),
+            ("banso_prefix", "2018노723", "(반소)2018노723"),
+            ("gakbyeonghap_prefix", "2018노723", "(각병합)2018노723"),
         ] {
             let verdict = validate_body_xml(
                 body(&full(body_kind)).as_bytes(),
@@ -3340,6 +3626,33 @@ mod tests {
             matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body kind mismatch")),
             "detc 는 정확 일치를 유지해야 함: {verdict:?}"
         );
+
+        // 직접 호출 경로에서도 serial 태그가 없으면 동등성을 허용하지 않는다.
+        let mut fields: HashMap<String, Vec<String>> = HashMap::new();
+        fields.insert(
+            "사건번호".to_string(),
+            vec!["2018노723-1(분리)".to_string()],
+        );
+        assert!(!prec_case_number_list_allowed(
+            spec,
+            &fields,
+            &item("2018노723"),
+            "7001",
+            "2018노723",
+            "2018노723-1(분리)",
+        ));
+        fields.insert(
+            "판례정보일련번호".to_string(),
+            vec!["7001".to_string()],
+        );
+        assert!(prec_case_number_list_allowed(
+            spec,
+            &fields,
+            &item("2018노723"),
+            "7001",
+            "2018노723",
+            "2018노723-1(분리)",
+        ));
     }
 
     #[test]
