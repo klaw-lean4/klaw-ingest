@@ -1145,9 +1145,18 @@ fn strip_case_number_annotations(token: &str) -> &str {
     let mut s = token;
     if let Some(rest) = s.strip_prefix('(') {
         if let Some(end) = rest.find(')') {
-            if end > 0 {
-                s = &rest[end + 1..];
+            // 접두사는 (창원) 같은 지역명(한글 2~3음절)만 허용한다.
+            // (분리)/(병합)이나 임의 접두는 표기가 아니므로 원문을 유지해 거부한다.
+            let prefix = &rest[..end];
+            let prefix_ok = (2..=3).contains(&prefix.chars().count())
+                && prefix
+                    .chars()
+                    .all(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c))
+                && !matches!(prefix, "분리" | "병합" | "본소" | "반소");
+            if !prefix_ok {
+                return token;
             }
+            s = &rest[end + 1..];
         }
     }
     // 뒤쪽 주석은 하나만 떼어낸다. (분리)(병합)처럼 겹친 주석은 표기가 아니다.
@@ -3530,6 +3539,10 @@ mod tests {
             ("standalone_annotation_in_list", "2018노723", "2018노723,(병합)"),
             ("annotation_prefix_number", "2018노723", "2018노723,(분리)2018노724"),
             ("double_annotation", "2018노723", "2018노723(분리)(병합)"),
+            ("bunri_prefix_first", "2018노723", "(분리)2018노723"),
+            ("byeonghap_prefix_first", "2018노723", "(병합)2018노723"),
+            ("arbitrary_prefix_first", "2018노723", "(아무거나)2018노723"),
+            ("bunri_prefix_list", "2018노723", "(분리)2018노723,2018노724"),
         ] {
             let verdict = validate_body_xml(
                 body(&full(body_kind)).as_bytes(),
