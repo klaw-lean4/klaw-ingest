@@ -369,12 +369,27 @@ fn load_prior_failures(
     Ok(map)
 }
 
+/// 재시도 래퍼(`failed after N attempts for <url>: <last_err>`)에서 마지막 시도의
+/// 오류 문구만 떼어낸다. 이 코드가 생성한 래퍼가 아니면 원문 그대로 돌려준다 (#122).
+fn last_attempt_error(error: &str) -> &str {
+    if let Some(rest) = error.strip_prefix("failed after ") {
+        if let Some((_, after_attempts)) = rest.split_once(" attempts for ") {
+            if let Some((_, detail)) = after_attempts.split_once(": ") {
+                return detail;
+            }
+        }
+    }
+    error
+}
+
 /// 실패 오류 문구에서 `body serial mismatch ... got '<숫자>'` 의 본문 serial 을 뽑는다.
-/// `got` 값이 0 이거나 숫자가 아니면 드리프트가 아니므로 `None` (#119).
+/// 이 코드가 생성한 문구의 접두사(`body serial mismatch on <`)로 시작할 때만 읽고,
+/// `got` 값이 0 이거나 숫자가 아니면 드리프트가 아니므로 `None` (#119, #122).
 fn serial_drift_got(error: &str) -> Option<&str> {
-    let after = error.split("body serial mismatch on <").nth(1)?;
-    let got = after.split(", got '").nth(1)?;
-    let got = got.split('\'').next()?;
+    let after = error.strip_prefix("body serial mismatch on <")?;
+    let (_, after) = after.split_once(">: expected '")?;
+    let (_, got) = after.split_once(", got '")?;
+    let got = got.strip_suffix('\'')?;
     if !got.is_empty() && got.bytes().all(|b| b.is_ascii_digit()) && got != "0" {
         Some(got)
     } else {
@@ -382,23 +397,31 @@ fn serial_drift_got(error: &str) -> Option<&str> {
     }
 }
 
-/// 결정적 상류 결함의 실패 범주 (#119).
+/// 결정적 상류 결함의 실패 범주 (#119, #122).
 ///
-/// - `http_500`, `http_404`, `html`(`received HTML ...`·`received <html> root ...`),
-///   `ill_formed_xml`, `serial_drift`(lsStmd 본문 serial 불일치, got 이 0 아닌 숫자)만
-///   범주가 있다.
+/// 상류 ApiError 메시지 본문에는 임의 텍스트가 들어올 수 있으므로 `contains` 로 훑지
+/// 않고, 이 코드가 생성한 문구·접두사에만 맞춘다(#122). `failed after N attempts for
+/// <url>: ...` 래퍼는 벗겨 마지막 시도 오류에서 판정한다.
+///
+/// - `http_500`, `http_404`: `HTTP 500 [reason]`·`HTTP 404 [reason]`
+/// - `html`: `received HTML instead of API XML`·`received <html> root instead of API XML`
+/// - `ill_formed_xml`: `XML parse error: ...`·`unclosed XML tag`·`unexpected closing tag`
+/// - `serial_drift`: lsStmd 본문 serial 불일치 생성 문구, got 이 0 아닌 숫자
 /// - HTTP 429/502/503/504·네트워크 오류·인증·날짜/종류 불일치는 범주가 없어( `None` )
 ///   기존 failed 로 남는다.
 fn failure_category(error: &str) -> Option<&'static str> {
-    if error.contains("HTTP 500") {
+    let detail = last_attempt_error(error);
+    if detail == "HTTP 500" || detail.starts_with("HTTP 500 ") {
         Some("http_500")
-    } else if error.contains("HTTP 404") {
+    } else if detail == "HTTP 404" || detail.starts_with("HTTP 404 ") {
         Some("http_404")
-    } else if error.contains("HTML") || error.contains("<html>") {
+    } else if detail == "received HTML instead of API XML"
+        || detail == "received <html> root instead of API XML"
+    {
         Some("html")
-    } else if error.contains("XML parse error")
-        || error.contains("unclosed XML")
-        || error.contains("unexpected closing")
+    } else if detail.starts_with("XML parse error: ")
+        || detail == "unclosed XML tag"
+        || detail == "unexpected closing tag"
     {
         Some("ill_formed_xml")
     } else if serial_drift_got(error).is_some() {
@@ -5407,6 +5430,83 @@ mod tests {
         assert_eq!(failure_category("XML parse error: x"), Some("ill_formed_xml"));
         assert_eq!(failure_category("unclosed XML tag"), Some("ill_formed_xml"));
         assert_eq!(failure_category("unexpected closing tag"), Some("ill_formed_xml"));
+    }
+
+    /// #122 (validNB 1): `failure_category` 는 상류 ApiError 메시지 본문의 임의 텍스트를
+    /// 부분문자열로 훑지 않고, 이 코드가 생성한 정확한 문구·접두사에만 맞춘다 (INV-10).
+    #[test]
+    fn issue_122_failure_category_anchors_generated_phrases_only() {
+        // 양성: 생성 문구(재시도 래퍼 뒤 포함)는 그대로 분류된다.
+        let positive: &[(&str, &str)] = &[
+            (
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 500 Internal Server Error",
+                "http_500",
+            ),
+            ("HTTP 500 Internal Server Error", "http_500"),
+            (
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 404 Not Found",
+                "http_404",
+            ),
+            (
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: received HTML instead of API XML",
+                "html",
+            ),
+            (
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: received <html> root instead of API XML",
+                "html",
+            ),
+            (
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: XML parse error: Expecting </법률조문> found </위임조문삼단비교>",
+                "ill_formed_xml",
+            ),
+            (
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: unclosed XML tag",
+                "ill_formed_xml",
+            ),
+            (
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: unexpected closing tag",
+                "ill_formed_xml",
+            ),
+            (
+                "body serial mismatch on <법령일련번호>: expected '290519', got '293987'",
+                "serial_drift",
+            ),
+        ];
+        for (err, want) in positive {
+            assert_eq!(failure_category(err), Some(*want), "양성 대조: {err}");
+        }
+
+        // 음성: 상류 ApiError 메시지에 생성 문구가 텍스트로 섞여도 분류하지 않는다.
+        for err in [
+            "API error XML root <Error>: HTTP 500 Internal Server Error",
+            "API <Law> error payload: received HTML instead of API XML",
+            "API error message errMsg=upstream says HTTP 500 and HTML <html>",
+            "API error message resultMsg=XML parse error: boom",
+            "API error message errMsg=body serial mismatch on <법령일련번호>: expected '290519', got '293987'",
+            "failed after 6 attempts for https://example.test/DRF/lawService.do: connection refused: HTTP 500 HTML",
+            "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 5000 not a status",
+        ] {
+            assert!(
+                failure_category(err).is_none(),
+                "음성 대조(부분문자열 오분류 금지): {err}"
+            );
+        }
+
+        // 음성: 행렬 적중 타깃의 과거 기록이 있어도 상류 텍스트가 만든 범주는 unavailable 로
+        // 분류되지 않는다. 양성 대조로 같은 타깃의 생성 문구는 분류된다.
+        let ls_deleg = find_target("lsDelegated").unwrap();
+        let spoof = "API error XML root <Error>: HTTP 500 Internal Server Error";
+        assert!(
+            deterministic_unavailable_reason(ls_deleg, "1", spoof, &prior_one("1", spoof)).is_none(),
+            "상류 ApiError 텍스트는 반복 기록이 있어도 http_500 으로 분류하지 않는다"
+        );
+        let genuine = "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 500 Internal Server Error";
+        assert_eq!(
+            deterministic_unavailable_reason(ls_deleg, "1", genuine, &prior_one("1", genuine))
+                .map(|(c, _)| c),
+            Some("http_500"),
+            "양성 대조: 생성 문구는 과거 기록과 함께 분류된다"
+        );
     }
 
     /// #119: 과거 실패 기록은 같은 스냅샷과 reuse_from 양쪽에서 읽고, 깨진 JSONL 은
