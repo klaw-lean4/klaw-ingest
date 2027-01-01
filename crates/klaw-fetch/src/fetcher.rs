@@ -400,6 +400,47 @@ fn load_prior_failures(
     Ok(map)
 }
 
+fn has_valid_http_host(url: &str) -> bool {
+    let Some(after_scheme) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = match after_scheme.find(['/', '?', '#']) {
+        Some(idx) => &after_scheme[..idx],
+        None => after_scheme,
+    };
+    let host_port = match authority.rsplit_once('@') {
+        Some((userinfo, hp)) => {
+            if userinfo.is_empty() {
+                return false;
+            }
+            hp
+        }
+        None => authority,
+    };
+    if let Some(rest_v6) = host_port.strip_prefix('[') {
+        let Some((v6_host, tail)) = rest_v6.split_once(']') else {
+            return false;
+        };
+        if v6_host.is_empty() {
+            return false;
+        }
+        match tail.strip_prefix(':') {
+            Some(port) => !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+            None => tail.is_empty(),
+        }
+    } else {
+        match host_port.split_once(':') {
+            Some((host, port)) => {
+                !host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+            }
+            None => !host_port.is_empty(),
+        }
+    }
+}
+
 /// 재시도 래퍼(`failed after N attempts for <url>: <last_err>`)에서 마지막 시도의
 /// 오류 문구만 떼어낸다. 이 코드가 생성한 래퍼가 아니면 원문 그대로 돌려준다 (#122).
 fn last_attempt_error(error: &str) -> &str {
@@ -417,11 +458,10 @@ fn last_attempt_error(error: &str) -> &str {
         let Some((url, detail)) = after_attempts.split_once(": ") else {
             break;
         };
-        let has_http_host = url
-            .strip_prefix("http://")
-            .or_else(|| url.strip_prefix("https://"))
-            .is_some_and(|host| !host.is_empty());
-        if !has_http_host || url.bytes().any(|b| b.is_ascii_whitespace()) || detail.is_empty() {
+        if !has_valid_http_host(url)
+            || url.bytes().any(|b| b.is_ascii_whitespace())
+            || detail.trim_ascii().is_empty()
+        {
             break;
         }
         cur = detail;
@@ -6260,9 +6300,9 @@ mod tests {
         assert_eq!(failure_category(&double_drift), Some("serial_drift"));
         assert_eq!(failure_category(triple_500), Some("http_500"));
 
-        let double_404 = "failed after 2 attempts for https://example.test/outer: failed after 6 attempts for http://example.test/inner: HTTP 404 Not Found";
-        let double_html = "failed after 2 attempts for https://example.test/outer: failed after 6 attempts for https://example.test/inner: received HTML instead of API XML";
-        let double_xml = "failed after 2 attempts for https://example.test/outer: failed after 6 attempts for https://example.test/inner: unclosed XML tag";
+        let double_404 = "failed after 2 attempts for https://example.test:8443/outer: failed after 6 attempts for http://[::1]:18080/inner: HTTP 404 Not Found";
+        let double_html = "failed after 2 attempts for https://***@example.test:8443/outer: failed after 6 attempts for http://[::1]/inner: received HTML instead of API XML";
+        let double_xml = "failed after 2 attempts for https://example.test?OC=***: failed after 6 attempts for https://example.test#frag: unclosed XML tag";
         assert_eq!(failure_category(double_404), Some("http_404"));
         assert_eq!(failure_category(double_html), Some("html"));
         assert_eq!(failure_category(double_xml), Some("ill_formed_xml"));
@@ -6309,6 +6349,20 @@ mod tests {
             "failed after 6 attempts for ftp://example.test/a: HTTP 500 Internal Server Error",
             "failed after 6 attempts for http://: HTTP 500 Internal Server Error",
             "failed after 6 attempts for https://: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for http:///DRF/lawService.do: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for https:///a: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for https://?x=1: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for https://#frag: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for https://:8443/a: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for https://example.test:/a: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for https://example.test:bad/a: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for http://[]/a: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for http://[::1/a: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for http://[::1]extra/a: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for http://[::1]:/a: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for http://[::1]:bad/a: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for https://@example.test/a: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for https://***@/a: HTTP 500 Internal Server Error",
             "failed after 6 attempts for https://example.test/a spoof: HTTP 500 Internal Server Error",
             "failed after 6 attempts for https://example.test/a\tspoof: HTTP 500 Internal Server Error",
         ] {
@@ -6323,10 +6377,30 @@ mod tests {
             );
         }
 
-        // 음성 3: 빈 detail(`: ` 뒤 빈 문자열)은 언랩하지 않고 멈춰 빈 문자열로 소실되지 않는다.
-        let single_empty = "failed after 6 attempts for https://example.test/a: ";
-        assert_eq!(last_attempt_error(single_empty), single_empty);
-        assert!(failure_category(single_empty).is_none());
+        // 음성 2b: 바깥 계층은 유효하지만 안쪽 계층의 호스트 세그먼트가 비어 있으면(`https:///...`)
+        //          안쪽 위조 래퍼에서 즉시 멈추고 범주 분류를 거부한다 (#133 validNB-1).
+        let nested_empty_host = "failed after 6 attempts for https://example.test/outer: failed after 3 attempts for https:///inner: HTTP 500 Internal Server Error";
+        assert_eq!(
+            last_attempt_error(nested_empty_host),
+            "failed after 3 attempts for https:///inner: HTTP 500 Internal Server Error"
+        );
+        assert!(failure_category(nested_empty_host).is_none());
+
+        // 음성 3: 빈 detail 또는 ASCII 공백뿐인 detail(`: ` 뒤 `""`, `" "`, `"\t\r\n"`)은
+        //         언랩하지 않고 원문 그대로 보존한다 (#133 validNB-2).
+        for empty_or_ws in [
+            "failed after 6 attempts for https://example.test/a: ",
+            "failed after 6 attempts for https://example.test/a:  ",
+            "failed after 6 attempts for https://example.test/a:    ",
+            "failed after 6 attempts for https://example.test/a: \t\r\n ",
+        ] {
+            assert_eq!(
+                last_attempt_error(empty_or_ws),
+                empty_or_ws,
+                "음성 대조(빈/공백 detail 원문 보존): {empty_or_ws:?}"
+            );
+            assert!(failure_category(empty_or_ws).is_none());
+        }
         let nested_empty =
             "failed after 6 attempts for https://example.test/a: failed after 3 attempts for https://example.test/b: ";
         assert_eq!(
@@ -6334,6 +6408,13 @@ mod tests {
             "failed after 3 attempts for https://example.test/b: "
         );
         assert!(failure_category(nested_empty).is_none());
+        let nested_ws =
+            "failed after 6 attempts for https://example.test/a: failed after 3 attempts for https://example.test/b:   ";
+        assert_eq!(
+            last_attempt_error(nested_ws),
+            "failed after 3 attempts for https://example.test/b:   "
+        );
+        assert!(failure_category(nested_ws).is_none());
     }
 
     /// #119: 과거 실패 기록은 같은 스냅샷과 reuse_from 양쪽에서 읽고, 깨진 JSONL 은
