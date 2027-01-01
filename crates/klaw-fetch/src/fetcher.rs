@@ -385,9 +385,10 @@ fn serial_drift_got(error: &str) -> Option<&str> {
 /// 결정적 상류 결함의 실패 범주 (#119).
 ///
 /// - `http_500`, `http_404`, `html`(`received HTML ...`·`received <html> root ...`),
-///   `ill_formed_xml`, `serial_drift`(lsStmd 본문 serial 불일치, got 이 0 아닌 숫자)만
-///   범주가 있다.
-/// - HTTP 429/502/503/504·네트워크 오류·인증·날짜/종류 불일치는 범주가 없어( `None` )
+///   `ill_formed_xml`, `serial_drift`(lsStmd 본문 serial 불일치, got 이 0 아닌 숫자),
+///   `prec_kind_mismatch`(prec 사건번호 동등성을 확정할 수 없는 불일치),
+///   `nts_identity_mismatch`(NTS 응답 신원이 요청과 다름)만 범주가 있다.
+/// - HTTP 429/502/503/504·네트워크 오류·인증·날짜 불일치는 범주가 없어( `None` )
 ///   기존 failed 로 남는다.
 fn failure_category(error: &str) -> Option<&'static str> {
     if error.contains("HTTP 500") {
@@ -403,6 +404,10 @@ fn failure_category(error: &str) -> Option<&'static str> {
         Some("ill_formed_xml")
     } else if serial_drift_got(error).is_some() {
         Some("serial_drift")
+    } else if error.contains("body kind mismatch on <사건번호>") {
+        Some("prec_kind_mismatch")
+    } else if error.contains("nts identity mismatch") {
+        Some("nts_identity_mismatch")
     } else {
         None
     }
@@ -420,7 +425,23 @@ const DETERMINISTIC_UNAVAILABLE_MATRIX: &[(&str, &str)] = &[
     ("eflaw_history", "http_500"),
     ("ordin", "http_404"),
     ("lsStmd", "serial_drift"),
+    ("prec", "prec_kind_mismatch"),
+    ("prec", "nts_identity_mismatch"),
 ];
+
+/// NTS 신원 불일치 오류에서 기대/실제 `ntstDcmId` 를 뽑는다 (#14).
+/// 구 기록은 `got` 이 없을 수 있어 그 경우 `None` 이다.
+fn nts_identity_id<'a>(error: &'a str, marker: &str) -> Option<&'a str> {
+    let after = error.split(marker).nth(1)?;
+    let token = after
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .next()?;
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
 
 /// 이번 실행의 실패가 "같은 serial 이 과거에도 같은 범주로 실패"한 결정적 상류 결함이면
 /// (범주, unavailable 사유)를 돌려준다 (#119).
@@ -447,6 +468,21 @@ fn deterministic_unavailable_reason(
         prior.iter().any(|pe| {
             failure_category(pe) == Some("serial_drift") && serial_drift_got(pe) == Some(got)
         })
+    } else if category == "prec_kind_mismatch" {
+        // 사건번호 불일치는 기대/실제 쌍이 완전히 같은 기록만 반복 증거다.
+        // 다른 불일치가 새로 생긴 경우를 과거 기록으로 굳히지 않는다.
+        prior.iter().any(|pe| pe == error)
+    } else if category == "nts_identity_mismatch" {
+        // 기대 신원이 같고, 실제 신원이 양쪽에 기록돼 있으면 그것도 같아야 한다.
+        // 구 기록(`got` 없음)은 기대 신원 일치만으로 반복 증거로 본다.
+        let expected = nts_identity_id(error, "expected ntstDcmId ");
+        let got = nts_identity_id(error, ", got ");
+        expected.is_some()
+            && prior.iter().any(|pe| {
+                failure_category(pe) == Some("nts_identity_mismatch")
+                    && nts_identity_id(pe, "expected ntstDcmId ") == expected
+                    && nts_identity_id(pe, ", got ").is_none_or(|pg| Some(pg) == got)
+            })
     } else {
         prior
             .iter()
@@ -2505,6 +2541,7 @@ pub async fn run_target(
             &body_dir,
             &unavail_file,
             &failed_vec,
+            &prior_failures,
             shutdown,
         )
         .await?
@@ -2676,6 +2713,7 @@ async fn run_nts_batch(
     body_dir: &Path,
     unavail_file: &Arc<Mutex<std::fs::File>>,
     failed_vec: &Arc<Mutex<Vec<FailRecord>>>,
+    prior_failures: &Arc<HashMap<String, Vec<String>>>,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<(usize, usize, bool)> {
     let nts_client = Arc::new(make_nts_client()?);
@@ -2714,6 +2752,7 @@ async fn run_nts_batch(
         let nts_unavail = nts_unavail.clone();
         let done_cnt = done_cnt.clone();
         let consec_fails = consec_fails.clone();
+        let prior_failures = prior_failures.clone();
 
         join_set.spawn(async move {
             let _permit = permit;
@@ -2836,6 +2875,41 @@ async fn run_nts_batch(
                         name: it.name.clone(),
                         reason,
                         category: String::new(),
+                        eff: it.eff.clone(),
+                        route: ROUTE_NTS,
+                    };
+                    let mut uf = unavail_file.lock().await;
+                    match write_unavail_record(&mut uf, &rec) {
+                        Ok(()) => {
+                            drop(uf);
+                            nts_unavail.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            drop(uf);
+                            failed_vec.lock().await.push(FailRecord {
+                                serial: it.serial.clone(),
+                                name: it.name.clone(),
+                                error: format!("unavailable 기록 실패: {e}"),
+                            });
+                        }
+                    }
+                }
+                Some(Err(err))
+                    if deterministic_unavailable_reason(spec, &it.serial, &err, &prior_failures)
+                        .is_some() =>
+                {
+                    // 반복 증거가 있는 결정적 결함(NTS 신원 불일치 등)은 failed 대신
+                    // unavailable 로 명시 기록해 완료를 막지 않는다 (#14). 본문은
+                    // 신원이 달라 저장하지 않는다.
+                    let (category, reason) =
+                        deterministic_unavailable_reason(spec, &it.serial, &err, &prior_failures)
+                            .unwrap();
+                    consec_fails.store(0, Ordering::Relaxed);
+                    let rec = UnavailRecord {
+                        serial: it.serial.clone(),
+                        name: it.name.clone(),
+                        reason,
+                        category: category.to_string(),
                         eff: it.eff.clone(),
                         route: ROUTE_NTS,
                     };
@@ -5407,6 +5481,75 @@ mod tests {
         assert_eq!(failure_category("XML parse error: x"), Some("ill_formed_xml"));
         assert_eq!(failure_category("unclosed XML tag"), Some("ill_formed_xml"));
         assert_eq!(failure_category("unexpected closing tag"), Some("ill_formed_xml"));
+    }
+
+    /// prec 잔여 분류 (#14): 동등성을 확정할 수 없는 사건번호 불일치 2건과
+    /// NTS 신원 불일치 11건은 같은 실패가 반복될 때만 명시 unavailable 이 된다.
+    #[test]
+    fn prec_kind_and_nts_identity_mismatch_need_exact_repeat_evidence() {
+        let prec = find_target("prec").unwrap();
+        let kind_err = "body kind mismatch on <사건번호>: expected '92누1', got '92누3120'";
+        let (cat, reason) =
+            deterministic_unavailable_reason(prec, "203105", kind_err, &prior_one("203105", kind_err))
+                .unwrap();
+        assert_eq!(cat, "prec_kind_mismatch");
+        assert!(reason.starts_with("[prec_kind_mismatch]"), "{reason}");
+        // 과거 증거 없음·다른 불일치 쌍·다른 타깃은 분류하지 않는다.
+        assert!(
+            deterministic_unavailable_reason(prec, "203105", kind_err, &HashMap::new()).is_none()
+        );
+        let other_kind = "body kind mismatch on <사건번호>: expected '대법원', got '2008다72318'";
+        assert!(deterministic_unavailable_reason(
+            prec,
+            "203105",
+            kind_err,
+            &prior_one("203105", other_kind)
+        )
+        .is_none());
+        let detc = find_target("detc").unwrap();
+        assert!(deterministic_unavailable_reason(
+            detc,
+            "203105",
+            kind_err,
+            &prior_one("203105", kind_err)
+        )
+        .is_none());
+
+        let nts_err =
+            "IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId 200000000000024151, got missing";
+        let (cat, reason) =
+            deterministic_unavailable_reason(prec, "625429", nts_err, &prior_one("625429", nts_err))
+                .unwrap();
+        assert_eq!(cat, "nts_identity_mismatch");
+        assert!(reason.starts_with("[nts_identity_mismatch]"), "{reason}");
+        // 구 기록(got 없음)은 기대 신원 일치만으로 반복 증거가 된다.
+        let legacy = "IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId 200000000000024151";
+        assert!(
+            deterministic_unavailable_reason(prec, "625429", nts_err, &prior_one("625429", legacy))
+                .is_some()
+        );
+        // 실제 신원이 바뀌거나 기대 신원이 다르면 분류하지 않는다.
+        let other_got =
+            "IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId 200000000000024151, got 123";
+        assert!(deterministic_unavailable_reason(
+            prec,
+            "625429",
+            nts_err,
+            &prior_one("625429", other_got)
+        )
+        .is_none());
+        let other_expected =
+            "IDENTITY_MISMATCH: nts identity mismatch: expected ntstDcmId 999, got missing";
+        assert!(deterministic_unavailable_reason(
+            prec,
+            "625429",
+            nts_err,
+            &prior_one("625429", other_expected)
+        )
+        .is_none());
+        assert!(
+            deterministic_unavailable_reason(prec, "625429", nts_err, &HashMap::new()).is_none()
+        );
     }
 
     /// #119: 과거 실패 기록은 같은 스냅샷과 reuse_from 양쪽에서 읽고, 깨진 JSONL 은
