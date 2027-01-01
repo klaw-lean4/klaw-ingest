@@ -6134,6 +6134,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// 비-행렬 타깃(law)의 serial 드리프트는 확인 재요청을 하지 않는다 (#14).
+    /// 두 번째 응답이 정상 본문이어도 요청 횟수는 1회이고 failed 로 남는다.
+    #[tokio::test]
+    async fn law_serial_drift_does_not_refetch() {
+        const LAW_LIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?><LawSearch><totalCnt>1</totalCnt><law><법령일련번호>290519</법령일련번호><법령ID>001234</법령ID><법령명한글>시험법</법령명한글><법령구분명>법률</법령구분명><시행일자>20261002</시행일자></law></LawSearch>"#;
+        let (base, srv, body_count) = spawn_target_body_sequence_server(
+            "law",
+            LAW_LIST,
+            vec![LSSTMD_119_BODY, LSSTMD_VALID_BODY],
+        )
+        .await;
+        let tmp = std::env::temp_dir().join(format!("klaw_law_norefetch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("law")).unwrap();
+        let cfg = fetch_cfg(base, snap.clone());
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(50.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let err = run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("law").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("incomplete"), "{err}");
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap.join("status.json")).unwrap())
+                .unwrap();
+        assert_eq!(st["law"]["failed"], 1, "{}", st["law"]);
+        assert_eq!(st["law"]["unavailable"], 0, "{}", st["law"]);
+        assert_eq!(
+            body_count.load(Ordering::Relaxed),
+            1,
+            "비-행렬 타깃은 확인 재요청 금지"
+        );
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     const BAIPVCS_119_LIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?><BaiPvcsSearch><totalCnt>1</totalCnt><baiPvcs><감사원사전컨설팅의견서일련번호>5001</감사원사전컨설팅의견서일련번호><의견서명>시험 의견서</의견서명><접수번호>제2026-1호</접수번호><회신일자>20260101</회신일자></baiPvcs></BaiPvcsSearch>"#;
     const BAIPVCS_119_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?><BaiPvcsService><감사원사전컨설팅의견서일련번호>5001</감사원사전컨설팅의견서일련번호><회신일자>20260101</회신일자><의견서명>시험 의견서</의견서명><내용>R&D 사업 & 추진 계획</내용></BaiPvcsService>"#;
 
