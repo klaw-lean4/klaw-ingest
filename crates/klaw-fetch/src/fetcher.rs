@@ -1060,7 +1060,11 @@ fn reassemble_list_pages(
     mut page_items_map: HashMap<usize, Vec<CatalogItem>>,
     allow_metadata_differing_duplicates: bool,
 ) -> Result<ReassembledList> {
-    let mut seen: HashMap<String, (CatalogItem, usize)> = HashMap::new();
+    // serial -> (첫 행, 첫 페이지, 관측한 모든 행). 변형 중복으로 기록된 행이
+    // 다른 페이지에서 바이트 동일하게 재등장하면 이동 서명이므로, 첫 행만이
+    // 아니라 관측 행 전체와 동일성을 대조한다.
+    let mut seen: HashMap<String, (CatalogItem, usize, Vec<(usize, CatalogItem)>)> =
+        HashMap::new();
     let mut items = Vec::new();
     let mut raw_total = 0usize;
     let mut page_counts: HashMap<usize, usize> = HashMap::new();
@@ -1077,12 +1081,33 @@ fn reassemble_list_pages(
             let mut new_on_page = 0usize;
             for (idx, it) in pg_items.into_iter().enumerate() {
                 let position = idx + 1;
-                if let Some((first, first_page)) = seen.get(&it.serial) {
-                    let differing = differing_metadata_fields(first, &it);
-                    if differing.is_empty() {
+                if seen.contains_key(&it.serial) {
+                    let (first, first_page, identical_cross_page) = {
+                        let (first, first_page, observed) = seen.get(&it.serial).unwrap();
+                        (
+                            first.clone(),
+                            *first_page,
+                            observed
+                                .iter()
+                                .any(|(page, row)| *page != pg && row == &it),
+                        )
+                    };
+                    let differing = differing_metadata_fields(&first, &it);
+                    if identical_cross_page {
+                        // 첫 행과 달라도(변형 기록 행과 동일) 다른 페이지에서 본
+                        // 행과 바이트 동일하면 이동 서명이라 unallowable 이다.
+                        unallowable_duplicates += 1;
+                        if first_unallowable_duplicate.is_none() {
+                            first_unallowable_duplicate = Some(IdenticalDuplicate {
+                                serial: it.serial.clone(),
+                                page: pg,
+                                position,
+                            });
+                        }
+                    } else if differing.is_empty() {
                         // 모든 필드가 완전히 동일한 중복: 같은 페이지 안이면 dedupe,
                         // 다른 페이지에서 재등장하면 허용하지 않는다.
-                        if *first_page == pg {
+                        if first_page == pg {
                             identical_same_page_duplicates.push(IdenticalDuplicate {
                                 serial: it.serial.clone(),
                                 page: pg,
@@ -1099,8 +1124,8 @@ fn reassemble_list_pages(
                             }
                         }
                     } else if allow_metadata_differing_duplicates
-                        && (*first_page == pg
-                            || cross_page_name_variant_allowed(first, &it, &differing))
+                        && (first_page == pg
+                            || cross_page_name_variant_allowed(&first, &it, &differing))
                     {
                         // opt-in 타깃의 같은 페이지 메타 상이 중복, 또는 이름 표기 변형인
                         // 페이지 횡단 중복: 첫 행 유지, 초과 행은 기록하고 버림.
@@ -1119,8 +1144,12 @@ fn reassemble_list_pages(
                             differing.join(", ")
                         ));
                     }
+                    seen.get_mut(&it.serial)
+                        .unwrap()
+                        .2
+                        .push((pg, it.clone()));
                 } else {
-                    seen.insert(it.serial.clone(), (it.clone(), pg));
+                    seen.insert(it.serial.clone(), (it.clone(), pg, vec![(pg, it.clone())]));
                     items.push(it.clone());
                     new_on_page += 1;
                 }
@@ -3955,6 +3984,37 @@ mod tests {
         .unwrap();
         assert_eq!(list.unallowable_duplicates, 1);
         assert_eq!(list.metadata_differing_duplicates.len(), 0);
+
+        // 변형으로 기록된 행이 다음 페이지에서 바이트 동일하게 재등장하면
+        // 첫 행과 달라도 이동 서명이라 unallowable 이다.
+        let mut first = catalog_item("1");
+        first.name = "2차 피해".to_string();
+        let mut variant = catalog_item("1");
+        variant.name = "2차피해".to_string();
+        let list = reassemble_opt_in(vec![
+            vec![first, catalog_item("2")],
+            vec![variant.clone(), catalog_item("3")],
+            vec![variant, catalog_item("4")],
+        ])
+        .unwrap();
+        assert_eq!(list.items.len(), 4);
+        assert_eq!(list.metadata_differing_duplicates.len(), 1);
+        assert_eq!(list.unallowable_duplicates, 1);
+        assert_eq!(
+            list.first_unallowable_duplicate.as_ref().map(|d| (d.page, d.position)),
+            Some((3, 1))
+        );
+        assert!(validate_reassembled_list("lstrm", 6, 3, 2, &list).is_err());
+
+        // 공백뿐인 이름은 정규화 결과가 비어 변형이 아니다(fail-closed).
+        let mut blank = catalog_item("1");
+        blank.name = " ".to_string();
+        let mut blank2 = catalog_item("1");
+        blank2.name = "   ".to_string();
+        let err = reassemble_opt_in(vec![vec![blank], vec![blank2]])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("differing fields: name"), "{err}");
     }
 
     #[test]
