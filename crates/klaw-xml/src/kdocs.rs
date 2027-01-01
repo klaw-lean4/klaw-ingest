@@ -746,6 +746,11 @@ pub fn jumun(text: &str) -> String {
 /// `klaw-fetch`의 단기 허용 경계(`xml_util.rs`)가 이 상수를 그대로 참조한다 (#126).
 pub const DANGI_OFFSET: u32 = 2333;
 
+/// 단기 환원 하한(서기 연도). `valid_ymd`의 서기 하한(`1900..=2200`)과 같으며,
+/// `klaw-fetch`의 단기 허용 경계(`xml_util.rs`의 `want_year < DANGI_MIN_GY` 거부)가
+/// 이 상수를 그대로 참조해 fetch 허용 범위와 kdocs 환원 하한을 일치시킨다 (#131).
+pub const DANGI_MIN_GY: u32 = 1900;
+
 /// 단기 환원 상한(서기 연도). `klaw-fetch`의 단기 허용 경계(`xml_util.rs`의
 /// `want_year > DANGI_MAX_GY` 거부)가 이 상수를 그대로 참조한다 — 이보다 큰
 /// 서기 연도로 환원하면 fetch가 거부하는 날짜를 kdocs가 침묵 환원한다
@@ -757,7 +762,7 @@ pub const DANGI_MAX_GY: u32 = 1961;
 fn normalize_ymd(y: u32, m: u32, d: u32) -> (u32, u32, u32) {
     if y > 2200 && y >= DANGI_OFFSET {
         let gy = y - DANGI_OFFSET;
-        if gy <= DANGI_MAX_GY && valid_ymd(gy, m, d) {
+        if (DANGI_MIN_GY..=DANGI_MAX_GY).contains(&gy) && valid_ymd(gy, m, d) {
             return (gy, m, d);
         }
     }
@@ -765,7 +770,7 @@ fn normalize_ymd(y: u32, m: u32, d: u32) -> (u32, u32, u32) {
 }
 
 fn valid_ymd(y: u32, m: u32, d: u32) -> bool {
-    if !(1900..=2200).contains(&y) || !(1..=12).contains(&m) || d == 0 {
+    if !(DANGI_MIN_GY..=2200).contains(&y) || !(1..=12).contains(&m) || d == 0 {
         return false;
     }
     let max_d = match m {
@@ -3833,7 +3838,8 @@ mod tests {
     /// 문제를 환원으로 해소한다. 양성/음성 대조를 모두 pin 한다.
     #[test]
     fn test_doc_date_normalizes_dangi_year() {
-        // 양성: 실측 단기 표기(카탈로그 1951~1961 + 2333)가 서기 일자로 환원된다.
+        // 양성: 실측 단기 표기(카탈로그 1951~1961 + 2333)와 하한 경계(서기 1900 + 2333)가 서기 일자로 환원된다.
+        assert_eq!(doc_date("42330101"), "19000101");
         assert_eq!(doc_date("42841231"), "19511231");
         assert_eq!(doc_date("42931228"), "19601228");
         assert_eq!(doc_date("4294.12.31."), "19611231");
@@ -3851,10 +3857,15 @@ mod tests {
         // 음성 6: 환원 후 윤달 검증(1919 비윤년 / 1920 윤년).
         assert_eq!(doc_date("42520229"), "");
         assert_eq!(doc_date("42530229"), "19200229");
-        // 음성 7: 환원 상한 — fetch 단기 허용(서기 1961 이하, xml_util.rs:591)을 넘는
-        // 표기는 침묵 환원하지 않는다 (#118 validNB-1).
+        // 음성 7: 환원 상·하한 — fetch 단기 허용(서기 1900..=1961, xml_util.rs:592) 밖의
+        // 표기와 서기 하한(1900년) 미만 입력은 침묵 환원·수용하지 않는다 (#118 validNB-1, #131 validNB-1).
+        assert_eq!(doc_date("18991231"), "");
+        assert_eq!(doc_date("42321231"), "");
+        assert_eq!(doc_date("41990101"), "");
         assert_eq!(doc_date("42950101"), "");
         assert_eq!(doc_date("44000101"), "");
+        assert_eq!(normalize_ymd(4232, 12, 31), (4232, 12, 31));
+        assert_eq!(normalize_ymd(4233, 1, 1), (1900, 1, 1));
     }
 
     #[test]
