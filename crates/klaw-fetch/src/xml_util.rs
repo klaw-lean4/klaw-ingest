@@ -1,5 +1,6 @@
 use crate::targets::{SerialSpec, TargetSpec};
 use anyhow::{anyhow, Result};
+use klaw_xml::kdocs::{DANGI_MAX_GY, DANGI_OFFSET};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
@@ -588,7 +589,10 @@ fn prec_dangi_date_allowed(
     else {
         return false;
     };
-    if want_year > 1961 || body_year != want_year + 2333 || body_ymd[4..8] != want_ymd[4..8] {
+    if want_year > DANGI_MAX_GY
+        || body_year != want_year + DANGI_OFFSET
+        || body_ymd[4..8] != want_ymd[4..8]
+    {
         return false;
     }
     if date_vals
