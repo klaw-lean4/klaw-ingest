@@ -878,3 +878,89 @@ fn klaw_fetch_cli_enforces_nts_endpoint_url_symmetry_61() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn warns_missing_include_nts_per_mode_on_stderr() {
+    let dir = temp_dir("nts_warn_modes");
+    let snap = dir.to_string_lossy().into_owned();
+
+    // 양성 1: prec 단독은 skipped_source / incomplete 경고를 stderr 에 출력한다.
+    let (code, _, stderr_prec) = run(&["--snapshot", &snap, "--dry-run", "--targets", "prec"]);
+    assert_eq!(code, 0, "{stderr_prec}");
+    assert!(
+        stderr_prec.contains("WARN: --include-nts is off;")
+            && stderr_prec.contains("bodies for prec will be skipped (skipped_source)")
+            && stderr_prec.contains("end incomplete")
+            && !stderr_prec.contains("done_list_only"),
+        "{stderr_prec}"
+    );
+
+    // 양성 2: CgmExpcBody 타깃(moefCgmExpc, ntsCgmExpc)은 본문 미수집 + done_list_only 경고를
+    // 출력하며, skipped_source 건너뜀이나 incomplete 종료를 주장하지 않는다.
+    let (code, _, stderr_cgm) = run(&[
+        "--snapshot",
+        &snap,
+        "--dry-run",
+        "--targets",
+        "moefCgmExpc,ntsCgmExpc",
+    ]);
+    assert_eq!(code, 0, "{stderr_cgm}");
+    assert!(
+        stderr_cgm.contains("WARN: --include-nts is off;")
+            && stderr_cgm.contains("NTS bodies for moefCgmExpc,ntsCgmExpc will not be collected")
+            && stderr_cgm.contains("done_list_only, no skipped_source")
+            && !stderr_cgm.contains("will be skipped (skipped_source)")
+            && !stderr_cgm.contains("end incomplete"),
+        "{stderr_cgm}"
+    );
+
+    // 양성 3: 혼합 선택은 두 모드 절을 모두 정확히 출력한다.
+    let (code, _, stderr_both) = run(&[
+        "--snapshot",
+        &snap,
+        "--dry-run",
+        "--targets",
+        "prec,ntsCgmExpc",
+    ]);
+    assert_eq!(code, 0, "{stderr_both}");
+    assert!(
+        stderr_both.contains("bodies for prec will be skipped (skipped_source) and those targets will end incomplete; NTS bodies for ntsCgmExpc will not be collected and those targets will finish list-only (done_list_only, no skipped_source)"),
+        "{stderr_both}"
+    );
+
+    // 음성 대조 3종: 비-NTS 타깃, --include-nts, --list-only 는 모두 경고를 출력하지 않는다.
+    for args in [
+        &[
+            "--snapshot",
+            snap.as_str(),
+            "--dry-run",
+            "--targets",
+            "law,expc",
+        ][..],
+        &[
+            "--snapshot",
+            snap.as_str(),
+            "--dry-run",
+            "--targets",
+            "prec,moefCgmExpc,ntsCgmExpc",
+            "--include-nts",
+        ][..],
+        &[
+            "--snapshot",
+            snap.as_str(),
+            "--dry-run",
+            "--targets",
+            "prec,moefCgmExpc,ntsCgmExpc",
+            "--list-only",
+        ][..],
+    ] {
+        let (code, _, stderr_neg) = run(args);
+        assert_eq!(code, 0, "{stderr_neg}");
+        assert!(
+            !stderr_neg.contains("WARN: --include-nts is off"),
+            "unexpected warning for {args:?}: {stderr_neg}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
