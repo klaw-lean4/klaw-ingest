@@ -7,7 +7,8 @@ use crate::rate::RateLimiter;
 use crate::targets::{KeyField, NtsMode, TargetMode, TargetSpec};
 use crate::xml_util::{
     body_has_date_tag, is_safe_serial, parse_list_page_checked, redact_list_xml_bytes, redact_oc,
-    validate_body_xml, validate_body_xml_with_date_policy, validate_xml, CatalogItem, XmlVerdict,
+    repair_bai_pvcs_body, validate_body_xml, validate_body_xml_with_date_policy, validate_xml,
+    CatalogItem, XmlVerdict,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::Local;
@@ -66,6 +67,10 @@ struct UnavailRecord {
     serial: String,
     name: String,
     reason: String,
+    /// 결정적 상류 결함 분류 범주 (#119). 명시적 unavailable(상류 응답의 "없습니다" 등)은
+    /// 빈 값이라 직렬화하지 않는다(구 기록 호환).
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    category: String,
     /// 실패 당시 시행일. 시행일이 바뀌면 다시 시도한다 (#767).
     #[serde(skip_serializing_if = "String::is_empty")]
     eff: String,
@@ -224,8 +229,35 @@ fn unavail_key(serial: &str, eff: &str, route: &str) -> String {
 const ROUTE_LAW: &str = "law";
 const ROUTE_NTS: &str = "nts";
 
-fn load_unavailable(path: &Path) -> Result<HashSet<String>> {
-    let mut out = HashSet::new();
+/// `unavailable.jsonl` 한 줄의 내용. 구 기록에는 `category` 가 없을 수 있다 (#119).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnavailEntry {
+    serial: String,
+    eff: String,
+    route: String,
+    reason: String,
+    category: String,
+}
+
+/// 기록의 범주: `category` 필드가 있으면 그것, 없으면(구 기록) `reason` 의
+/// `[범주]` 접두사를 쓰고, 그것도 없으면 `explicit_unavailable` 로 본다 (#119).
+fn unavailable_category(category_field: Option<&str>, reason: &str) -> String {
+    if let Some(c) = category_field.map(str::trim).filter(|c| !c.is_empty()) {
+        return c.to_string();
+    }
+    if let Some(rest) = reason.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let tag = rest[..end].trim();
+            if !tag.is_empty() {
+                return tag.to_string();
+            }
+        }
+    }
+    "explicit_unavailable".to_string()
+}
+
+fn parse_unavailable_entries(path: &Path) -> Result<Vec<UnavailEntry>> {
+    let mut out = Vec::new();
     if !path.exists() {
         return Ok(out);
     }
@@ -240,17 +272,198 @@ fn load_unavailable(path: &Path) -> Result<HashSet<String>> {
         let Some(serial) = v.get("serial").and_then(|x| x.as_str()) else {
             continue;
         };
+        let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("");
         // 예전 기록에는 eff/route 가 없다. eff 가 없는 기록은 어느 시행일과도 맞추고(구 스냅샷 호환),
         // route 가 없으면 법령 API 경로에서 실패한 것으로 본다.
         let eff = v.get("eff").and_then(|x| x.as_str()).unwrap_or("*");
         let route = v.get("route").and_then(|x| x.as_str()).unwrap_or(ROUTE_LAW);
-        out.insert(unavail_key(serial, eff, route));
+        let category = unavailable_category(v.get("category").and_then(|x| x.as_str()), reason);
+        out.push(UnavailEntry {
+            serial: serial.to_string(),
+            eff: eff.to_string(),
+            route: route.to_string(),
+            reason: reason.to_string(),
+            category,
+        });
     }
     Ok(out)
 }
 
-fn unavailable_hit(set: &HashSet<String>, serial: &str, eff: &str, route: &str) -> bool {
-    set.contains(&unavail_key(serial, eff, route)) || set.contains(&unavail_key(serial, "*", route))
+fn load_unavailable(path: &Path) -> Result<HashMap<String, UnavailEntry>> {
+    let mut out = HashMap::new();
+    for e in parse_unavailable_entries(path)? {
+        let key = unavail_key(&e.serial, &e.eff, &e.route);
+        out.insert(key, e);
+    }
+    Ok(out)
+}
+
+fn unavailable_hit(
+    set: &HashMap<String, UnavailEntry>,
+    serial: &str,
+    eff: &str,
+    route: &str,
+) -> bool {
+    set.contains_key(&unavail_key(serial, eff, route))
+        || set.contains_key(&unavail_key(serial, "*", route))
+}
+
+/// 최종 status 의 `unavailable_items` — `unavailable.jsonl` 의 전건을 serial 순으로
+/// 결정적이게 돌려준다 (#119).
+fn load_unavailable_status_items(path: &Path) -> Result<Vec<serde_json::Value>> {
+    let mut entries = parse_unavailable_entries(path)?;
+    entries.sort_by(|a, b| {
+        a.serial
+            .cmp(&b.serial)
+            .then_with(|| a.eff.cmp(&b.eff))
+            .then_with(|| a.route.cmp(&b.route))
+    });
+    Ok(entries
+        .into_iter()
+        .map(|e| {
+            serde_json::json!({
+                "serial": e.serial,
+                "category": e.category,
+                "reason": e.reason,
+            })
+        })
+        .collect())
+}
+
+/// 같은 스냅샷 `out_dir/failed.jsonl` 과 `reuse_from/<target>/failed.jsonl` 에서
+/// `serial -> 과거 오류 목록` 을 읽는다 (#119). 깨진 JSONL 이면 오류로 멈춘다(fail-closed).
+fn load_prior_failures(
+    out_dir: &Path,
+    prev_target_dir: Option<&Path>,
+) -> Result<HashMap<String, Vec<String>>> {
+    let mut paths = vec![out_dir.join("failed.jsonl")];
+    if let Some(d) = prev_target_dir {
+        paths.push(d.join("failed.jsonl"));
+    }
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for path in paths {
+        if !path.exists() {
+            continue;
+        }
+        let lines = read_jsonl(&path)?;
+        for (idx, line) in lines.iter().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_str(line).with_context(|| {
+                format!("{} line {} is not a failed record", path.display(), idx + 1)
+            })?;
+            let Some(serial) = v.get("serial").and_then(|x| x.as_str()) else {
+                return Err(anyhow!(
+                    "{} line {} has no serial",
+                    path.display(),
+                    idx + 1
+                ));
+            };
+            let error = v.get("error").and_then(|x| x.as_str()).unwrap_or("");
+            map.entry(serial.to_string())
+                .or_default()
+                .push(error.to_string());
+        }
+    }
+    Ok(map)
+}
+
+/// 실패 오류 문구에서 `body serial mismatch ... got '<숫자>'` 의 본문 serial 을 뽑는다.
+/// `got` 값이 0 이거나 숫자가 아니면 드리프트가 아니므로 `None` (#119).
+fn serial_drift_got(error: &str) -> Option<&str> {
+    let after = error.split("body serial mismatch on <").nth(1)?;
+    let got = after.split(", got '").nth(1)?;
+    let got = got.split('\'').next()?;
+    if !got.is_empty() && got.bytes().all(|b| b.is_ascii_digit()) && got != "0" {
+        Some(got)
+    } else {
+        None
+    }
+}
+
+/// 결정적 상류 결함의 실패 범주 (#119).
+///
+/// - `http_500`, `http_404`, `html`(`received HTML ...`·`received <html> root ...`),
+///   `ill_formed_xml`, `serial_drift`(lsStmd 본문 serial 불일치, got 이 0 아닌 숫자)만
+///   범주가 있다.
+/// - HTTP 429/502/503/504·네트워크 오류·인증·날짜/종류 불일치는 범주가 없어( `None` )
+///   기존 failed 로 남는다.
+fn failure_category(error: &str) -> Option<&'static str> {
+    if error.contains("HTTP 500") {
+        Some("http_500")
+    } else if error.contains("HTTP 404") {
+        Some("http_404")
+    } else if error.contains("HTML") || error.contains("<html>") {
+        Some("html")
+    } else if error.contains("XML parse error")
+        || error.contains("unclosed XML")
+        || error.contains("unexpected closing")
+    {
+        Some("ill_formed_xml")
+    } else if serial_drift_got(error).is_some() {
+        Some("serial_drift")
+    } else {
+        None
+    }
+}
+
+/// 반복 증거로 unavailable 분류가 허용되는 (타깃, 범주) 행렬 (#119).
+/// 행렬 밖 조합은 과거 기록이 있어도 failed 로 남는다.
+const DETERMINISTIC_UNAVAILABLE_MATRIX: &[(&str, &str)] = &[
+    ("lsDelegated", "http_500"),
+    ("lsDelegated", "html"),
+    ("thdCmp_deleg", "ill_formed_xml"),
+    ("thdCmp_deleg", "http_500"),
+    ("thdCmp_cite", "html"),
+    ("eflaw_history", "ill_formed_xml"),
+    ("eflaw_history", "http_500"),
+    ("ordin", "http_404"),
+    ("lsStmd", "serial_drift"),
+];
+
+/// 이번 실행의 실패가 "같은 serial 이 과거에도 같은 범주로 실패"한 결정적 상류 결함이면
+/// (범주, unavailable 사유)를 돌려준다 (#119).
+///
+/// - 행렬(타깃×범주)에 있는 조합만 분류한다.
+/// - 과거 기록에 같은 serial·같은 범주가 있어야 한다(serial_drift 는 got serial 까지 같아야 함).
+/// - 신선한 실패가 있을 때만 분류하므로 상류가 고치면 본문을 받아 복구된다.
+fn deterministic_unavailable_reason(
+    spec: &TargetSpec,
+    serial: &str,
+    error: &str,
+    prior_failures: &HashMap<String, Vec<String>>,
+) -> Option<(&'static str, String)> {
+    let category = failure_category(error)?;
+    if !DETERMINISTIC_UNAVAILABLE_MATRIX
+        .iter()
+        .any(|(target, cat)| *target == spec.dir_name && *cat == category)
+    {
+        return None;
+    }
+    let prior = prior_failures.get(serial)?;
+    let repeated = if category == "serial_drift" {
+        let got = serial_drift_got(error)?;
+        prior.iter().any(|pe| {
+            failure_category(pe) == Some("serial_drift") && serial_drift_got(pe) == Some(got)
+        })
+    } else {
+        prior
+            .iter()
+            .any(|pe| failure_category(pe) == Some(category))
+    };
+    if !repeated {
+        return None;
+    }
+    let reason = if category == "serial_drift" {
+        let got = serial_drift_got(error).unwrap_or("");
+        format!(
+            "[unavailable_drift] catalog serial {serial} but body serial {got} repeated from prior run: {error}"
+        )
+    } else {
+        format!("[{category}] deterministic upstream failure repeated from prior run: {error}")
+    };
+    Some((category, reason))
 }
 
 /// unavailable 기록을 파일에 쓰고 flush·fsync 까지 마쳐야 성공으로 본다 (#911).
@@ -262,6 +475,30 @@ fn write_unavail_record(uf: &mut std::fs::File, rec: &UnavailRecord) -> Result<(
     uf.flush().map_err(|e| e.to_string())?;
     uf.sync_data().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// unavailable 기록을 쓰고 카운터를 올린다. 쓰기 실패는 failed 로 남긴다 (#119).
+async fn record_unavailable(
+    unavail_file: &Arc<Mutex<std::fs::File>>,
+    unavail_now: &Arc<AtomicUsize>,
+    failed_vec: &Arc<Mutex<Vec<FailRecord>>>,
+    rec: UnavailRecord,
+) {
+    let mut uf = unavail_file.lock().await;
+    match write_unavail_record(&mut uf, &rec) {
+        Ok(()) => {
+            drop(uf);
+            unavail_now.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(e) => {
+            drop(uf);
+            failed_vec.lock().await.push(FailRecord {
+                serial: rec.serial,
+                name: rec.name,
+                error: format!("unavailable 기록 실패: {e}"),
+            });
+        }
+    }
 }
 
 fn load_prev_eff_map(reuse_dir: &Path) -> Result<HashMap<String, String>> {
@@ -495,11 +732,30 @@ async fn read_capped_body(mut resp: reqwest::Response) -> std::result::Result<Ve
     Ok(out)
 }
 
+/// 본문 요청에만 거는 요청 단위 타임아웃 (#119). `lsStmd` 는 1MB 본문이 57초 걸리는
+/// 응답이 있어 기본 30초(main.rs 클라이언트 설정, 수정 금지)로는 받지 못하고
+/// 드리프트 판정 자체가 안 된다. 목록 호출은 `None`(기존 동작).
+fn body_request_timeout(spec: &TargetSpec) -> Option<Duration> {
+    match spec.dir_name {
+        "lsStmd" => Some(Duration::from_secs(120)),
+        _ => None,
+    }
+}
+
+/// 본문 수집 시 ill-formed 응답의 수리 재시도 문맥 (`baiPvcs` bare `&`, #119).
+struct BodyRepair<'a> {
+    spec: &'a TargetSpec,
+    item: &'a CatalogItem,
+    expected_serial: &'a str,
+}
+
 async fn fetch_xml_url(
     client: &Client,
     limiter: &RateLimiter,
     url: &str,
     shutdown: &AtomicBool,
+    request_timeout: Option<Duration>,
+    repair: Option<&BodyRepair<'_>>,
 ) -> std::result::Result<Vec<u8>, FetchError> {
     let safe_url = redact_oc(url);
     let mut last_err = String::new();
@@ -512,7 +768,11 @@ async fn fetch_xml_url(
             return Err(FetchError::Fatal("shutdown requested".to_string()));
         }
         let mut retry_after: Option<f64> = None;
-        match client.get(url).send().await {
+        let mut req = client.get(url);
+        if let Some(t) = request_timeout {
+            req = req.timeout(t);
+        }
+        match req.send().await {
             Ok(resp) => {
                 let status = resp.status();
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -535,7 +795,17 @@ async fn fetch_xml_url(
                                 return Err(FetchError::Fatal(msg));
                             }
                             XmlVerdict::HtmlError(msg) => last_err = msg,
-                            XmlVerdict::Invalid(msg) => last_err = msg,
+                            XmlVerdict::Invalid(msg) => {
+                                // baiPvcs 본문 텍스트의 bare `&` 는 이스케이프 재파싱이
+                                // validate_body_xml(check_meta=true) Valid 일 때만 수용한다 (#119).
+                                // 원본 ill-formed 를 본문 파일에 쓰면 하위 파서가 깨진다.
+                                if let Some(fixed) = repair.and_then(|r| {
+                                    repair_bai_pvcs_body(&bytes, r.spec, r.item, r.expected_serial)
+                                }) {
+                                    return Ok(fixed);
+                                }
+                                last_err = msg;
+                            }
                         },
                         Err(e) => last_err = e,
                     }
@@ -1075,7 +1345,7 @@ async fn fetch_list_pages(
                 parsed
             } else {
                 let url = build_list_url(&cfg.base_url, spec, &cfg.oc, 1)?;
-                let data = match fetch_xml_url(client, limiter, &url, shutdown).await {
+                let data = match fetch_xml_url(client, limiter, &url, shutdown, None, None).await {
                     Ok(d) => redact_list_xml_bytes(&d),
                     Err(_) if shutdown.load(Ordering::Relaxed) => {
                         let msg = format!("{} list collection interrupted on page 1", spec.dir_name);
@@ -1103,7 +1373,7 @@ async fn fetch_list_pages(
             }
         } else {
             let url = build_list_url(&cfg.base_url, spec, &cfg.oc, 1)?;
-            let data = match fetch_xml_url(client, limiter, &url, shutdown).await {
+            let data = match fetch_xml_url(client, limiter, &url, shutdown, None, None).await {
                 Ok(d) => redact_list_xml_bytes(&d),
                 Err(_) if shutdown.load(Ordering::Relaxed) => {
                     let msg = format!("{} list collection interrupted on page 1", spec.dir_name);
@@ -1181,7 +1451,7 @@ async fn fetch_list_pages(
                     }
                 }
                 let url = build_list_url(&base_url, spec, &oc, pg)?;
-                let raw_data = fetch_xml_url(&client, &limiter, &url, &shutdown)
+                let raw_data = fetch_xml_url(&client, &limiter, &url, &shutdown, None, None)
                     .await
                     .map_err(|e| match e {
                         FetchError::Unavailable(m) => {
@@ -1801,6 +2071,12 @@ pub async fn run_target(
         }
         _ => None,
     };
+    // 반복 증거 기반 결정적 결함 판정용 (#119): 이 실행이 failed.jsonl 을 덮어쓰기 전에
+    // 같은 스냅샷과 reuse_from 의 과거 실패 기록을 읽어 둔다.
+    let prior_failures = Arc::new(load_prior_failures(
+        &out_dir,
+        prev_target_dir.as_deref(),
+    )?);
 
     let mut to_fetch = Vec::new();
     let mut nts_to_fetch = Vec::new();
@@ -1999,6 +2275,7 @@ pub async fn run_target(
             let route = item_route(cfg, spec, &it);
             let item_eff = it.eff.clone();
             let dup_status_fields = dup_status_fields.clone();
+            let prior_failures = prior_failures.clone();
 
             join_set.spawn(async move {
                 let _permit = permit;
@@ -2017,39 +2294,78 @@ pub async fn run_target(
                         return;
                     }
                 };
-                match fetch_xml_url(&client, &limiter, &url, &shutdown).await {
-                    Ok(data) => {
-                        let exp_serial = resolve_body_param_value(spec, &it);
-                        match validate_body_xml(&data, spec, &it, exp_serial, true) {
+                let exp_serial = resolve_body_param_value(spec, &it);
+                let repair_ctx = BodyRepair {
+                    spec,
+                    item: &it,
+                    expected_serial: exp_serial,
+                };
+                match fetch_xml_url(
+                    &client,
+                    &limiter,
+                    &url,
+                    &shutdown,
+                    body_request_timeout(spec),
+                    Some(&repair_ctx),
+                )
+                .await
+                {
+                    Ok(mut data) => {
+                        let mut verdict = validate_body_xml(&data, spec, &it, exp_serial, true);
+                        if !matches!(verdict, XmlVerdict::Valid | XmlVerdict::Unavailable(_)) {
+                            // 본문 텍스트의 bare `&`(baiPvcs)는 이스케이프 재파싱 + 신원·날짜·종류
+                            // 전건 대조 통과가 확인될 때만 수리본을 본문 파일에 쓴다 (#119).
+                            if let Some(fixed) =
+                                repair_bai_pvcs_body(&data, spec, &it, exp_serial)
+                            {
+                                data = fixed;
+                                verdict = validate_body_xml(&data, spec, &it, exp_serial, true);
+                            }
+                        }
+                        match verdict {
                             XmlVerdict::Valid => {}
                             XmlVerdict::Unavailable(reason) => {
                                 let rec = UnavailRecord {
                                     serial: it.serial.clone(),
                                     name: it.name.clone(),
                                     reason,
+                                    category: String::new(),
                                     eff: item_eff.clone(),
                                     route,
                                 };
-                                let mut uf = unavail_file.lock().await;
-                                match write_unavail_record(&mut uf, &rec) {
-                                    Ok(()) => {
-                                        drop(uf);
-                                        unavail_now.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                    Err(e) => {
-                                        drop(uf);
-                                        failed_vec.lock().await.push(FailRecord {
-                                            serial: it.serial,
-                                            name: it.name,
-                                            error: format!("unavailable 기록 실패: {e}"),
-                                        });
-                                    }
-                                }
+                                record_unavailable(&unavail_file, &unavail_now, &failed_vec, rec)
+                                    .await;
                                 return;
                             }
                             XmlVerdict::ApiError(msg)
                             | XmlVerdict::HtmlError(msg)
                             | XmlVerdict::Invalid(msg) => {
+                                let msg = redact_oc(&msg);
+                                // 반복 증거가 있는 결정적 상류 결함은 failed 대신 unavailable 로
+                                // 기록해 완료를 막지 않는다 (#119).
+                                if let Some((category, reason)) = deterministic_unavailable_reason(
+                                    spec,
+                                    &it.serial,
+                                    &msg,
+                                    &prior_failures,
+                                ) {
+                                    let rec = UnavailRecord {
+                                        serial: it.serial.clone(),
+                                        name: it.name.clone(),
+                                        reason,
+                                        category: category.to_string(),
+                                        eff: item_eff.clone(),
+                                        route,
+                                    };
+                                    record_unavailable(
+                                        &unavail_file,
+                                        &unavail_now,
+                                        &failed_vec,
+                                        rec,
+                                    )
+                                    .await;
+                                    return;
+                                }
                                 println!(
                                     "[body] FAIL {} {} ({}): {}",
                                     spec.dir_name, it.serial, it.name, msg
@@ -2058,7 +2374,7 @@ pub async fn run_target(
                                 f.push(FailRecord {
                                     serial: it.serial,
                                     name: it.name,
-                                    error: redact_oc(&msg),
+                                    error: msg,
                                 });
                                 return;
                             }
@@ -2132,27 +2448,33 @@ pub async fn run_target(
                             serial: it.serial.clone(),
                             name: it.name.clone(),
                             reason,
+                            category: String::new(),
                             eff: item_eff.clone(),
                             route,
                         };
-                        let mut uf = unavail_file.lock().await;
-                        match write_unavail_record(&mut uf, &rec) {
-                            Ok(()) => {
-                                drop(uf);
-                                unavail_now.fetch_add(1, Ordering::Relaxed);
-                            }
-                            Err(e) => {
-                                drop(uf);
-                                failed_vec.lock().await.push(FailRecord {
-                                    serial: it.serial,
-                                    name: it.name,
-                                    error: format!("unavailable 기록 실패: {e}"),
-                                });
-                            }
-                        }
+                        record_unavailable(&unavail_file, &unavail_now, &failed_vec, rec).await;
                     }
                     Err(FetchError::Fatal(err)) => {
                         if shutdown.load(Ordering::Relaxed) && err == "shutdown requested" {
+                            return;
+                        }
+                        // 반복 증거가 있는 결정적 상류 결함(HTTP 500/404·HTML·ill-formed 등)은
+                        // failed 대신 unavailable 로 기록해 완료를 막지 않는다 (#119).
+                        if let Some((category, reason)) = deterministic_unavailable_reason(
+                            spec,
+                            &it.serial,
+                            &err,
+                            &prior_failures,
+                        ) {
+                            let rec = UnavailRecord {
+                                serial: it.serial.clone(),
+                                name: it.name.clone(),
+                                reason,
+                                category: category.to_string(),
+                                eff: item_eff.clone(),
+                                route,
+                            };
+                            record_unavailable(&unavail_file, &unavail_now, &failed_vec, rec).await;
                             return;
                         }
                         println!(
@@ -2223,6 +2545,31 @@ pub async fn run_target(
             });
         }
     }
+    // 최종 unavailable 목록 전건(기존 기록으로 건너뛴 건 포함, serial 정렬) (#119).
+    // status 의 unavailable 카운트와 unavailable_items 길이가 항상 같도록 여기서 복원한다.
+    let unavailable_items = match load_unavailable_status_items(&unavail_path) {
+        Ok(items) => items,
+        Err(e) => {
+            failed_vec.lock().await.push(FailRecord {
+                serial: String::new(),
+                name: String::new(),
+                error: format!("unavailable 기록 읽기 실패: {e}"),
+            });
+            Vec::new()
+        }
+    };
+    let total_unavail = skipped_unavail + unavail_final;
+    if unavailable_items.len() != total_unavail {
+        failed_vec.lock().await.push(FailRecord {
+            serial: String::new(),
+            name: String::new(),
+            error: format!(
+                "unavailable 기록 수 불일치: status unavailable={} records={}",
+                total_unavail,
+                unavailable_items.len()
+            ),
+        });
+    }
     let failed_final = failed_vec.lock().await;
     let failed_count = failed_final.len();
 
@@ -2241,7 +2588,6 @@ pub async fn run_target(
     let written = write_manifest(&out_dir, &body_dir, cfg, spec, &items)?;
     let dt = t0.elapsed().as_secs_f64();
     let interrupted = shutdown.load(Ordering::Relaxed);
-    let total_unavail = skipped_unavail + unavail_final;
     // `--nts-limit` 로 잘린 몫은 성공으로 세지 않는다 (#767).
     let accounted = written + skipped_source + total_unavail;
     let is_incomplete = interrupted
@@ -2283,7 +2629,8 @@ pub async fn run_target(
         "nts_fetched": nts_fetched_final,
         "nts_aborted": nts_aborted,
         "skipped_source": skipped_source,
-        "unavailable": total_unavail,
+        "unavailable": unavailable_items.len(),
+        "unavailable_items": unavailable_items,
         "failed": failed_count,
         "nts_truncated": nts_truncated_count,
         "interrupted": interrupted,
@@ -2488,6 +2835,7 @@ async fn run_nts_batch(
                         serial: it.serial.clone(),
                         name: it.name.clone(),
                         reason,
+                        category: String::new(),
                         eff: it.eff.clone(),
                         route: ROUTE_NTS,
                     };
@@ -4884,10 +5232,551 @@ mod tests {
             serial: "1".into(),
             name: "x".into(),
             reason: "y".into(),
+            category: String::new(),
             eff: "".into(),
             route: ROUTE_LAW,
         };
         assert!(write_unavail_record(&mut f, &rec).is_err(), "쓰기 오류를 성공으로 보면 안 된다");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn prior_one(serial: &str, error: &str) -> HashMap<String, Vec<String>> {
+        let mut m = HashMap::new();
+        m.insert(serial.to_string(), vec![error.to_string()]);
+        m
+    }
+
+    /// #119: 결정적 상류 결함의 범주 분류와 (타깃×범주) 행렬, 반복 증거 조건 (INV-10).
+    #[test]
+    fn issue_119_deterministic_unavailable_matrix_and_prior_evidence() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "lsDelegated",
+                "http_500",
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 500 Internal Server Error",
+            ),
+            (
+                "lsDelegated",
+                "html",
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: received HTML instead of API XML",
+            ),
+            (
+                "thdCmp_deleg",
+                "ill_formed_xml",
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: XML parse error: Expecting </법률조문> found </위임조문삼단비교>",
+            ),
+            (
+                "thdCmp_deleg",
+                "http_500",
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 500 Internal Server Error",
+            ),
+            (
+                "thdCmp_cite",
+                "html",
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: received <html> root instead of API XML",
+            ),
+            (
+                "eflaw_history",
+                "ill_formed_xml",
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: unclosed XML tag",
+            ),
+            (
+                "eflaw_history",
+                "http_500",
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 500 Internal Server Error",
+            ),
+            (
+                "ordin",
+                "http_404",
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 404 Not Found",
+            ),
+            (
+                "lsStmd",
+                "serial_drift",
+                "body serial mismatch on <법령일련번호>: expected '290519', got '293987'",
+            ),
+        ];
+        for (target, cat, err) in cases {
+            let spec = find_target(target).unwrap();
+            let prior = prior_one("290519", err);
+            let (got_cat, reason) = deterministic_unavailable_reason(spec, "290519", err, &prior)
+                .unwrap_or_else(|| panic!("{target}/{cat} 는 분류되어야 한다"));
+            assert_eq!(got_cat, *cat, "{target}/{cat}");
+            if *cat == "serial_drift" {
+                assert!(
+                    reason.starts_with(
+                        "[unavailable_drift] catalog serial 290519 but body serial 293987"
+                    ),
+                    "{reason}"
+                );
+            } else {
+                assert!(
+                    reason.starts_with(&format!(
+                        "[{cat}] deterministic upstream failure repeated from prior run:"
+                    )),
+                    "{reason}"
+                );
+            }
+            // 음성: 과거 증거가 없으면 분류하지 않는다.
+            assert!(
+                deterministic_unavailable_reason(spec, "290519", err, &HashMap::new()).is_none(),
+                "{target}/{cat}: 과거 증거 없음"
+            );
+            // 음성: 과거 범주가 다르면 분류하지 않는다.
+            let other = if *cat == "http_500" {
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 404 Not Found"
+            } else {
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 500 Internal Server Error"
+            };
+            assert!(
+                deterministic_unavailable_reason(spec, "290519", err, &prior_one("290519", other))
+                    .is_none(),
+                "{target}/{cat}: 과거 범주 다름"
+            );
+            // 음성: 다른 serial 의 과거 기록은 증거가 아니다.
+            assert!(
+                deterministic_unavailable_reason(spec, "290519", err, &prior_one("111111", err))
+                    .is_none(),
+                "{target}/{cat}: 다른 serial 의 과거 기록"
+            );
+        }
+
+        // 음성: 행렬 밖 (타깃×범주) 조합은 과거 같은 범주 기록이 있어도 분류하지 않는다.
+        for (target, err) in [
+            (
+                "ordin",
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 500 Internal Server Error",
+            ),
+            (
+                "law",
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 500 Internal Server Error",
+            ),
+            (
+                "thdCmp_cite",
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: XML parse error: boom",
+            ),
+            (
+                "ordin",
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: received HTML instead of API XML",
+            ),
+            (
+                "lsStmd",
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 500 Internal Server Error",
+            ),
+            (
+                "eflaw_current",
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: XML parse error: boom",
+            ),
+            (
+                "baiPvcs",
+                "failed after 6 attempts for https://example.test/DRF/lawService.do: XML parse error: boom",
+            ),
+        ] {
+            let spec = find_target(target).unwrap();
+            assert!(
+                deterministic_unavailable_reason(spec, "290519", err, &prior_one("290519", err))
+                    .is_none(),
+                "{target}: 행렬 밖 조합은 분류하지 않는다: {err}"
+            );
+        }
+
+        // 음성: serial_drift 는 과거와 got serial 까지 같아야 한다.
+        let ls = find_target("lsStmd").unwrap();
+        let now = "body serial mismatch on <법령일련번호>: expected '290519', got '293987'";
+        let before_other = "body serial mismatch on <법령일련번호>: expected '290519', got '294000'";
+        assert!(deterministic_unavailable_reason(ls, "290519", now, &prior_one("290519", before_other))
+            .is_none());
+
+        // 음성: 일시 오류(429/502/503/504·네트워크)와 날짜/종류 불일치·got 0 은 범주가 없다.
+        for err in [
+            "failed after 6 attempts for https://example.test: HTTP 429",
+            "failed after 6 attempts for https://example.test: HTTP 502 Bad Gateway",
+            "failed after 6 attempts for https://example.test: HTTP 503 Service Unavailable",
+            "failed after 6 attempts for https://example.test: HTTP 504 Gateway Timeout",
+            "error sending request for url (https://example.test): connection refused",
+            "body date mismatch on <시행일자>: expected '20260101', got '20250101'",
+            "body kind mismatch on <법종구분>: expected '법률', got '대통령령'",
+            "body serial mismatch on <법령일련번호>: expected '290519', got '0'",
+        ] {
+            assert!(failure_category(err).is_none(), "범주 없음이어야 한다: {err}");
+        }
+        assert_eq!(failure_category(now), Some("serial_drift"));
+        assert_eq!(failure_category("HTTP 500 Internal Server Error"), Some("http_500"));
+        assert_eq!(failure_category("HTTP 404 Not Found"), Some("http_404"));
+        assert_eq!(failure_category("received HTML instead of API XML"), Some("html"));
+        assert_eq!(failure_category("XML parse error: x"), Some("ill_formed_xml"));
+        assert_eq!(failure_category("unclosed XML tag"), Some("ill_formed_xml"));
+        assert_eq!(failure_category("unexpected closing tag"), Some("ill_formed_xml"));
+    }
+
+    /// #119: 과거 실패 기록은 같은 스냅샷과 reuse_from 양쪽에서 읽고, 깨진 JSONL 은
+    /// 오류로 멈춘다(fail-closed).
+    #[test]
+    fn issue_119_load_prior_failures_reads_both_dirs_and_fails_closed() {
+        let tmp = std::env::temp_dir().join(format!("klaw_119_prior_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let out = tmp.join("snap/ordin");
+        let prev = tmp.join("prev/ordin");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&prev).unwrap();
+        std::fs::write(
+            out.join("failed.jsonl"),
+            "{\"serial\":\"2204403\",\"name\":\"a\",\"error\":\"HTTP 404\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            prev.join("failed.jsonl"),
+            "{\"serial\":\"2204403\",\"name\":\"a\",\"error\":\"HTTP 404\"}\n{\"serial\":\"2200181\",\"name\":\"b\",\"error\":\"HTTP 500\"}\n",
+        )
+        .unwrap();
+        let map = load_prior_failures(&out, Some(&prev)).unwrap();
+        assert_eq!(map.get("2204403").map(Vec::len), Some(2));
+        assert_eq!(map.get("2200181").map(Vec::len), Some(1));
+        assert!(load_prior_failures(&out, None).unwrap().get("2200181").is_none());
+        // 깨진 JSONL 은 조용히 버리지 않는다.
+        std::fs::write(out.join("failed.jsonl"), "not json\n").unwrap();
+        assert!(load_prior_failures(&out, Some(&prev)).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// #119: unavailable 기록의 범주(새 필드·구 기록의 `[범주]` 접두사·명시 unavailable)와
+    /// status 의 `unavailable_items` 전건 serial 정렬.
+    #[test]
+    fn issue_119_unavailable_records_carry_category_and_status_items_sorted() {
+        let tmp = std::env::temp_dir().join(format!("klaw_119_unavail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let p = tmp.join("unavailable.jsonl");
+        let lines = [
+            r#"{"serial":"B","name":"b","reason":"[http_500] deterministic upstream failure repeated from prior run: HTTP 500","eff":"20260101","route":"law"}"#,
+            r#"{"serial":"A","name":"a","reason":"일치하는 법령이 없습니다","eff":"20260101","route":"law"}"#,
+            r#"{"serial":"C","name":"c","reason":"[http_404] deterministic upstream failure repeated from prior run: HTTP 404","category":"http_404","eff":"20260101","route":"law"}"#,
+        ];
+        std::fs::write(&p, format!("{}\n", lines.join("\n"))).unwrap();
+        let map = load_unavailable(&p).unwrap();
+        let cat_of = |serial: &str| {
+            map.get(&unavail_key(serial, "20260101", ROUTE_LAW))
+                .map(|e| e.category.clone())
+        };
+        assert_eq!(cat_of("A").as_deref(), Some("explicit_unavailable"));
+        assert_eq!(cat_of("B").as_deref(), Some("http_500"));
+        assert_eq!(cat_of("C").as_deref(), Some("http_404"));
+        assert!(unavailable_hit(&map, "A", "20260101", ROUTE_LAW));
+        assert!(!unavailable_hit(&map, "A", "20270101", ROUTE_LAW));
+        let items = load_unavailable_status_items(&p).unwrap();
+        let serials: Vec<&str> = items.iter().map(|v| v["serial"].as_str().unwrap()).collect();
+        assert_eq!(serials, vec!["A", "B", "C"], "serial 정렬");
+        assert_eq!(items[0]["category"], "explicit_unavailable");
+        assert_eq!(items[1]["category"], "http_500");
+        assert_eq!(items[2]["category"], "http_404");
+        assert!(items[1]["reason"].as_str().unwrap().starts_with("[http_500]"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// #119: 모의 DRF 서버 — 주어진 타깃의 목록은 200(list_xml), 본문은 body_xml(Some 이면 200,
+    /// None 이면 HTTP 404)로 응답한다.
+    async fn spawn_target_body_server(
+        target: &'static str,
+        list_xml: &'static str,
+        body_xml: Option<&'static str>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}/DRF");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path_q = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("");
+                    let parsed = Url::parse(&format!("http://localhost{path_q}")).unwrap();
+                    let qp: HashMap<String, String> =
+                        parsed.query_pairs().into_owned().collect();
+                    let got_target = qp.get("target").map(String::as_str).unwrap_or("");
+                    let ok_xml = |xml: &str| {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            xml.len(),
+                            xml
+                        )
+                    };
+                    let not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+                    let resp = if parsed.path() == "/DRF/lawSearch.do" && got_target == target {
+                        ok_xml(list_xml)
+                    } else if parsed.path() == "/DRF/lawService.do" && got_target == target {
+                        match body_xml {
+                            Some(xml) => ok_xml(xml),
+                            None => not_found,
+                        }
+                    } else {
+                        not_found
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (base, handle)
+    }
+
+    const ORDIN_119_LIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?><OrdinSearch><totalCnt>1</totalCnt><law><자치법규일련번호>2204403</자치법규일련번호><자치법규ID>38888</자치법규ID><자치법규명>시험조례</자치법규명><자치법규종류>조례</자치법규종류><시행일자>20260101</시행일자></law></OrdinSearch>"#;
+
+    /// #119: prior failed.jsonl 에 같은 serial·같은 범주(http_404) 기록이 있으면 ordin 404 1건이
+    /// unavailable 로 분류되어 phase=done, status unavailable_items 전건 기록,
+    /// unavailable.jsonl 에 category 가 남는다. 두 번째 실행의 known_unavail 건너뛰기도
+    /// status 에 전건 기록된다.
+    #[tokio::test]
+    async fn issue_119_prior_failure_turns_ordin_404_into_recorded_unavailable() {
+        let (base, srv) = spawn_target_body_server("ordin", ORDIN_119_LIST, None).await;
+        let tmp = std::env::temp_dir().join(format!("klaw_119_ordin_prior_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("ordin")).unwrap();
+        // 이전 실행이 남긴 같은 serial·같은 범주의 실패 기록.
+        let prior_error = "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 404 Not Found";
+        std::fs::write(
+            snap.join("ordin/failed.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"serial": "2204403", "name": "시험조례", "error": prior_error})
+            ),
+        )
+        .unwrap();
+
+        let cfg = fetch_cfg(base, snap.clone());
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(50.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("ordin").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap();
+
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap.join("status.json")).unwrap())
+                .unwrap();
+        let ordin = &st["ordin"];
+        assert_eq!(ordin["phase"], "done", "{ordin}");
+        assert_eq!(ordin["unavailable"], 1, "{ordin}");
+        assert_eq!(ordin["failed"], 0, "{ordin}");
+        let items = ordin["unavailable_items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{ordin}");
+        assert_eq!(items[0]["serial"], "2204403");
+        assert_eq!(items[0]["category"], "http_404");
+        let reason = items[0]["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with("[http_404] deterministic upstream failure repeated from prior run:"),
+            "{reason}"
+        );
+        let rec_line = std::fs::read_to_string(snap.join("ordin/unavailable.jsonl"))
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        let rec: serde_json::Value = serde_json::from_str(&rec_line).unwrap();
+        assert_eq!(rec["serial"], "2204403");
+        assert_eq!(rec["category"], "http_404");
+        assert!(
+            !snap.join("ordin/failed.jsonl").exists(),
+            "분류된 실패는 failed.jsonl 에 남지 않는다"
+        );
+
+        // 두 번째 실행: 기록된 serial 은 known_unavail 로 건너뛰지만 status 에는 전건 남는다.
+        run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("ordin").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap();
+        let st2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap.join("status.json")).unwrap())
+                .unwrap();
+        assert_eq!(st2["ordin"]["phase"], "done", "{}", st2["ordin"]);
+        assert_eq!(st2["ordin"]["unavailable"], 1);
+        assert_eq!(st2["ordin"]["unavailable_items"].as_array().unwrap().len(), 1);
+        assert_eq!(st2["ordin"]["unavailable_items"][0]["serial"], "2204403");
+        assert_eq!(st2["ordin"]["unavailable_items"][0]["category"], "http_404");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// #119: prior 증거가 없는 같은 ordin 404 는 failed/incomplete 로 남는다(일시 오류를
+    /// unavailable 로 굳히지 않는다). 재시도 백오프(6회, 약 47초)가 길지만 같은 404 의
+    /// 양성·음성 양쪽을 실제 경로로 확인한다.
+    #[tokio::test]
+    async fn issue_119_ordin_404_without_prior_evidence_stays_failed_incomplete() {
+        let (base, srv) = spawn_target_body_server("ordin", ORDIN_119_LIST, None).await;
+        let tmp = std::env::temp_dir().join(format!("klaw_119_ordin_noprior_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("ordin")).unwrap();
+
+        let cfg = fetch_cfg(base, snap.clone());
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(50.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let err = run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("ordin").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("incomplete"), "{err}");
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap.join("status.json")).unwrap())
+                .unwrap();
+        let ordin = &st["ordin"];
+        assert_eq!(ordin["phase"], "incomplete", "{ordin}");
+        assert_eq!(ordin["failed"], 1, "{ordin}");
+        assert_eq!(ordin["unavailable"], 0, "{ordin}");
+        assert_eq!(ordin["unavailable_items"].as_array().unwrap().len(), 0);
+        assert!(!snap.join("ordin/unavailable.jsonl").exists());
+        let failed = std::fs::read_to_string(snap.join("ordin/failed.jsonl")).unwrap();
+        assert!(failed.contains("HTTP 404"), "{failed}");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    const LSSTMD_119_LIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?><LsStmdSearch><totalCnt>1</totalCnt><law><법령일련번호>290519</법령일련번호><법령ID>001234</법령ID><법령명>시험법</법령명><법령구분명>법률</법령구분명><시행일자>20261002</시행일자></law></LsStmdSearch>"#;
+    const LSSTMD_119_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보><법령일련번호>293987</법령일련번호><법령ID>001234</법령ID><법령명_한글>시험법</법령명_한글><시행일자>20270101</시행일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조 목적</조문내용></조문단위></조문></법령>"#;
+
+    /// #119: lsStmd serial 드리프트는 과거 같은 got serial 기록이 있을 때만 unavailable
+    /// (category=serial_drift) 로 분류되고 phase=done 이 된다. 본문은 한 번에 받으므로 빠르다.
+    #[tokio::test]
+    async fn issue_119_lsstmd_serial_drift_with_prior_evidence_becomes_unavailable() {
+        let (base, srv) =
+            spawn_target_body_server("lsStmd", LSSTMD_119_LIST, Some(LSSTMD_119_BODY)).await;
+        let tmp = std::env::temp_dir().join(format!("klaw_119_lsstmd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("lsStmd")).unwrap();
+        let prior_error = "body serial mismatch on <법령일련번호>: expected '290519', got '293987'";
+        std::fs::write(
+            snap.join("lsStmd/failed.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"serial": "290519", "name": "시험법", "error": prior_error})
+            ),
+        )
+        .unwrap();
+
+        let cfg = fetch_cfg(base, snap.clone());
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(50.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("lsStmd").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap();
+
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap.join("status.json")).unwrap())
+                .unwrap();
+        let s = &st["lsStmd"];
+        assert_eq!(s["phase"], "done", "{s}");
+        assert_eq!(s["unavailable"], 1, "{s}");
+        assert_eq!(s["failed"], 0, "{s}");
+        assert_eq!(s["unavailable_items"][0]["serial"], "290519");
+        assert_eq!(s["unavailable_items"][0]["category"], "serial_drift");
+        let reason = s["unavailable_items"][0]["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with("[unavailable_drift] catalog serial 290519 but body serial 293987"),
+            "{reason}"
+        );
+        assert!(
+            !snap.join("lsStmd/body/290519.xml").exists(),
+            "드리프트 본문을 현재 카탈로그 본문으로 쓰면 안 된다"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    const BAIPVCS_119_LIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?><BaiPvcsSearch><totalCnt>1</totalCnt><baiPvcs><감사원사전컨설팅의견서일련번호>5001</감사원사전컨설팅의견서일련번호><의견서명>시험 의견서</의견서명><접수번호>제2026-1호</접수번호><회신일자>20260101</회신일자></baiPvcs></BaiPvcsSearch>"#;
+    const BAIPVCS_119_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?><BaiPvcsService><감사원사전컨설팅의견서일련번호>5001</감사원사전컨설팅의견서일련번호><회신일자>20260101</회신일자><의견서명>시험 의견서</의견서명><내용>R&D 사업 & 추진 계획</내용></BaiPvcsService>"#;
+
+    /// #119: baiPvcs 본문 텍스트의 bare `&` 는 이스케이프 재파싱이 전건 대조(Valid)를
+    /// 통과할 때만 수리본을 본문 파일에 쓰고 phase=done 이 된다. 원본 ill-formed 를
+    /// 본문으로 쓰지 않는다.
+    #[tokio::test]
+    async fn issue_119_bai_pvcs_bare_ampersand_body_is_repaired_and_written() {
+        let (base, srv) =
+            spawn_target_body_server("baiPvcs", BAIPVCS_119_LIST, Some(BAIPVCS_119_BODY)).await;
+        let tmp = std::env::temp_dir().join(format!("klaw_119_baipvcs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("baiPvcs")).unwrap();
+
+        let cfg = fetch_cfg(base, snap.clone());
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(50.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("baiPvcs").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap();
+
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap.join("status.json")).unwrap())
+                .unwrap();
+        assert_eq!(st["baiPvcs"]["phase"], "done", "{}", st["baiPvcs"]);
+        assert_eq!(st["baiPvcs"]["failed"], 0, "{}", st["baiPvcs"]);
+        let body = std::fs::read_to_string(snap.join("baiPvcs/body/5001.xml")).unwrap();
+        assert!(body.contains("R&amp;D 사업 &amp; 추진 계획"), "{body}");
+        assert!(matches!(validate_xml(body.as_bytes()), XmlVerdict::Valid));
+        let manifest = std::fs::read_to_string(snap.join("baiPvcs/manifest.jsonl")).unwrap();
+        assert_eq!(manifest.lines().count(), 1);
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

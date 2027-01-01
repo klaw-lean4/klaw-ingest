@@ -612,6 +612,120 @@ fn prec_dangi_date_allowed(
     saw_serial
 }
 
+/// `ftc`/`ppc` 위원회 본문은 날짜 필드를 두 개 갖는다. 목록의 시행일자(`eff`)는
+/// 본문의 대체 날짜 필드(`ftc`=`결정일자`, `ppc`=`의결연월일`)와 일치하는데, 날짜
+/// 대조 루프는 먼저 나오는 `의결일자` 를 보고 불일치로 거부해 왔다 (#119, 2026-12-31
+/// 스냅샷 ftc 11건·ppc 7건 전건이 이 형태). 허용 범위를 최소로 좁힌다:
+///
+/// - 타깃은 `ftc`/`ppc` 뿐이다. 다른 위원회(`decc` 등)의 날짜는 정확 일치를 유지한다.
+/// - 대체 태그 값이 존재하고 전부 카탈로그 `eff` 와 정확히 같아야 한다(다른 값 혼입 거부).
+/// - 버전 신원은 `<결정문일련번호>` 다. 태그가 실제로 존재해 전부 카탈로그와 일치할
+///   때만 허용한다(태그 없음·불일치 거부).
+/// - 본문에 `의결일자` 값이 있으면 전부 8자리 날짜로 해석 가능해야 한다(해석 불가
+///   값 혼입 거부).
+///
+/// 대체 필드의 정확 일치와 결정문일련번호 일치가 모두 검증 가능한 날짜 근거이므로
+/// 출처가 확인되지 않은 캐시(`require_xml_date`)에도 `law` 허용과 달리 이 검사는
+/// 그대로 허용한다.
+fn committee_alt_date_allowed(
+    spec: &TargetSpec,
+    top_fields: &HashMap<String, Vec<String>>,
+    item: &CatalogItem,
+    expected_serial: &str,
+    want_ymd: &str,
+) -> bool {
+    let alt_tag = match spec.dir_name {
+        "ftc" => "결정일자",
+        "ppc" => "의결연월일",
+        _ => return false,
+    };
+    if !is_valid_ymd8(want_ymd) {
+        return false;
+    }
+    let Some(alt_vals) = top_fields.get(alt_tag).filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    if !alt_vals
+        .iter()
+        .all(|v| norm_ymd8(v).as_deref() == Some(want_ymd))
+    {
+        return false;
+    }
+    let Some(serial_vals) = top_fields
+        .get("결정문일련번호")
+        .filter(|v| !v.is_empty())
+    else {
+        return false;
+    };
+    if !serial_vals
+        .iter()
+        .all(|v| serial_matches_item(v, expected_serial, item))
+    {
+        return false;
+    }
+    if let Some(vals) = top_fields.get("의결일자") {
+        if vals.iter().any(|v| norm_ymd8(v).is_none()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `ordin` 카탈로그 `eff`(목록 시행일자)와 본문 `<시행일자>` 가 다른 드리프트를
+/// 좁게 허용한다 (#119, 2026-12-31 스냅샷 2200181: 목록 20261221 vs 본문 20270101,
+/// 자치법규ID·일련번호 일치). 허용 범위를 최소로 좁힌다:
+///
+/// - 타깃은 `ordin` 뿐이고, 본문 시행일자가 카탈로그 `eff` 보다 **큰**(새 시행일)
+///   방향만 허용한다. 본문 < eff 방향은 거부한다(실측은 본문이 새 시행일인 경우뿐).
+/// - 두 날짜가 모두 실제 달력 날짜여야 하고 서로 달라야 한다.
+/// - 시행일자 값이 하나로 확정되지 않으면(다른 값·해석 불가 값 혼입) 허용하지 않는다.
+/// - 버전 신원은 `<자치법규일련번호>`·`<자치법규ID>` 다. 두 태그가 실제로 존재해
+///   전부 카탈로그와 일치하고 `item.law_id` 가 비어 있지 않을 때만 허용한다.
+/// - `law` 허용과 마찬가지로 출처가 확인되지 않은 캐시(`require_xml_date`)에는
+///   적용하지 않는다.
+fn ordin_body_date_drift_allowed(
+    spec: &TargetSpec,
+    top_fields: &HashMap<String, Vec<String>>,
+    item: &CatalogItem,
+    expected_serial: &str,
+    want_ymd: &str,
+    body_ymd: &str,
+    date_vals: &[String],
+) -> bool {
+    if spec.dir_name != "ordin"
+        || !is_valid_ymd8(want_ymd)
+        || !is_valid_ymd8(body_ymd)
+        || body_ymd <= want_ymd
+    {
+        return false;
+    }
+    if date_vals
+        .iter()
+        .any(|v| norm_ymd8(v).as_deref() != Some(body_ymd))
+    {
+        return false;
+    }
+    let Some(serial_vals) = top_fields
+        .get("자치법규일련번호")
+        .filter(|v| !v.is_empty())
+    else {
+        return false;
+    };
+    if !serial_vals
+        .iter()
+        .all(|v| serial_matches_item(v, expected_serial, item))
+    {
+        return false;
+    }
+    if item.law_id.is_empty() {
+        return false;
+    }
+    let Some(id_vals) = top_fields.get("자치법규ID").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    id_vals.iter().all(|v| v == &item.law_id)
+}
+
 /// `admrul` 카탈로그의 종류(`행정규칙종류`)는 기관명이 붙은 형태(예: 기관명+`훈령`)이고
 /// 본문 `<행정규칙종류>` 는 종류만 담아 정확 일치가 성립하지 않는다 (#14).
 /// 허용 범위를 최소로 좁힌다:
@@ -919,6 +1033,128 @@ fn body_serial_tags(spec: &TargetSpec) -> &'static [&'static str] {
     }
 }
 
+/// `&` 로 시작하는 유효한 XML 엔티티/문자 참조의 길이(바이트). 유효하지 않으면 `None`.
+fn entity_ref_len(bytes: &[u8]) -> Option<usize> {
+    debug_assert_eq!(bytes.first(), Some(&b'&'));
+    for name in [
+        &b"&amp;"[..],
+        &b"&lt;"[..],
+        &b"&gt;"[..],
+        &b"&quot;"[..],
+        &b"&apos;"[..],
+    ] {
+        if bytes.starts_with(name) {
+            return Some(name.len());
+        }
+    }
+    let rest = bytes.strip_prefix(b"&#")?;
+    if let Some(hex) = rest.strip_prefix(b"x").or_else(|| rest.strip_prefix(b"X")) {
+        let digits = hex.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+        return (digits > 0 && hex.get(digits) == Some(&b';')).then_some(3 + digits + 1);
+    }
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    (digits > 0 && rest.get(digits) == Some(&b';')).then_some(2 + digits + 1)
+}
+
+fn find_seq(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    if from >= hay.len() || needle.is_empty() {
+        return None;
+    }
+    hay[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|p| p + from)
+}
+
+/// `<` 로 시작하는 태그(또는 종료 태그)의 끝 다음 위치. 따옴표 안의 `>` 는 태그 끝이 아니다.
+fn tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    return Some(i + 1);
+                } else if b == b'<' {
+                    // 정상 태그가 끊긴 경우: 다음 `<` 전까지를 태그로 본다.
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// XML 텍스트 구간의 bare `&`(유효한 엔티티 참조가 아닌 것)만 `&amp;` 로 바꾼다 (#119).
+/// CDATA 구간·주석·처리 명령(PI)·태그(속성 포함) 안은 원문 그대로 둔다.
+/// 바꾼 것이 없으면 `None`.
+fn escape_bare_ampersands(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() + 16);
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'<' {
+            let end = if bytes[i..].starts_with(b"<!--") {
+                find_seq(bytes, i + 4, b"-->").map(|p| p + 3)
+            } else if bytes[i..].starts_with(b"<![CDATA[") {
+                find_seq(bytes, i + 9, b"]]>").map(|p| p + 3)
+            } else if bytes[i..].starts_with(b"<?") {
+                find_seq(bytes, i + 2, b"?>").map(|p| p + 2)
+            } else if bytes[i..].starts_with(b"<!") {
+                find_seq(bytes, i + 2, b">").map(|p| p + 1)
+            } else {
+                tag_end(bytes, i)
+            };
+            let end = end.unwrap_or(bytes.len()).max(i + 1);
+            out.extend_from_slice(&bytes[i..end]);
+            i = end;
+            continue;
+        }
+        if b == b'&' {
+            if let Some(len) = entity_ref_len(&bytes[i..]) {
+                out.extend_from_slice(&bytes[i..i + len]);
+                i += len;
+            } else {
+                out.extend_from_slice(b"&amp;");
+                changed = true;
+                i += 1;
+            }
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    changed.then_some(out)
+}
+
+/// `baiPvcs` 본문 ill-formed 의 원인인 텍스트 구간 bare `&`(예: `R&D`)만 이스케이프해
+/// 다시 검증한다 (#119). `spec` 이 `baiPvcs` 가 아니면 `None`.
+/// 이스케이프본이 `validate_body_xml(..., check_meta=true)` 에서 `Valid` 일 때만
+/// (신원·날짜·종류 전건 대조 통과가 조건) 수리본을 돌려준다.
+pub fn repair_bai_pvcs_body(
+    bytes: &[u8],
+    spec: &TargetSpec,
+    item: &CatalogItem,
+    expected_serial: &str,
+) -> Option<Vec<u8>> {
+    if spec.dir_name != "baiPvcs" {
+        return None;
+    }
+    let repaired = escape_bare_ampersands(bytes)?;
+    (validate_body_xml(&repaired, spec, item, expected_serial, true) == XmlVerdict::Valid)
+        .then_some(repaired)
+}
+
 /// 본문 XML 이 오류 페이로드나 목록 응답이 아닌 실제 본문 구조를 갖추고 있으며,
 /// 목록 항목(`CatalogItem`)의 신원(serial/law_id, `check_meta` 시 종류·시행/선고일)과 일치하는지 검증한다 (#588, #767).
 pub fn validate_body_xml(
@@ -1155,6 +1391,22 @@ pub fn validate_body_xml_with_date_policy(
         ));
     }
 
+    // 0.5 `lsStmd` 빈 placeholder 본문(serial 0 + 빈 법령명)은 상류가 실제 법령 본문을
+    // 만들지 못한 결정적 결함이다 (#119). 대조와 분류가 필요 없이 패턴 자체가
+    // 결정적이므로 반복 증거 없이 Unavailable 로 돌려 unavailable.jsonl 에 남긴다.
+    // 이름이 있는 serial 0 이나 다른 타깃의 serial 0 은 아래 기존 serial 대조가 거부한다.
+    if spec.dir_name == "lsStmd"
+        && top_fields
+            .get("법령일련번호")
+            .is_some_and(|vals| vals.len() == 1 && vals[0] == "0")
+        && !top_fields.contains_key("법령명")
+        && !top_fields.contains_key("법령명_한글")
+    {
+        return XmlVerdict::Unavailable(format!(
+            "[lsstmd_placeholder] empty placeholder body (serial 0, empty name) for catalog serial '{expected_serial}'"
+        ));
+    }
+
     // 1. 본문 일련번호(serial) 대조 — `law_id` 와 섞어 인정하지 않는다 (#767).
     if spec.dir_name != "lsDelegated" {
         for &stag in body_serial_tags(spec) {
@@ -1279,8 +1531,20 @@ pub fn validate_body_xml_with_date_policy(
                                     &want_ymd,
                                     &ymds[0],
                                     vals,
-                                ) || (!require_xml_date
-                                    && law_body_date_differs_from_catalog_eff_allowed(
+                                )
+                                // ftc/ppc: 목록 eff 는 대체 날짜 필드(결정일자/의결연월일)와
+                                // 일치하고 본문 의결일자는 다른 날짜일 수 있다. 대체 필드 정확
+                                // 일치와 결정문일련번호 일치가 검증 가능한 날짜 근거이므로
+                                // 출처 미확인 캐시(require_xml_date)에도 허용한다 (#119).
+                                || committee_alt_date_allowed(
+                                    spec,
+                                    &top_fields,
+                                    item,
+                                    expected_serial,
+                                    &want_ymd,
+                                )
+                                || (!require_xml_date
+                                    && (law_body_date_differs_from_catalog_eff_allowed(
                                         spec,
                                         &top_fields,
                                         item,
@@ -1288,7 +1552,15 @@ pub fn validate_body_xml_with_date_policy(
                                         &want_ymd,
                                         &ymds[0],
                                         vals,
-                                    ))
+                                    ) || ordin_body_date_drift_allowed(
+                                        spec,
+                                        &top_fields,
+                                        item,
+                                        expected_serial,
+                                        &want_ymd,
+                                        &ymds[0],
+                                        vals,
+                                    )))
                                 {
                                     matched_xml_date = true;
                                     break;
@@ -3345,5 +3617,326 @@ mod tests {
             parse_list_page(multi_root_list.as_bytes(), law_spec).is_err(),
             "다중 루트 목록 XML 은 거부되어야 함"
         );
+    }
+
+    fn item_119(serial: &str, law_id: &str, kind: &str, eff: &str) -> CatalogItem {
+        CatalogItem {
+            serial: serial.to_string(),
+            body_id: None,
+            law_id: law_id.to_string(),
+            name: "시험 문서".to_string(),
+            kind: kind.to_string(),
+            eff: eff.to_string(),
+            source: None,
+            detail_link: None,
+            org_name: None,
+            org_code: None,
+            evt_kind: None,
+            evt_kind_code: None,
+        }
+    }
+
+    #[test]
+    fn committee_alt_date_allowed_only_with_alt_field_and_identity() {
+        // #119: ftc/ppc 목록 eff 는 본문 대체 날짜 필드(ftc=결정일자, ppc=의결연월일)와
+        // 일치하고 검증은 의결일자와 비교해 왔다. 대체 필드 정확 일치 + 결정문일련번호
+        // 일치 + 의결일자 해석 가능일 때만 허용한다 (INV-10).
+        let ftc = find_target("ftc").unwrap();
+        let ppc = find_target("ppc").unwrap();
+        let decc = find_target("decc").unwrap();
+        let item = item_119("9001", "", "", "20260601");
+        let ftc_body = |decided: &str, decision: &str, serial: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><FtcService><결정문일련번호>{serial}</결정문일련번호><의결일자>{decided}</의결일자><결정일자>{decision}</결정일자><사건명>시험 건</사건명><주문>주문 내용입니다.</주문></FtcService>"#
+            )
+        };
+
+        // 양성: 의결일자(20260101) != eff, 결정일자(20260601) == eff, 신원 일치.
+        let ok = ftc_body("20260101", "20260601", "9001");
+        assert_eq!(
+            validate_body_xml(ok.as_bytes(), ftc, &item, "9001", true),
+            XmlVerdict::Valid
+        );
+        // 양성: 출처 미확인 캐시(require_xml_date)에도 대체 필드 정확 일치+신원이
+        // 검증 가능한 날짜 근거이므로 허용한다.
+        assert_eq!(
+            validate_body_xml_with_date_policy(ok.as_bytes(), ftc, &item, "9001", true, true),
+            XmlVerdict::Valid
+        );
+        // 양성 대조: 의결일자 == eff 인 기존 정확 일치는 그대로 통과한다.
+        assert_eq!(
+            validate_body_xml(
+                ftc_body("20260601", "20260601", "9001").as_bytes(),
+                ftc,
+                &item,
+                "9001",
+                true
+            ),
+            XmlVerdict::Valid
+        );
+
+        // 음성: 대체 필드 불일치.
+        for (label, body) in [
+            ("alt_mismatch", ftc_body("20260101", "20260102", "9001")),
+            (
+                "alt_mixed",
+                r#"<?xml version="1.0" encoding="UTF-8"?><FtcService><결정문일련번호>9001</결정문일련번호><의결일자>20260101</의결일자><결정일자>20260601</결정일자><결정일자>20250101</결정일자><주문>주문 내용입니다.</주문></FtcService>"#.to_string(),
+            ),
+            (
+                "decided_unparseable_mixed",
+                r#"<?xml version="1.0" encoding="UTF-8"?><FtcService><결정문일련번호>9001</결정문일련번호><의결일자>20260101</의결일자><의결일자>미정</의결일자><결정일자>20260601</결정일자><주문>주문 내용입니다.</주문></FtcService>"#.to_string(),
+            ),
+            (
+                "missing_alt_tag",
+                r#"<?xml version="1.0" encoding="UTF-8"?><FtcService><결정문일련번호>9001</결정문일련번호><의결일자>20260101</의결일자><주문>주문 내용입니다.</주문></FtcService>"#.to_string(),
+            ),
+            (
+                "alt_not_calendar_date",
+                ftc_body("20260101", "20260230", "9001"),
+            ),
+        ] {
+            let verdict = validate_body_xml(body.as_bytes(), ftc, &item, "9001", true);
+            assert!(
+                matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body date mismatch")),
+                "{label} 은 거부되어야 함: {verdict:?}"
+            );
+        }
+
+        // 음성: 신원(결정문일련번호) 불일치는 본문 serial 대조에서 거부된다.
+        let wrong_serial = ftc_body("20260101", "20260601", "9999");
+        assert!(matches!(
+            validate_body_xml(wrong_serial.as_bytes(), ftc, &item, "9001", true),
+            XmlVerdict::ApiError(_)
+        ));
+
+        // 함수 직접 단위 테스트: 신원 태그 없음·불일치·다른 위원회는 허용하지 않는다.
+        let mut fields: HashMap<String, Vec<String>> = HashMap::new();
+        fields.insert("의결일자".to_string(), vec!["20260101".to_string()]);
+        fields.insert("결정일자".to_string(), vec!["20260601".to_string()]);
+        assert!(
+            !committee_alt_date_allowed(ftc, &fields, &item, "9001", "20260601"),
+            "결정문일련번호 태그가 없으면 허용하지 않는다"
+        );
+        fields.insert("결정문일련번호".to_string(), vec!["9999".to_string()]);
+        assert!(
+            !committee_alt_date_allowed(ftc, &fields, &item, "9001", "20260601"),
+            "결정문일련번호 불일치는 허용하지 않는다"
+        );
+        fields.insert("결정문일련번호".to_string(), vec!["9001".to_string()]);
+        assert!(committee_alt_date_allowed(ftc, &fields, &item, "9001", "20260601"));
+        assert!(
+            !committee_alt_date_allowed(decc, &fields, &item, "9001", "20260601"),
+            "ftc/ppc 외 타깃은 대체 날짜를 허용하지 않는다"
+        );
+
+        // ppc 대체 태그는 의결연월일이다.
+        let ppc_item = item_119("9101", "", "", "20260615");
+        let ppc_body = |decided: &str, ym: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><PpcService><결정문일련번호>9101</결정문일련번호><의결일자>{decided}</의결일자><의결연월일>{ym}</의결연월일><사건명>시험 건</사건명><주문>주문 내용입니다.</주문></PpcService>"#
+            )
+        };
+        assert_eq!(
+            validate_body_xml(
+                ppc_body("20260101", "20260615").as_bytes(),
+                ppc,
+                &ppc_item,
+                "9101",
+                true
+            ),
+            XmlVerdict::Valid
+        );
+        let ppc_mismatch = validate_body_xml(
+            ppc_body("20260101", "20260616").as_bytes(),
+            ppc,
+            &ppc_item,
+            "9101",
+            true,
+        );
+        assert!(
+            matches!(&ppc_mismatch, XmlVerdict::ApiError(m) if m.contains("body date mismatch")),
+            "ppc 대체 필드 불일치는 거부: {ppc_mismatch:?}"
+        );
+
+        // 음성: 다른 위원회(decc)는 결정일자가 eff 와 같아도 대체 허용이 없다.
+        let decc_item = item_119("9002", "", "", "20260601");
+        let decc_body = r#"<?xml version="1.0" encoding="UTF-8"?><DeccService><행정심판례일련번호>9002</행정심판례일련번호><의결일자>20260101</의결일자><결정일자>20260601</결정일자><재결요지>재결 요지입니다.</재결요지></DeccService>"#;
+        let decc_verdict = validate_body_xml(decc_body.as_bytes(), decc, &decc_item, "9002", true);
+        assert!(
+            matches!(&decc_verdict, XmlVerdict::ApiError(m) if m.contains("body date mismatch")),
+            "decc 는 정확 일치를 유지해야 함: {decc_verdict:?}"
+        );
+    }
+
+    #[test]
+    fn bai_pvcs_bare_ampersand_repair_requires_valid_repaired_body_and_identity() {
+        // #119: baiPvcs 본문 텍스트 구간의 bare `&`(R&D 등)만 이스케이프해 재파싱하고
+        // 신원·날짜·종류 전건 대조(check_meta=true)를 통과할 때만 수리본을 돌려준다 (INV-10).
+        let spec = find_target("baiPvcs").unwrap();
+        let item = item_119("5001", "5001", "제2026-1호", "20260101");
+        let body = |serial: &str, text: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><BaiPvcsService><감사원사전컨설팅의견서일련번호>{serial}</감사원사전컨설팅의견서일련번호><회신일자>20260101</회신일자><의견서명>시험 의견서</의견서명><내용>{text}</내용></BaiPvcsService>"#
+            )
+        };
+
+        // 양성: 텍스트 구간의 R&D 와 & 를 &amp; 로 바꾸면 신원·날짜 대조를 통과한다.
+        let raw = body("5001", "R&D 사업 & 추진 계획");
+        assert!(matches!(validate_xml(raw.as_bytes()), XmlVerdict::Invalid(_)));
+        let repaired = repair_bai_pvcs_body(raw.as_bytes(), spec, &item, "5001")
+            .expect("이스케이프 후 신원 일치 수리본이 나와야 함");
+        let text = String::from_utf8(repaired.clone()).unwrap();
+        assert!(text.contains("R&amp;D 사업 &amp; 추진 계획"), "{text}");
+        assert_eq!(
+            validate_body_xml(&repaired, spec, &item, "5001", true),
+            XmlVerdict::Valid
+        );
+
+        // 음성: serial 불일치.
+        assert!(
+            repair_bai_pvcs_body(body("9999", "R&D 사업").as_bytes(), spec, &item, "5001")
+                .is_none()
+        );
+        // 음성: 다른 타깃에는 적용하지 않는다.
+        let law = find_target("law").unwrap();
+        assert!(repair_bai_pvcs_body(raw.as_bytes(), law, &item, "5001").is_none());
+        // 음성: 태그 닫힘 불일치처럼 bare & 가 아닌 ill-formed 는 수리하지 않는다.
+        let broken = body("5001", "R&D 사업").replace("</내용>", "</다른태그>");
+        assert!(repair_bai_pvcs_body(broken.as_bytes(), spec, &item, "5001").is_none());
+        // 음성: bare & 외에 날짜 불일치가 있으면 수리본도 Valid 가 아니다.
+        let bad_date = body("5001", "R&D 사업").replace("20260101", "20250101");
+        assert!(repair_bai_pvcs_body(bad_date.as_bytes(), spec, &item, "5001").is_none());
+        // 음성: 바꿀 bare & 가 없으면(정상 엔티티·CDATA) 수리본이 없다.
+        assert!(repair_bai_pvcs_body(body("5001", "R&amp;D 사업").as_bytes(), spec, &item, "5001").is_none());
+        assert!(repair_bai_pvcs_body(
+            body("5001", "<![CDATA[R&D 사업]]>").as_bytes(),
+            spec,
+            &item,
+            "5001"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn escape_bare_ampersands_touches_only_text_segments() {
+        // CDATA 안의 & 는 정상 XML 이므로 바꿀 것이 없다.
+        let cdata = r#"<?xml version="1.0" encoding="UTF-8"?><BaiPvcsService><내용><![CDATA[R&D <x> & y]]></내용></BaiPvcsService>"#;
+        assert!(escape_bare_ampersands(cdata.as_bytes()).is_none());
+        // 정상 엔티티/문자 참조만 있으면 바꿀 것이 없다.
+        let ok = r#"<?xml version="1.0" encoding="UTF-8"?><BaiPvcsService><내용>R&amp;D &lt;x&gt; &quot;a&quot; &apos;b&apos; &#38; &#x26;</내용></BaiPvcsService>"#;
+        assert!(escape_bare_ampersands(ok.as_bytes()).is_none());
+        // 텍스트 구간의 bare & 만 &amp; 로 바꾸고 CDATA·주석·PI·태그(속성 포함)는 원문 그대로 둔다.
+        let mixed = "<?xml version=\"1.0\"?><!-- a & b --><?pi x & y?><r attr=\"a&b\"><c><![CDATA[x & y]]></c><t>R&D &amp; &#x41; &foo &#12</t></r>";
+        let fixed = escape_bare_ampersands(mixed.as_bytes()).expect("bare & 가 있으므로 Some");
+        let s = std::str::from_utf8(&fixed).unwrap();
+        assert!(s.contains("<!-- a & b -->"), "{s}");
+        assert!(s.contains("<?pi x & y?>"), "{s}");
+        assert!(s.contains("attr=\"a&b\""), "{s}");
+        assert!(s.contains("<![CDATA[x & y]]>"), "{s}");
+        assert!(
+            s.contains("<t>R&amp;D &amp; &#x41; &amp;foo &amp;#12</t>"),
+            "{s}"
+        );
+        // & 가 없는 문서는 None.
+        assert!(escape_bare_ampersands(b"<r><t>plain text</t></r>").is_none());
+    }
+
+    #[test]
+    fn lsstmd_placeholder_body_is_unavailable_but_named_or_other_target_serial_zero_is_not() {
+        // #119: lsStmd 빈 placeholder(serial 0 + 빈 법령명)만 반복 증거 없이 Unavailable,
+        // 이름이 있거나 다른 타깃의 serial 0 은 기존 serial 불일치 거부를 유지한다 (INV-10).
+        let ls = find_target("lsStmd").unwrap();
+        let item = item_119("290519", "001234", "", "20260101");
+        let placeholder = |name_tag: &str, serial: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보><법령일련번호>{serial}</법령일련번호><법령ID></법령ID><법령명_한글>{name_tag}</법령명_한글><BasicInfo></BasicInfo></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>  </조문내용></조문단위></조문></법령>"#
+            )
+        };
+        // 양성: serial 0 + 빈 법령명 → Unavailable([lsstmd_placeholder]).
+        let verdict = validate_body_xml(placeholder("", "0").as_bytes(), ls, &item, "290519", true);
+        assert!(
+            matches!(&verdict, XmlVerdict::Unavailable(m) if m.starts_with("[lsstmd_placeholder]") && m.contains("290519")),
+            "placeholder 는 Unavailable 이어야 함: {verdict:?}"
+        );
+        // 음성: 이름이 있는 serial 0 → 기존 serial 불일치 거부(ApiError).
+        let named = placeholder("실제법", "0");
+        let verdict = validate_body_xml(named.as_bytes(), ls, &item, "290519", true);
+        assert!(
+            matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body serial mismatch")),
+            "이름 있는 serial 0 은 거부해야 함: {verdict:?}"
+        );
+        // 음성: 다른 serial 불일치(이름 있음).
+        let wrong = placeholder("실제법", "12345");
+        let verdict = validate_body_xml(wrong.as_bytes(), ls, &item, "290519", true);
+        assert!(
+            matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body serial mismatch")),
+            "serial 불일치는 거부해야 함: {verdict:?}"
+        );
+        // 음성: 다른 타깃(law)의 serial 0 은 placeholder 예외가 아니다.
+        let law = find_target("law").unwrap();
+        let law_item = item_119("253527", "001234", "", "20260101");
+        let law_zero = r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보><법령일련번호>0</법령일련번호><법령명_한글></법령명_한글></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조 목적</조문내용></조문단위></조문></법령>"#;
+        let verdict = validate_body_xml(law_zero.as_bytes(), law, &law_item, "253527", true);
+        assert!(
+            matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body serial mismatch")),
+            "다른 타깃의 serial 0 은 거부해야 함: {verdict:?}"
+        );
+    }
+
+    #[test]
+    fn ordin_body_date_drift_allowed_only_upward_with_full_identity() {
+        // #119: ordin 목록 eff 와 본문 시행일자가 다른 드리프트는 본문이 더 새로운
+        // 시행일 방향만, 자치법규일련번호·자치법규ID 일치와 함께 좁게 허용한다 (INV-10).
+        let ordin = find_target("ordin").unwrap();
+        let item = item_119("2200181", "38888", "조례", "20261221");
+        let body = |serial: &str, id: &str, date: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><자치법규><자치법규기본정보><자치법규일련번호>{serial}</자치법규일련번호><자치법규ID>{id}</자치법규ID><자치법규명>시험 조례</자치법규명><자치법규종류>조례</자치법규종류><시행일자>{date}</시행일자></자치법규기본정보><조문><조문내용>제1조 목적</조문내용></조문></자치법규>"#
+            )
+        };
+        // 양성: 본문 시행일자(20270101) > eff(20261221), 신원 일치.
+        let drift = body("2200181", "38888", "20270101");
+        assert_eq!(
+            validate_body_xml(drift.as_bytes(), ordin, &item, "2200181", true),
+            XmlVerdict::Valid
+        );
+        // 양성 대조: 정확 일치.
+        assert_eq!(
+            validate_body_xml(body("2200181", "38888", "20261221").as_bytes(), ordin, &item, "2200181", true),
+            XmlVerdict::Valid
+        );
+        // 음성: 본문 < eff 방향은 거부한다.
+        let older = validate_body_xml(body("2200181", "38888", "20260101").as_bytes(), ordin, &item, "2200181", true);
+        assert!(
+            matches!(&older, XmlVerdict::ApiError(m) if m.contains("body date mismatch")),
+            "본문 < eff 는 거부해야 함: {older:?}"
+        );
+        // 음성: 출처 미확인 캐시(require_xml_date)에는 허용하지 않는다(law 와 동일).
+        let cached = validate_body_xml_with_date_policy(drift.as_bytes(), ordin, &item, "2200181", true, true);
+        assert!(
+            matches!(&cached, XmlVerdict::ApiError(m) if m.contains("body date mismatch")),
+            "require_xml_date 에서는 거부해야 함: {cached:?}"
+        );
+        // 음성: 신원 불일치(자치법규ID).
+        let wrong_id = validate_body_xml(body("2200181", "99999", "20270101").as_bytes(), ordin, &item, "2200181", true);
+        assert!(matches!(wrong_id, XmlVerdict::ApiError(_)), "신원 불일치 거부: {wrong_id:?}");
+        // 음성: 날짜 값 혼입(다른 시행일자).
+        let mixed = body("2200181", "38888", "20270101")
+            .replace("<시행일자>20270101</시행일자>", "<시행일자>20270101</시행일자><시행일자>20250101</시행일자>");
+        let mixed_verdict = validate_body_xml(mixed.as_bytes(), ordin, &item, "2200181", true);
+        assert!(
+            matches!(&mixed_verdict, XmlVerdict::ApiError(m) if m.contains("body date mismatch")),
+            "날짜 혼입은 거부해야 함: {mixed_verdict:?}"
+        );
+        // 직접 단위 테스트: law_id 가 빈 카탈로그는 신원 근거가 없어 허용하지 않는다.
+        let mut fields: HashMap<String, Vec<String>> = HashMap::new();
+        fields.insert("자치법규일련번호".to_string(), vec!["2200181".to_string()]);
+        fields.insert("자치법규ID".to_string(), vec!["38888".to_string()]);
+        let vals = vec!["20270101".to_string()];
+        assert!(ordin_body_date_drift_allowed(ordin, &fields, &item, "2200181", "20261221", "20270101", &vals));
+        let no_law_id = item_119("2200181", "", "조례", "20261221");
+        assert!(!ordin_body_date_drift_allowed(ordin, &fields, &no_law_id, "2200181", "20261221", "20270101", &vals));
+        assert!(!ordin_body_date_drift_allowed(ordin, &fields, &item, "2200181", "20261221", "20260101", &vals));
+        assert!(!ordin_body_date_drift_allowed(ordin, &fields, &item, "2200181", "20261221", "20261221", &vals));
     }
 }
