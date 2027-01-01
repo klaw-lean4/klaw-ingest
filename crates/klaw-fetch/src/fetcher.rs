@@ -466,6 +466,37 @@ fn deterministic_unavailable_reason(
     Some((category, reason))
 }
 
+/// 같은 실행 안에서 본문을 한 번 더 받아 같은 serial 드리프트가 재현되면
+/// unavailable 사유를 돌려준다 (#14).
+///
+/// 2026-12-31 스냅샷 lsStmd 290519 는 과거 실행에서 네트워크 오류로만
+/// 실패해 같은 범주의 반복 증거가 없었고, 드리프트(본문 serial 293987)를
+/// 처음 본 실행에서는 failed 로 남았다. 드리프트는 본문 신원이 카탈로그와
+/// 다른 결정적 응답이라, 같은 실행의 재요청에서 같은 got serial 이 다시
+/// 나오면 두 번의 신선한 관측으로 반복 증거를 대신할 수 있다. 재요청이
+/// 정상 본문을 주면 호출자가 그 본문을 쓰고, 다른 got·다른 오류면
+/// 종전대로 failed 로 남긴다(fail-closed). 행렬 밖 타깃은 분류하지 않는다.
+fn in_run_serial_drift_reason(
+    spec: &TargetSpec,
+    serial: &str,
+    first_error: &str,
+    second_error: &str,
+) -> Option<String> {
+    if !DETERMINISTIC_UNAVAILABLE_MATRIX
+        .iter()
+        .any(|(target, cat)| *target == spec.dir_name && *cat == "serial_drift")
+    {
+        return None;
+    }
+    let got = serial_drift_got(first_error)?;
+    if serial_drift_got(second_error) != Some(got) {
+        return None;
+    }
+    Some(format!(
+        "[unavailable_drift] catalog serial {serial} but body serial {got} confirmed by in-run refetch: {second_error}"
+    ))
+}
+
 /// unavailable 기록을 파일에 쓰고 flush·fsync 까지 마쳐야 성공으로 본다 (#911).
 /// 쓰기 오류를 버리고 카운터만 올리면 phase 가 done 이 되고 기록만 조용히 사라진다.
 fn write_unavail_record(uf: &mut std::fs::File, rec: &UnavailRecord) -> Result<(), String> {
@@ -2322,6 +2353,50 @@ pub async fn run_target(
                                 verdict = validate_body_xml(&data, spec, &it, exp_serial, true);
                             }
                         }
+                        // serial 드리프트인데 과거 반복 증거가 없으면 같은 실행에서 한 번 더
+                        // 받아 확인한다 (#14). 재요청이 정상 본문이면 그 본문을 쓰고, 같은
+                        // got serial 이 재현되면 unavailable 로 분류하며, 그 밖의 결과는
+                        // 원래 실패를 그대로 남긴다.
+                        let mut in_run_drift_reason: Option<String> = None;
+                        if let XmlVerdict::ApiError(msg) = &verdict {
+                            let msg = redact_oc(msg);
+                            if serial_drift_got(&msg).is_some()
+                                && deterministic_unavailable_reason(
+                                    spec,
+                                    &it.serial,
+                                    &msg,
+                                    &prior_failures,
+                                )
+                                .is_none()
+                            {
+                                if let Ok(data2) = fetch_xml_url(
+                                    &client,
+                                    &limiter,
+                                    &url,
+                                    &shutdown,
+                                    body_request_timeout(spec),
+                                    Some(&repair_ctx),
+                                )
+                                .await
+                                {
+                                    match validate_body_xml(&data2, spec, &it, exp_serial, true) {
+                                        XmlVerdict::Valid => {
+                                            data = data2;
+                                            verdict = XmlVerdict::Valid;
+                                        }
+                                        XmlVerdict::ApiError(msg2) => {
+                                            in_run_drift_reason = in_run_serial_drift_reason(
+                                                spec,
+                                                &it.serial,
+                                                &msg,
+                                                &redact_oc(&msg2),
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
                         match verdict {
                             XmlVerdict::Valid => {}
                             XmlVerdict::Unavailable(reason) => {
@@ -2354,6 +2429,24 @@ pub async fn run_target(
                                         name: it.name.clone(),
                                         reason,
                                         category: category.to_string(),
+                                        eff: item_eff.clone(),
+                                        route,
+                                    };
+                                    record_unavailable(
+                                        &unavail_file,
+                                        &unavail_now,
+                                        &failed_vec,
+                                        rec,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                if let Some(reason) = in_run_drift_reason.take() {
+                                    let rec = UnavailRecord {
+                                        serial: it.serial.clone(),
+                                        name: it.name.clone(),
+                                        reason,
+                                        category: "serial_drift".to_string(),
                                         eff: item_eff.clone(),
                                         route,
                                     };
@@ -5728,6 +5821,83 @@ mod tests {
             !snap.join("lsStmd/body/290519.xml").exists(),
             "드리프트 본문을 현재 카탈로그 본문으로 쓰면 안 된다"
         );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn in_run_serial_drift_reason_requires_same_got_and_matrix_target() {
+        let ls = find_target("lsStmd").unwrap();
+        let first = "body serial mismatch on <법령일련번호>: expected '290519', got '293987'";
+        let reason = in_run_serial_drift_reason(ls, "290519", first, first).unwrap();
+        assert!(
+            reason.starts_with(
+                "[unavailable_drift] catalog serial 290519 but body serial 293987 confirmed by in-run refetch:"
+            ),
+            "{reason}"
+        );
+        // got serial 이 바뀌면 재현이 아니다.
+        let other_got =
+            "body serial mismatch on <법령일련번호>: expected '290519', got '294000'";
+        assert!(in_run_serial_drift_reason(ls, "290519", first, other_got).is_none());
+        // got 0(placeholder 계열)과 비드리프트 오류는 분류하지 않는다.
+        let zero = "body serial mismatch on <법령일련번호>: expected '290519', got '0'";
+        assert!(in_run_serial_drift_reason(ls, "290519", zero, zero).is_none());
+        assert!(in_run_serial_drift_reason(ls, "290519", first, "HTTP 500").is_none());
+        // 행렬 밖 타깃은 같은 드리프트가 재현돼도 분류하지 않는다.
+        let law = find_target("law").unwrap();
+        assert!(in_run_serial_drift_reason(law, "290519", first, first).is_none());
+    }
+
+    /// 과거 반복 증거가 없어도(과거에는 네트워크 오류만) 같은 실행 재요청에서
+    /// 같은 드리프트가 재현되면 unavailable_drift 로 분류돼 done 이 된다 (#14).
+    #[tokio::test]
+    async fn lsstmd_serial_drift_confirmed_by_in_run_refetch_becomes_unavailable() {
+        let (base, srv) =
+            spawn_target_body_server("lsStmd", LSSTMD_119_LIST, Some(LSSTMD_119_BODY)).await;
+        let tmp = std::env::temp_dir().join(format!("klaw_lsstmd_inrun_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("lsStmd")).unwrap();
+        // 과거 실패는 네트워크 오류뿐이라 같은 범주 반복 증거가 없다(실측 형태).
+        std::fs::write(
+            snap.join("lsStmd/failed.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"serial": "290519", "name": "시험법", "error": "failed after 6 attempts: error sending request"})
+            ),
+        )
+        .unwrap();
+
+        let cfg = fetch_cfg(base, snap.clone());
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(50.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("lsStmd").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap();
+
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap.join("status.json")).unwrap())
+                .unwrap();
+        let s = &st["lsStmd"];
+        assert_eq!(s["phase"], "done", "{s}");
+        assert_eq!(s["unavailable"], 1, "{s}");
+        assert_eq!(s["failed"], 0, "{s}");
+        assert_eq!(s["unavailable_items"][0]["category"], "serial_drift");
+        let reason = s["unavailable_items"][0]["reason"].as_str().unwrap();
+        assert!(reason.contains("confirmed by in-run refetch"), "{reason}");
+        assert!(!snap.join("lsStmd/body/290519.xml").exists());
+        assert!(!snap.join("lsStmd/failed.jsonl").exists());
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
