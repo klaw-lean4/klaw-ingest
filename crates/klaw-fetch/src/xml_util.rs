@@ -868,6 +868,26 @@ fn ordin_kind_code_allowed(
 /// 원문(병합 목록 포함)은 catalog.jsonl 에 그대로 남고 본문 XML 도
 /// 원문 그대로 보존되므로, 대표번호 본문을 받아도 병합 사건 정보가
 /// 침묵 누락되지 않는다.
+/// 괄호 깊이 0인 쉼표만으로 나눈다. `(분리,병합)` 주석 안 쉼표는 목록 구분자가 아니다.
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (idx, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
 fn prec_case_number_equivalent(want: &str, got: &str) -> bool {
     if want.is_empty() || got.is_empty() {
         return false;
@@ -906,15 +926,22 @@ fn prec_case_number_equivalent(want: &str, got: &str) -> bool {
         {
             return false;
         }
-        let mut tokens = inner.split(',');
-        return tokens.next() == Some(want)
-            && tokens.all(|tok| is_case_number_like(strip_case_number_annotations(tok)));
+        let tokens = split_top_level_commas(inner);
+        return tokens.first() == Some(&want)
+            && tokens[1..]
+                .iter()
+                .all(|tok| prec_expansion_token_ok(tok, false));
     }
     // 카탈로그가 병합 목록이고 본문이 대표번호 하나인 경우.
     if want.contains(',') && !got.contains([',', '(', ')']) {
-        let mut tokens = want.split(',').map(str::trim);
-        return tokens.next() == Some(got)
-            && tokens.all(|t| is_case_number_like(strip_case_number_annotations(t)));
+        let tokens: Vec<&str> = split_top_level_commas(want)
+            .into_iter()
+            .map(str::trim)
+            .collect();
+        return tokens.first() == Some(&got)
+            && tokens[1..]
+                .iter()
+                .all(|t| is_case_number_like(strip_case_number_annotations(t)));
     }
     // 본문이 카탈로그 번호에 분리·병합·범위 확장이 붙은 경우.
     if !want.contains([',', '(', ')']) {
@@ -926,10 +953,12 @@ fn prec_case_number_equivalent(want: &str, got: &str) -> bool {
     }
     // 기존 규칙: 본문 병합 목록의 첫 토큰(대표번호)이 카탈로그와 일치.
     if !want.contains(['(', ')']) {
-        let mut tokens = got.split(',');
-        if let Some(first) = tokens.next() {
+        let tokens = split_top_level_commas(got);
+        if let Some(first) = tokens.first() {
             return strip_case_number_annotations(first) == want
-                && tokens.all(|tok| prec_expansion_token_ok(tok, false));
+                && tokens[1..]
+                    .iter()
+                    .all(|tok| prec_expansion_token_ok(tok, false));
         }
     }
     false
@@ -996,6 +1025,7 @@ fn prec_expansion_suffix_ok(suffix: &str) -> bool {
         return false;
     }
     let starts_ok = suffix.starts_with("(분리)")
+        || suffix.starts_with("(분리,병합)")
         || suffix.starts_with(',')
         || suffix
             .strip_prefix(['-', '~', '∼'])
@@ -1039,11 +1069,8 @@ fn prec_expansion_suffix_ok(suffix: &str) -> bool {
     }
     // 빈 토큰은 목록 손상이다. 끝 쉼표 하나만 표기 흔적으로 허용한다
     // (실측 `83고합1053,1166,1208,84고합42,`).
-    let mut tokens: Vec<&str> = suffix
-        .strip_prefix(',')
-        .unwrap_or(suffix)
-        .split(',')
-        .collect();
+    let mut tokens: Vec<&str> =
+        split_top_level_commas(suffix.strip_prefix(',').unwrap_or(suffix));
     if tokens.last() == Some(&"") {
         tokens.pop();
     }
@@ -1062,11 +1089,11 @@ fn prec_expansion_token_ok(token: &str, allow_standalone_annotation: bool) -> bo
     }
     // 주석만으로 된 토큰은 (분리)/(병합) 정확 표기만 허용한다.
     if token.starts_with('(') {
-        if matches!(token, "(분리)" | "(병합)") {
+        if matches!(token, "(분리)" | "(병합)" | "(분리,병합)") {
             return allow_standalone_annotation;
         }
         // (분리)번호/(병합)번호 접두 형태는 표기가 아니다.
-        if token.starts_with("(분리)") || token.starts_with("(병합)") {
+        if token.starts_with("(분리)") || token.starts_with("(병합)") || token.starts_with("(분리,병합)") {
             return false;
         }
         // (창원)2020나14713(반소) 같은 지역 접두사+사건번호+주석 형태만 허용한다.
@@ -1094,7 +1121,16 @@ fn prec_expansion_token_ok(token: &str, allow_standalone_annotation: bool) -> bo
         .or_else(|| core.strip_prefix(['-', '~', '∼', '의']))
         .unwrap_or(core);
     !rest.is_empty()
-        && (rest.bytes().all(|b| b.is_ascii_digit()) || is_case_number_like(rest))
+        && (rest.bytes().all(|b| b.is_ascii_digit())
+            || is_case_number_like(rest)
+            || rest.rsplit_once('-').is_some_and(|(base, digits)| {
+                // 앞 접두(-/~/의/내지)를 떼어낸 뒤에는 이중 대시를 허용하지 않는다.
+                rest.len() == core.len()
+                    && is_case_number_like(base)
+                    && base.chars().any(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c))
+                    && !digits.is_empty()
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+            }))
 }
 
 /// `prec` 사건번호 표기 동등성([`prec_case_number_equivalent`])을
@@ -1147,25 +1183,59 @@ fn prec_case_number_list_allowed(
 /// 주석(`2025나55476(본소)`, `2011고합165-1(분리)`)을 떼어 대표 사건번호만
 /// 남긴다. 괄호가 짝이 맞지 않거나 안이 비면 원문을 그대로 돌려줘 정확
 /// 일치에 실패하게 한다(fail-closed).
-/// 괄호 주석 내용이 실측된 표기인지 판정한다.
+/// 괄호 주석 내용이 실측된 표기인지 판정한다. 2026-12-31 스냅샷 prec
+/// 재수집에서 확인된 주석 어휘와 사건번호형 주석(`91도307`)만 허용한다.
 fn valid_case_annotation(inner: &str) -> bool {
-    matches!(inner, "분리" | "병합" | "각병합" | "본소" | "반소")
+    if matches!(
+        inner,
+        "분리" | "병합" | "각병합" | "본소" | "반소" | "참가" | "독립당사자참가의소"
+            | "반심판" | "반심" | "본심판" | "공동소송참가" | "본심" | "중간확인의소"
+            | "독립당사자참가" | "반소병합" | "당사자참가" | "병합심판" | "재반소"
+            | "병합반소" | "승계참가" | "잔부판결" | "참가에대한반소" | "일부"
+            | "분리,병합" | "반송" | "독립당사자참여" | "원고의반소" | "부대항소"
+    ) {
+        return true;
+    }
+    if is_case_number_like(inner)
+        && inner.bytes().take_while(|b| b.is_ascii_digit()).count() >= 2
+        && inner.chars().any(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c))
+    {
+        return true;
+    }
+    // 주1·반소134 같은 한글+숫자 주석.
+    let split = inner
+        .char_indices()
+        .find(|(_, c)| c.is_ascii_digit())
+        .map(|(idx, _)| idx);
+    match split {
+        Some(idx) if idx > 0 => {
+            matches!(&inner[..idx], "주" | "반소")
+                && inner[idx..].bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    }
 }
 
 fn strip_case_number_annotations(token: &str) -> &str {
     let mut s = token;
     if let Some(rest) = s.strip_prefix('(') {
         if let Some(end) = rest.find(')') {
-            // 접두사는 (창원) 같은 지역명 형태(한글 2~3음절)만 허용한다.
-            // 분리/병합/본소/반소로 시작하는 접두는 표기가 아니므로 거부한다.
+            // 접두사는 (창원) 같은 법원 소재 지역명만 허용한다.
             let prefix = &rest[..end];
-            let prefix_ok = (2..=3).contains(&prefix.chars().count())
-                && prefix
-                    .chars()
-                    .all(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c))
-                && !["분리", "병합", "각병합", "본소", "반소"]
-                    .iter()
-                    .any(|bad| prefix.starts_with(bad));
+            let prefix_ok = matches!(
+                prefix,
+                "서울" | "서울중앙" | "서울동부" | "서울서부" | "서울남부" | "서울북부"
+                    | "부산" | "부산동부" | "부산서부" | "대구" | "대구서부" | "인천"
+                    | "광주" | "대전" | "울산" | "세종"
+                    | "제주" | "창원" | "의정부" | "수원"
+                    | "성남" | "안양" | "부천" | "평택" | "안산" | "고양" | "남양주"
+                   
+                    | "춘천" | "강릉" | "원주" | "속초" | "영월" | "청주" | "충주" | "제천"
+                    | "천안" | "공주" | "논산" | "서산" | "홍성" | "전주" | "군산"
+                    | "정읍" | "남원" | "목포" | "순천" | "해남" | "포항" | "경주"
+                    | "김해" | "진주" | "통영" | "밀양" | "거창" | "여주" | "영동"
+                    | "안동" | "김천" | "상주" | "의성" | "영덕" | "마산" | "장흥" | "인천북부"
+            );
             if !prefix_ok {
                 return token;
             }
@@ -3453,6 +3523,33 @@ mod tests {
             // 단일 토큰 주석
             ("single_bunri", "2024노6885", "2024노6885(분리)"),
             ("gakbyeonghap", "2018노723", "2018노723(각병합)"),
+            ("chamga", "94다53587", "94다53587,94다53594(참가)"),
+            ("bansim", "92스17", "92스17,18(반심)"),
+            ("case_annotation", "91초43", "91초43(91도307),44(91도307)"),
+            (
+                "bunri_byeonghap_annotation",
+                "2010고합1152",
+                "2010고합1152,2010고합1215(병합),2010고합1446-1(분리,병합)",
+            ),
+            ("ju_annotation", "2018노723", "2018노723(주1)"),
+            ("banso_number_annotation", "2018노723", "2018노723,2018노724(반소134)"),
+            ("andong_prefix", "2018노723", "(안동)2018노723,2018노724"),
+            ("masan_prefix", "2018노723", "(마산)2018노723,2018노724"),
+            ("seoul_central_prefix", "2018노723", "(서울중앙)2018노723,2018노724"),
+            ("incheon_bukbu_prefix", "2018노723", "(인천북부)2018노723,2018노724"),
+            ("yeoju_prefix", "2018노723", "(여주)2018노723,2018노724"),
+            ("yeongdong_prefix", "2018노723", "(영동)2018노723,2018노724"),
+            ("gimcheon_prefix", "2018노723", "(김천)2018노723,2018노724"),
+            ("sangju_prefix", "2018노723", "(상주)2018노723,2018노724"),
+            ("uiseong_prefix", "2018노723", "(의성)2018노723,2018노724"),
+            ("yeongdeok_prefix", "2018노723", "(영덕)2018노723,2018노724"),
+            ("jangheung_prefix", "2018노723", "(장흥)2018노723,2018노724"),
+            (
+                "bracket_subcase_token",
+                "2009고합109",
+                "[2009고합109,2010고합1446-1(분리,병합)](분리)",
+            ),
+            ("bansimpan", "2018노723", "2018노723(반심판)"),
             // 지원 괄호 접두사
             ("branch_prefix", "2025르10202", "(인천)2025르10202"),
             (
@@ -3573,6 +3670,29 @@ mod tests {
             ("bonso_prefix", "2018노723", "(본소)2018노723"),
             ("banso_prefix", "2018노723", "(반소)2018노723"),
             ("gakbyeonghap_prefix", "2018노723", "(각병합)2018노723"),
+            ("arbitrary_region_prefix", "2018노723", "(아무)2018노723"),
+            ("ganada_prefix", "2018노723", "(가나다)2018노723"),
+            ("court_prefix", "2018노723", "(대법원)2018노723"),
+            ("gakbyeong_prefix", "2018노723", "(각병)2018노723"),
+            ("gabunri_prefix", "2018노723", "(가분리)2018노723"),
+            ("pure_digit_annotation", "2018노723", "2018노723(12345)"),
+            ("double_dash_suffix", "4287민상383", "4287민상383-384-384"),
+            ("range_dash_suffix", "80다3155", "80다3155~3160-1"),
+            ("partial_region_prefix", "2018노723", "(창원시)2018노723"),
+            ("partial_central_prefix", "2018노723", "(서울중앙시)2018노723"),
+            ("province_prefix", "2018노723", "(경기)2018노723"),
+            ("yongin_prefix", "2018노723", "(용인)2018노723"),
+            ("seogwipo_prefix", "2018노723", "(서귀포)2018노723"),
+            ("bonso_digit_annotation", "2018노723", "2018노723(본소1)"),
+            ("byeonghap_digit_annotation", "2018노723", "2018노723(병합1)"),
+            ("bunri_digit_annotation", "2018노723", "2018노723(분리1)"),
+            ("one_digit_year_annotation", "2018노723", "2018노723(1도307)"),
+            ("arbitrary_digit_annotation", "2018노723", "2018노723(아무거나999)"),
+            (
+                "arbitrary_comma_annotation",
+                "2010고합1152",
+                "2010고합1152,2010고합1446-1(아무,거나)",
+            ),
         ] {
             let verdict = validate_body_xml(
                 body(&full(body_kind)).as_bytes(),
