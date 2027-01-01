@@ -743,12 +743,14 @@ pub fn jumun(text: &str) -> String {
 
 /// 단기(檀紀) 연도 -> 서기 연도 환원 오프셋. prec 선고일자는 단기 연도(서기+2333)로
 /// 들어오므로 `valid_ymd`의 `1900..=2200` 게이트에 걸려 빈 문자열이 된다 (#118 validNB-2b).
-const DANGI_OFFSET: u32 = 2333;
+/// `klaw-fetch`의 단기 허용 경계(`xml_util.rs`)가 이 상수를 그대로 참조한다 (#126).
+pub const DANGI_OFFSET: u32 = 2333;
 
 /// 단기 환원 상한(서기 연도). `klaw-fetch`의 단기 허용 경계(`xml_util.rs`의
-/// `want_year > 1961` 거부)와 같은 값을 쓴다 — 이보다 큰 서기 연도로 환원하면
-/// fetch가 거부하는 날짜를 kdocs가 침묵 환원한다 (#118 validNB-1).
-const DANGI_MAX_GY: u32 = 1961;
+/// `want_year > DANGI_MAX_GY` 거부)가 이 상수를 그대로 참조한다 — 이보다 큰
+/// 서기 연도로 환원하면 fetch가 거부하는 날짜를 kdocs가 침묵 환원한다
+/// (#118 validNB-1, 상수 단일화 #126).
+pub const DANGI_MAX_GY: u32 = 1961;
 
 /// `valid_ymd` 게이트를 통과하지 못하는 연도 중 단기 연도만 서기 연도로 환원한다.
 /// 환원 실패(달력 불능·범위 밖·상한 초과)는 입력을 그대로 돌려준다.
