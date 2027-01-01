@@ -654,19 +654,70 @@ fn list_page_count(total_cnt: usize, limit: usize) -> Result<usize> {
 
 /// upstream 목록 응답 안에서 같은 행이 그대로 반복된 경우 (#14).
 ///
-/// 허용 범위는 의도적으로 좁다: 같은 페이지 안에서 바로 앞 행과 모든
-/// 카탈로그 필드가 완전히 동일한 중복만 upstream 행 중복으로 본다. 이런
-/// 중복은 페이지 사이 offset 이동으로 만들 수 없고, 모든 페이지가 같은
+/// 허용 범위는 의도적으로 좁다: 같은 페이지 안에서 첫 행과 모든 카탈로그
+/// 필드가 완전히 동일한 중복 행만 upstream 행 중복으로 본다(인접 여부 무관).
+/// 이런 중복은 페이지 사이 offset 이동으로 만들 수 없고, 모든 페이지가 같은
 /// `totalCnt` 를 보고하며 raw 행 수가 `totalCnt` 와 정확히 일치하면
 /// `totalCnt` 가 중복 행까지 센 값이라는 뜻이라 distinct serial 집합은
-/// 빠짐없이 열거된 것이다. 반면 비인접 중복·페이지 경계 중복은 수집 중
-/// 목록이 이동해 다른 항목이 밀려 나간 경우와 구분할 수 없어 거부한다.
+/// 빠짐없이 열거된 것이다. 다른 페이지에서 재등장하는 중복은 동일하더라도
+/// 수집 중 목록이 이동해 다른 항목이 밀려 나간 경우와 구분할 수 없어 거부한다.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct IdenticalAdjacentDuplicate {
+struct IdenticalDuplicate {
     serial: String,
     page: usize,
     /// 페이지 안 1-based 위치.
     position: usize,
+}
+
+/// 같은 페이지 안에서 serial 은 같고 메타 필드가 다른 초과 행 (#14).
+/// 첫 행(first)을 유지하고 이 초과 행을 버린 기록이다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MetadataDifferingDuplicate {
+    serial: String,
+    page: usize,
+    /// 페이지 안 1-based 위치.
+    position: usize,
+    /// 첫 행과 다른 CatalogItem 필드 이름(고정 순서).
+    fields: Vec<&'static str>,
+}
+
+/// 첫 행과 초과 행의 CatalogItem 필드 중 다른 것을 고정 순서로 돌려준다.
+fn differing_metadata_fields(first: &CatalogItem, other: &CatalogItem) -> Vec<&'static str> {
+    let mut fields = Vec::new();
+    if first.body_id != other.body_id {
+        fields.push("body_id");
+    }
+    if first.law_id != other.law_id {
+        fields.push("law_id");
+    }
+    if first.name != other.name {
+        fields.push("name");
+    }
+    if first.kind != other.kind {
+        fields.push("kind");
+    }
+    if first.eff != other.eff {
+        fields.push("eff");
+    }
+    if first.source != other.source {
+        fields.push("source");
+    }
+    if first.detail_link != other.detail_link {
+        fields.push("detail_link");
+    }
+    if first.org_name != other.org_name {
+        fields.push("org_name");
+    }
+    if first.org_code != other.org_code {
+        fields.push("org_code");
+    }
+    if first.evt_kind != other.evt_kind {
+        fields.push("evt_kind");
+    }
+    if first.evt_kind_code != other.evt_kind_code {
+        fields.push("evt_kind_code");
+    }
+    fields
 }
 
 #[derive(Debug)]
@@ -675,28 +726,37 @@ struct ReassembledList {
     raw_total: usize,
     page_counts: HashMap<usize, usize>,
     duplicate_replay_page: Option<usize>,
-    identical_adjacent_duplicates: Vec<IdenticalAdjacentDuplicate>,
-    /// 인접·완전 동일 조건을 만족하지 못해 허용할 수 없는 중복 수.
+    identical_same_page_duplicates: Vec<IdenticalDuplicate>,
+    metadata_differing_duplicates: Vec<MetadataDifferingDuplicate>,
+    /// 페이지를 넘어 재등장해 허용할 수 없는 중복 수.
     unallowable_duplicates: usize,
-    first_unallowable_duplicate: Option<IdenticalAdjacentDuplicate>,
+    first_unallowable_duplicate: Option<IdenticalDuplicate>,
 }
 
 /// 페이지 순서대로 재조립하며 serial 기준으로 중복을 분류한다.
 ///
-/// 이름·시행일·종류·출처·law_id 가 다른 중복은 어느 쪽이 참인지 알 수
-/// 없어 즉시 거부한다 (#767). 그 외 중복은 위 허용 조건으로 분류만 하고,
+/// - 같은 페이지 안에서 첫 행과 CatalogItem 전 필드가 완전히 동일한 중복 행은
+///   인접 여부와 무관하게 dedupe 한다 (#14).
+/// - `allow_metadata_differing_duplicates` 가 켜진 opt-in 타깃(lstrm·lsAbrv)에서는
+///   같은 페이지 안 serial 동일·메타 상이 초과 행을 버리고 첫 행을 유지한다 (#14).
+/// - 그 밖의 메타 상이 중복(비 opt-in 동일 페이지, 페이지 횡단)은 어느 쪽이 참인지
+///   알 수 없어 즉시 거부한다 (#767).
+/// - 페이지를 넘어 재등장한 완전 동일 중복은 이동 서명과 같아 unallowable 로 센다.
+///
 /// 허용 여부의 최종 판정은 [`validate_reassembled_list`] 가 한다.
 fn reassemble_list_pages(
     dir_name: &str,
     pages: usize,
     mut page_items_map: HashMap<usize, Vec<CatalogItem>>,
+    allow_metadata_differing_duplicates: bool,
 ) -> Result<ReassembledList> {
-    let mut seen: HashMap<String, CatalogItem> = HashMap::new();
+    let mut seen: HashMap<String, (CatalogItem, usize)> = HashMap::new();
     let mut items = Vec::new();
     let mut raw_total = 0usize;
     let mut page_counts: HashMap<usize, usize> = HashMap::new();
     let mut duplicate_replay_page: Option<usize> = None;
-    let mut identical_adjacent_duplicates = Vec::new();
+    let mut identical_same_page_duplicates = Vec::new();
+    let mut metadata_differing_duplicates = Vec::new();
     let mut unallowable_duplicates = 0usize;
     let mut first_unallowable_duplicate = None;
     for pg in 1..=pages {
@@ -705,54 +765,51 @@ fn reassemble_list_pages(
             raw_total += pg_len;
             page_counts.insert(pg, pg_len);
             let mut new_on_page = 0usize;
-            // 페이지 경계 중복은 offset 이동 서명과 같아 허용하지 않으므로
-            // 직전 행은 페이지마다 초기화한다.
-            let mut prev_raw_in_page: Option<CatalogItem> = None;
             for (idx, it) in pg_items.into_iter().enumerate() {
                 let position = idx + 1;
-                if let Some(prev) = seen.get(&it.serial) {
-                    // 같은 일련번호가 다른 이름·시행일·종류·출처로 두 번 오면 어느 쪽이 참인지 알 수 없다 (#767).
-                    if prev.name != it.name
-                        || prev.eff != it.eff
-                        || prev.law_id != it.law_id
-                        || prev.kind != it.kind
-                        || prev.source != it.source
-                    {
-                        return Err(anyhow!(
-                            "{} list has duplicate serial {} with different metadata (name '{}' vs '{}', eff '{}' vs '{}', kind '{}' vs '{}')",
-                            dir_name,
-                            it.serial,
-                            prev.name,
-                            it.name,
-                            prev.eff,
-                            it.eff,
-                            prev.kind,
-                            it.kind
-                        ));
-                    }
-                    // 허용은 직전 행과의 완전 동일(기관·링크 등 부가 필드 포함)일 때만이다.
-                    if prev_raw_in_page.as_ref() == Some(&it) {
-                        identical_adjacent_duplicates.push(IdenticalAdjacentDuplicate {
-                            serial: it.serial.clone(),
-                            page: pg,
-                            position,
-                        });
-                    } else {
-                        unallowable_duplicates += 1;
-                        if first_unallowable_duplicate.is_none() {
-                            first_unallowable_duplicate = Some(IdenticalAdjacentDuplicate {
+                if let Some((first, first_page)) = seen.get(&it.serial) {
+                    let differing = differing_metadata_fields(first, &it);
+                    if differing.is_empty() {
+                        // 모든 필드가 완전히 동일한 중복: 같은 페이지 안이면 dedupe,
+                        // 다른 페이지에서 재등장하면 허용하지 않는다.
+                        if *first_page == pg {
+                            identical_same_page_duplicates.push(IdenticalDuplicate {
                                 serial: it.serial.clone(),
                                 page: pg,
                                 position,
                             });
+                        } else {
+                            unallowable_duplicates += 1;
+                            if first_unallowable_duplicate.is_none() {
+                                first_unallowable_duplicate = Some(IdenticalDuplicate {
+                                    serial: it.serial.clone(),
+                                    page: pg,
+                                    position,
+                                });
+                            }
                         }
+                    } else if allow_metadata_differing_duplicates && *first_page == pg {
+                        // opt-in 타깃의 같은 페이지 메타 상이 중복: 첫 행 유지, 초과 행 버림.
+                        metadata_differing_duplicates.push(MetadataDifferingDuplicate {
+                            serial: it.serial.clone(),
+                            page: pg,
+                            position,
+                            fields: differing,
+                        });
+                    } else {
+                        // 비 opt-in 메타 상이 중복, 또는 opt-in이어도 페이지 횡단 메타 상이 중복은 거부한다.
+                        return Err(anyhow!(
+                            "{} list has duplicate serial {} on page {pg} position {position} with different metadata from first row on page {first_page} (differing fields: {})",
+                            dir_name,
+                            it.serial,
+                            differing.join(", ")
+                        ));
                     }
                 } else {
-                    seen.insert(it.serial.clone(), it.clone());
+                    seen.insert(it.serial.clone(), (it.clone(), pg));
                     items.push(it.clone());
                     new_on_page += 1;
                 }
-                prev_raw_in_page = Some(it);
             }
             if pg > 1 && pg_len > 0 && new_on_page == 0 && duplicate_replay_page.is_none() {
                 duplicate_replay_page = Some(pg);
@@ -764,7 +821,8 @@ fn reassemble_list_pages(
         raw_total,
         page_counts,
         duplicate_replay_page,
-        identical_adjacent_duplicates,
+        identical_same_page_duplicates,
+        metadata_differing_duplicates,
         unallowable_duplicates,
         first_unallowable_duplicate,
     })
@@ -772,10 +830,13 @@ fn reassemble_list_pages(
 
 /// 무제한 수집에서 목록이 `totalCnt` 와 정합한지 검증한다 (#767, #14).
 ///
-/// 페이지별 행 수와 raw 총량이 `totalCnt` 와 정확히 일치해야 하고, unique
-/// 부족분은 인접·완전 동일 중복으로 전부 설명돼야 한다. 설명되지 않는
-/// 부족분(비인접·경계·부가 필드 상이 중복)은 항목 누락 가능성을 숨기지
-/// 않도록 거부한다.
+/// 페이지 정합은 다음 둘 중 하나를 인정한다.
+/// 1) 표준: 각 페이지가 `display` 개, 마지막 페이지만 잔여 개수.
+/// 2) 단일 페이지 전량: page 1 이 `totalCnt` 전체를 담고 나머지 모든 페이지가 존재하며 0행.
+///
+/// raw 총량이 `totalCnt` 와 정확히 일치해야 하고,
+/// `items + 같은 페이지 완전 동일 중복 + 메타 상이 중복 == totalCnt`, `unallowable == 0`
+/// 회계식이 성립해야 하며, 설명되지 않는 부족분·초과분은 거부한다.
 fn validate_reassembled_list(
     dir_name: &str,
     total_cnt: usize,
@@ -784,31 +845,69 @@ fn validate_reassembled_list(
     list: &ReassembledList,
 ) -> Result<()> {
     // 분산 수집에서 빠진 페이지·겹친 페이지·초과분을 모두 드러낸다 (#767).
-    for pg in 1..=pages {
+    let standard_ok = (1..=pages).all(|pg| {
         let expected = if pg < pages {
             display
         } else {
             total_cnt.saturating_sub((pages - 1) * display)
         };
-        let got = list.page_counts.get(&pg).copied();
-        if got != Some(expected) {
-            return Err(anyhow!(
-                "{} list page {pg} returned {:?} items, expected {expected} (totalCnt={total_cnt}, pages={pages})",
-                dir_name,
-                got
-            ));
+        list.page_counts.get(&pg).copied() == Some(expected)
+    });
+    let single_page_full_ok = list.page_counts.get(&1).copied() == Some(total_cnt)
+        && (2..=pages).all(|pg| list.page_counts.get(&pg).copied() == Some(0));
+    if !standard_ok && !single_page_full_ok {
+        if list.page_counts.get(&1).copied() == Some(total_cnt) {
+            // page 1 이 totalCnt 를 담았는데 단일 페이지 전량 가설이 깨진 경우를 먼저 알린다.
+            for pg in 2..=pages {
+                match list.page_counts.get(&pg).copied() {
+                    None => {
+                        return Err(anyhow!(
+                            "{} list single-page-full variant rejected: page {pg} is missing (page 1 returned totalCnt={total_cnt}, pages={pages})",
+                            dir_name
+                        ));
+                    }
+                    Some(n) if n != 0 => {
+                        return Err(anyhow!(
+                            "{} list single-page-full variant rejected: page {pg} returned {n} items, expected 0 (page 1 returned totalCnt={total_cnt}, pages={pages})",
+                            dir_name
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for pg in 1..=pages {
+            let expected = if pg < pages {
+                display
+            } else {
+                total_cnt.saturating_sub((pages - 1) * display)
+            };
+            let got = list.page_counts.get(&pg).copied();
+            if got != Some(expected) {
+                return Err(anyhow!(
+                    "{} list page {pg} returned {:?} items, expected {expected} (totalCnt={total_cnt}, pages={pages})",
+                    dir_name,
+                    got
+                ));
+            }
         }
     }
     if list.raw_total != total_cnt {
         return Err(anyhow!(
-            "{} list totalCnt mismatch: totalCnt={total_cnt} but collected {} items ({} unique)",
+            "{} list totalCnt mismatch: totalCnt={total_cnt} but collected {} raw items ({} unique items, {} identical same-page duplicates, {} metadata differing duplicates, {} unallowable duplicates)",
             dir_name,
             list.raw_total,
-            list.items.len()
+            list.items.len(),
+            list.identical_same_page_duplicates.len(),
+            list.metadata_differing_duplicates.len(),
+            list.unallowable_duplicates
         ));
     }
     if list.unallowable_duplicates > 0
-        || list.items.len() + list.identical_adjacent_duplicates.len() != total_cnt
+        || list.items.len()
+            + list.identical_same_page_duplicates.len()
+            + list.metadata_differing_duplicates.len()
+            != total_cnt
     {
         let first = list
             .first_unallowable_duplicate
@@ -816,10 +915,11 @@ fn validate_reassembled_list(
             .map(|d| format!("{} at page {} position {}", d.serial, d.page, d.position))
             .unwrap_or_else(|| "none".to_string());
         return Err(anyhow!(
-            "{} list unique mismatch: totalCnt={total_cnt} but {} unique serials ({} identical adjacent duplicates deduped, {} unallowable duplicates, first unallowable: {first})",
+            "{} list unique mismatch: totalCnt={total_cnt} but {} unique items ({} identical same-page duplicates deduped, {} metadata differing duplicates deduped, {} unallowable duplicates, first unallowable: {first}); accounting requires items + identical_same_page_duplicates + metadata_differing_duplicates == totalCnt and unallowable_duplicates == 0",
             dir_name,
             list.items.len(),
-            list.identical_adjacent_duplicates.len(),
+            list.identical_same_page_duplicates.len(),
+            list.metadata_differing_duplicates.len(),
             list.unallowable_duplicates
         ));
     }
@@ -837,7 +937,8 @@ fn validate_reassembled_list(
 #[derive(Debug)]
 struct ListCollection {
     items: Vec<CatalogItem>,
-    identical_adjacent_duplicates: Vec<IdenticalAdjacentDuplicate>,
+    identical_same_page_duplicates: Vec<IdenticalDuplicate>,
+    metadata_differing_duplicates: Vec<MetadataDifferingDuplicate>,
     unallowable_duplicates: usize,
 }
 
@@ -847,26 +948,75 @@ const MAX_STATUS_DUPLICATE_SERIALS: usize = 100;
 
 impl ListCollection {
     fn duplicate_status_fields(&self) -> serde_json::Map<String, serde_json::Value> {
-        let serials: Vec<&str> = self
-            .identical_adjacent_duplicates
+        let identical_serials: Vec<&str> = self
+            .identical_same_page_duplicates
             .iter()
             .take(MAX_STATUS_DUPLICATE_SERIALS)
             .map(|d| d.serial.as_str())
             .collect();
+        let identical_truncated = self.identical_same_page_duplicates.len() > MAX_STATUS_DUPLICATE_SERIALS;
+        let metadata_serials: Vec<&str> = self
+            .metadata_differing_duplicates
+            .iter()
+            .take(MAX_STATUS_DUPLICATE_SERIALS)
+            .map(|d| d.serial.as_str())
+            .collect();
+        let metadata_truncated =
+            self.metadata_differing_duplicates.len() > MAX_STATUS_DUPLICATE_SERIALS;
+        let metadata_fields: Vec<serde_json::Value> = self
+            .metadata_differing_duplicates
+            .iter()
+            .take(MAX_STATUS_DUPLICATE_SERIALS)
+            .map(|d| {
+                serde_json::json!({
+                    "serial": d.serial,
+                    "page": d.page,
+                    "position": d.position,
+                    "fields": &d.fields,
+                })
+            })
+            .collect();
         let mut fields = serde_json::Map::new();
         fields.insert(
+            "list_identical_same_page_duplicates".to_string(),
+            serde_json::json!(self.identical_same_page_duplicates.len()),
+        );
+        fields.insert(
+            "list_identical_same_page_duplicate_serials".to_string(),
+            serde_json::json!(identical_serials),
+        );
+        fields.insert(
+            "list_identical_same_page_duplicate_serials_truncated".to_string(),
+            serde_json::json!(identical_truncated),
+        );
+        // 레거시 별칭: 기존 status 소비자 호환을 위해 같은 값을 그대로 유지한다.
+        fields.insert(
             "list_identical_adjacent_duplicates".to_string(),
-            serde_json::json!(self.identical_adjacent_duplicates.len()),
+            serde_json::json!(self.identical_same_page_duplicates.len()),
         );
         fields.insert(
             "list_identical_adjacent_duplicate_serials".to_string(),
-            serde_json::json!(serials),
+            serde_json::json!(identical_serials.clone()),
         );
         fields.insert(
             "list_identical_adjacent_duplicate_serials_truncated".to_string(),
-            serde_json::json!(
-                self.identical_adjacent_duplicates.len() > MAX_STATUS_DUPLICATE_SERIALS
-            ),
+            serde_json::json!(identical_truncated),
+        );
+        fields.insert(
+            "list_metadata_differing_duplicates".to_string(),
+            serde_json::json!(self.metadata_differing_duplicates.len()),
+        );
+        fields.insert(
+            "list_metadata_differing_duplicate_serials".to_string(),
+            serde_json::json!(metadata_serials),
+        );
+        fields.insert(
+            "list_metadata_differing_duplicate_serials_truncated".to_string(),
+            serde_json::json!(metadata_truncated),
+        );
+        fields.insert(
+            "list_metadata_differing_duplicate_fields".to_string(),
+            serde_json::json!(metadata_fields),
         );
         fields.insert(
             "list_unallowable_duplicates".to_string(),
@@ -1156,26 +1306,54 @@ async fn fetch_list_pages(
     }
 
     // Reassemble in deterministic page order and deduplicate by serial.
-    // 인접·완전 동일 중복만 upstream 행 중복으로 허용하고 나머지는 거부한다 (#14).
-    let list = reassemble_list_pages(spec.dir_name, pages, page_items_map)?;
+    // 같은 페이지 완전 동일 중복과 (opt-in 타깃 한정) 같은 페이지 메타 상이 중복만 허용하고
+    // 나머지 중복은 거부한다 (#14).
+    let list = reassemble_list_pages(
+        spec.dir_name,
+        pages,
+        page_items_map,
+        spec.allow_metadata_differing_duplicates,
+    )?;
     if cfg.limit == 0 {
         validate_reassembled_list(spec.dir_name, total_cnt, pages, DISPLAY, &list)?;
     }
     for dup in list
-        .identical_adjacent_duplicates
+        .identical_same_page_duplicates
         .iter()
         .take(MAX_STATUS_DUPLICATE_SERIALS)
     {
         println!(
-            "[list] WARNING target={} identical adjacent duplicate serial={} page={} position={} deduped (totalCnt={} counts the duplicate row)",
+            "[list] WARNING target={} identical same-page duplicate serial={} page={} position={} deduped (totalCnt={} counts the duplicate row)",
             spec.dir_name, dup.serial, dup.page, dup.position, total_cnt
         );
     }
-    if list.identical_adjacent_duplicates.len() > MAX_STATUS_DUPLICATE_SERIALS {
+    if list.identical_same_page_duplicates.len() > MAX_STATUS_DUPLICATE_SERIALS {
         println!(
-            "[list] WARNING target={} {} more identical adjacent duplicates deduped (log truncated)",
+            "[list] WARNING target={} {} more identical same-page duplicates deduped (log truncated)",
             spec.dir_name,
-            list.identical_adjacent_duplicates.len() - MAX_STATUS_DUPLICATE_SERIALS
+            list.identical_same_page_duplicates.len() - MAX_STATUS_DUPLICATE_SERIALS
+        );
+    }
+    for dup in list
+        .metadata_differing_duplicates
+        .iter()
+        .take(MAX_STATUS_DUPLICATE_SERIALS)
+    {
+        println!(
+            "[list] WARNING target={} metadata differing duplicate serial={} page={} position={} differing_fields=[{}] first row kept (totalCnt={} counts the excess row)",
+            spec.dir_name,
+            dup.serial,
+            dup.page,
+            dup.position,
+            dup.fields.join(", "),
+            total_cnt
+        );
+    }
+    if list.metadata_differing_duplicates.len() > MAX_STATUS_DUPLICATE_SERIALS {
+        println!(
+            "[list] WARNING target={} {} more metadata differing duplicates deduped (log truncated)",
+            spec.dir_name,
+            list.metadata_differing_duplicates.len() - MAX_STATUS_DUPLICATE_SERIALS
         );
     }
     if cfg.limit > 0 && list.unallowable_duplicates > 0 {
@@ -1185,17 +1363,28 @@ async fn fetch_list_pages(
             spec.dir_name, list.unallowable_duplicates, cfg.limit
         );
     }
+    if cfg.limit > 0 && !list.metadata_differing_duplicates.is_empty() {
+        // 제한 수집은 totalCnt 정합 검증을 하지 않으므로 메타 상이 중복도 숨기지 않고 남긴다.
+        println!(
+            "[list] WARNING target={} {} metadata differing duplicates deduped without totalCnt validation (limit={})",
+            spec.dir_name,
+            list.metadata_differing_duplicates.len(),
+            cfg.limit
+        );
+    }
     println!(
-        "[list] {}: unique items={} identical_adjacent_duplicates={} (reused_pages={})",
+        "[list] {}: unique items={} identical_same_page_duplicates={} metadata_differing_duplicates={} (reused_pages={})",
         spec.dir_name,
         list.items.len(),
-        list.identical_adjacent_duplicates.len(),
+        list.identical_same_page_duplicates.len(),
+        list.metadata_differing_duplicates.len(),
         cached_pages.load(Ordering::Relaxed)
     );
     mark_list_completed_this_run(list_dir);
     Ok(ListCollection {
         items: list.items,
-        identical_adjacent_duplicates: list.identical_adjacent_duplicates,
+        identical_same_page_duplicates: list.identical_same_page_duplicates,
+        metadata_differing_duplicates: list.metadata_differing_duplicates,
         unallowable_duplicates: list.unallowable_duplicates,
     })
 }
@@ -1556,7 +1745,8 @@ pub async fn run_target(
             );
             ListCollection {
                 items: derived,
-                identical_adjacent_duplicates: Vec::new(),
+                identical_same_page_duplicates: Vec::new(),
+                metadata_differing_duplicates: Vec::new(),
                 unallowable_duplicates: 0,
             }
         }
@@ -3107,17 +3297,28 @@ mod tests {
         }
     }
 
-    fn reassemble(pages: Vec<Vec<CatalogItem>>) -> Result<ReassembledList> {
+    fn reassemble_with(
+        pages: Vec<Vec<CatalogItem>>,
+        allow_metadata_differing_duplicates: bool,
+    ) -> Result<ReassembledList> {
         let n = pages.len();
         let map: HashMap<usize, Vec<CatalogItem>> =
             pages.into_iter().enumerate().map(|(i, p)| (i + 1, p)).collect();
-        reassemble_list_pages("law", n, map)
+        reassemble_list_pages("law", n, map, allow_metadata_differing_duplicates)
+    }
+
+    fn reassemble(pages: Vec<Vec<CatalogItem>>) -> Result<ReassembledList> {
+        reassemble_with(pages, false)
+    }
+
+    /// opt-in 타깃(lstrm·lsAbrv)처럼 같은 페이지 메타 상이 중복을 허용한다.
+    fn reassemble_opt_in(pages: Vec<Vec<CatalogItem>>) -> Result<ReassembledList> {
+        reassemble_with(pages, true)
     }
 
     #[test]
-    fn identical_adjacent_duplicate_in_page_is_deduped_and_validated() {
-        // upstream 행 중복: 같은 페이지 안 인접·완전 동일 행은 totalCnt 에
-        // 중복 행까지 세어진 것으로 보고 dedupe 후 진행한다 (#14).
+    fn identical_same_page_duplicate_is_deduped_and_validated() {
+        // upstream 행 중복: 같은 페이지 안 완전 동일 행은 인접 여부와 무관하게 dedupe 한다 (#14).
         let list = reassemble(vec![vec![
             catalog_item("1"),
             catalog_item("1"),
@@ -3127,8 +3328,8 @@ mod tests {
         assert_eq!(list.items.len(), 2);
         assert_eq!(list.raw_total, 3);
         assert_eq!(
-            list.identical_adjacent_duplicates,
-            vec![IdenticalAdjacentDuplicate {
+            list.identical_same_page_duplicates,
+            vec![IdenticalDuplicate {
                 serial: "1".to_string(),
                 page: 1,
                 position: 2,
@@ -3137,7 +3338,28 @@ mod tests {
         assert_eq!(list.unallowable_duplicates, 0);
         validate_reassembled_list("law", 3, 1, DISPLAY, &list).unwrap();
 
-        // 세 번 반복돼도 각 초과 행이 직전 행과 인접·동일하면 같은 규칙이다.
+        // 비인접 완전 동일 중복도 같은 페이지이면 dedupe 하고 validate 를 통과한다.
+        let list = reassemble(vec![vec![
+            catalog_item("1"),
+            catalog_item("2"),
+            catalog_item("1"),
+        ]])
+        .unwrap();
+        assert_eq!(list.items.len(), 2);
+        assert_eq!(list.raw_total, 3);
+        assert_eq!(
+            list.identical_same_page_duplicates,
+            vec![IdenticalDuplicate {
+                serial: "1".to_string(),
+                page: 1,
+                position: 3,
+            }]
+        );
+        assert_eq!(list.unallowable_duplicates, 0);
+        assert_eq!(list.metadata_differing_duplicates.len(), 0);
+        validate_reassembled_list("law", 3, 1, DISPLAY, &list).unwrap();
+
+        // 3회 반복(인접·비인접 혼합)도 통과한다.
         let list = reassemble(vec![vec![
             catalog_item("1"),
             catalog_item("1"),
@@ -3145,67 +3367,299 @@ mod tests {
             catalog_item("2"),
         ]])
         .unwrap();
-        assert_eq!(list.identical_adjacent_duplicates.len(), 2);
+        assert_eq!(list.items.len(), 2);
+        assert_eq!(list.identical_same_page_duplicates.len(), 2);
+        validate_reassembled_list("law", 4, 1, DISPLAY, &list).unwrap();
+        let list = reassemble(vec![vec![
+            catalog_item("1"),
+            catalog_item("2"),
+            catalog_item("1"),
+            catalog_item("1"),
+        ]])
+        .unwrap();
+        assert_eq!(list.items.len(), 2);
+        assert_eq!(list.identical_same_page_duplicates.len(), 2);
         validate_reassembled_list("law", 4, 1, DISPLAY, &list).unwrap();
     }
 
     #[test]
-    fn non_adjacent_or_boundary_duplicates_still_fail_unique_mismatch() {
-        // 비인접 중복은 목록 이동으로 다른 항목이 밀려 나간 경우와 구분 불가.
-        let list = reassemble(vec![vec![
-            catalog_item("1"),
-            catalog_item("2"),
-            catalog_item("1"),
-        ]])
-        .unwrap();
-        assert_eq!(list.unallowable_duplicates, 1);
-        let err = validate_reassembled_list("law", 3, 1, DISPLAY, &list)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("unique mismatch"), "{err}");
-        assert!(err.contains("1 unallowable duplicates"), "{err}");
-
-        // 페이지 경계 중복(앞 페이지 마지막 = 다음 페이지 첫 행)도 offset
-        // 이동 서명이라 허용하지 않는다.
+    fn cross_page_identical_duplicates_are_unallowable() {
+        // 페이지 경계 중복(앞 페이지 마지막 = 다음 페이지 첫 행)은 동일하더라도
+        // offset 이동 서명이라 허용하지 않는다.
         let list = reassemble(vec![
             vec![catalog_item("1"), catalog_item("2")],
             vec![catalog_item("2"), catalog_item("3")],
         ])
         .unwrap();
-        assert_eq!(list.identical_adjacent_duplicates.len(), 0);
+        assert_eq!(list.identical_same_page_duplicates.len(), 0);
         assert_eq!(list.unallowable_duplicates, 1);
         let err = validate_reassembled_list("law", 4, 2, 2, &list)
             .unwrap_err()
             .to_string();
         assert!(err.contains("unique mismatch"), "{err}");
-    }
+        assert!(err.contains("1 unallowable duplicates"), "{err}");
+        assert!(err.contains("first unallowable: 2 at page 2 position 1"), "{err}");
 
-    #[test]
-    fn adjacent_duplicate_with_different_aux_field_is_not_allowed() {
-        // 이름·시행일·종류가 같아도 기관 등 부가 필드가 다르면 완전 동일이
-        // 아니므로 허용하지 않는다.
-        let mut dup = catalog_item("1");
-        dup.org_name = Some("다른기관".to_string());
-        let list = reassemble(vec![vec![catalog_item("1"), dup, catalog_item("2")]]).unwrap();
-        assert_eq!(list.identical_adjacent_duplicates.len(), 0);
+        // 비경계 횡단 동일 중복(다른 페이지에서 재등장)도 거부한다.
+        let list = reassemble(vec![
+            vec![catalog_item("1"), catalog_item("2"), catalog_item("3")],
+            vec![catalog_item("4"), catalog_item("1"), catalog_item("5")],
+        ])
+        .unwrap();
+        assert_eq!(list.identical_same_page_duplicates.len(), 0);
         assert_eq!(list.unallowable_duplicates, 1);
-        let err = validate_reassembled_list("law", 3, 1, DISPLAY, &list)
+        let err = validate_reassembled_list("law", 6, 2, 3, &list)
             .unwrap_err()
             .to_string();
         assert!(err.contains("unique mismatch"), "{err}");
+        assert!(err.contains("1 unallowable duplicates"), "{err}");
+        assert!(err.contains("first unallowable: 1 at page 2 position 2"), "{err}");
+    }
 
-        // 핵심 메타데이터가 다른 인접 중복은 기존대로 즉시 거부한다.
+    #[test]
+    fn metadata_differing_duplicate_requires_opt_in() {
+        // 비 opt-in 타깃: 기관 등 보조 필드만 달라도 완전 동일이 아니므로 메타 상이 중복으로 거부한다.
+        let mut aux_dup = catalog_item("1");
+        aux_dup.org_name = Some("다른기관".to_string());
+        let err = reassemble(vec![vec![catalog_item("1"), aux_dup, catalog_item("2")]])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("different metadata"), "{err}");
+        assert!(err.contains("differing fields: org_name"), "{err}");
+        assert!(err.contains("on page 1 position 2"), "{err}");
+
+        // 비 opt-in 타깃: 핵심 메타가 다른 중복도 기존대로 즉시 거부한다.
         let mut dup = catalog_item("1");
         dup.eff = "20260202".to_string();
         let err = reassemble(vec![vec![catalog_item("1"), dup]])
             .unwrap_err()
             .to_string();
         assert!(err.contains("different metadata"), "{err}");
+        assert!(err.contains("differing fields: eff"), "{err}");
+
+        // opt-in 타깃: 같은 페이지 안 메타 상이 중복은 첫 행을 유지하고 상이 필드를 기록한다.
+        let mut dup = catalog_item("1");
+        dup.name = "다른법".to_string();
+        dup.org_name = Some("다른기관".to_string());
+        let list = reassemble_opt_in(vec![vec![catalog_item("1"), dup, catalog_item("2")]]).unwrap();
+        assert_eq!(list.items.len(), 2);
+        assert_eq!(list.items[0].name, "법1");
+        assert_eq!(list.items[0].org_name, None);
+        assert_eq!(list.raw_total, 3);
+        assert_eq!(list.identical_same_page_duplicates.len(), 0);
+        assert_eq!(list.unallowable_duplicates, 0);
+        assert_eq!(
+            list.metadata_differing_duplicates,
+            vec![MetadataDifferingDuplicate {
+                serial: "1".to_string(),
+                page: 1,
+                position: 2,
+                fields: vec!["name", "org_name"],
+            }]
+        );
+        validate_reassembled_list("law", 3, 1, DISPLAY, &list).unwrap();
+
+        // opt-in이어도 페이지 횡단 메타 상이 중복은 거부한다.
+        let mut cross = catalog_item("2");
+        cross.name = "다른법".to_string();
+        let err = reassemble_opt_in(vec![
+            vec![catalog_item("1"), catalog_item("2")],
+            vec![cross, catalog_item("3")],
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("different metadata"), "{err}");
+        assert!(err.contains("from first row on page 1"), "{err}");
+        assert!(err.contains("differing fields: name"), "{err}");
+    }
+
+    #[test]
+    fn opt_in_metadata_differing_respects_raw_and_page_accounting() {
+        let mut meta_dup = catalog_item("1");
+        meta_dup.name = "다른법".to_string();
+
+        // raw != totalCnt: 표준 페이지 정합은 맞아도 raw 가 totalCnt 와 다르면 거부한다.
+        let list = reassemble_opt_in(vec![
+            vec![catalog_item("1"), meta_dup.clone(), catalog_item("2")],
+            vec![],
+        ])
+        .unwrap();
+        let err = validate_reassembled_list("law", 2, 2, 3, &list)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("totalCnt mismatch"), "{err}");
+        assert!(err.contains("collected 3 raw items"), "{err}");
+        assert!(err.contains("1 metadata differing duplicates"), "{err}");
+
+        // 페이지 행수 부정합은 거부한다.
+        let list = reassemble_opt_in(vec![
+            vec![catalog_item("1"), meta_dup.clone(), catalog_item("2")],
+            vec![catalog_item("3")],
+        ])
+        .unwrap();
+        let err = validate_reassembled_list("law", 5, 2, 3, &list)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("page 2 returned Some(1) items, expected 2"), "{err}");
+
+        // 중복 회계 결합 양성: items + 동일중복 + 메타상이중복 == totalCnt 이면 통과한다.
+        let list = reassemble_opt_in(vec![
+            vec![
+                catalog_item("1"),
+                catalog_item("1"),
+                meta_dup,
+                catalog_item("2"),
+                catalog_item("3"),
+            ],
+            vec![catalog_item("4"), catalog_item("5"), catalog_item("6")],
+        ])
+        .unwrap();
+        assert_eq!(list.items.len(), 6);
+        assert_eq!(list.identical_same_page_duplicates.len(), 1);
+        assert_eq!(list.metadata_differing_duplicates.len(), 1);
+        validate_reassembled_list("law", 8, 2, 5, &list).unwrap();
+    }
+
+    #[test]
+    fn single_page_full_variant_is_accepted_with_and_without_duplicates() {
+        // totalCnt=150 > DISPLAY(100): page 1 이 150행 전량, page 2 는 존재하며 0행이면 인정한다.
+        let page1: Vec<CatalogItem> = (1..=150).map(|i| catalog_item(&i.to_string())).collect();
+        let list = reassemble(vec![page1, Vec::new()]).unwrap();
+        assert_eq!(list.items.len(), 150);
+        validate_reassembled_list("law", 150, 2, DISPLAY, &list).unwrap();
+
+        // 중복 회계 결합: page 1 의 150행 = 고유 144 + 같은 페이지 동일중복 5 + 메타 상이중복 1 (opt-in).
+        let mut rows: Vec<CatalogItem> = (1..=144).map(|i| catalog_item(&i.to_string())).collect();
+        for i in 1..=5 {
+            rows.push(catalog_item(&i.to_string()));
+        }
+        let mut meta_dup = catalog_item("144");
+        meta_dup.name = "다른법".to_string();
+        rows.push(meta_dup);
+        assert_eq!(rows.len(), 150);
+        let list = reassemble_opt_in(vec![rows, Vec::new()]).unwrap();
+        assert_eq!(list.items.len(), 144);
+        assert_eq!(list.identical_same_page_duplicates.len(), 5);
+        assert_eq!(list.metadata_differing_duplicates.len(), 1);
+        assert_eq!(list.items[143].name, "법144");
+        validate_reassembled_list("law", 150, 2, DISPLAY, &list).unwrap();
+    }
+
+    #[test]
+    fn single_page_full_variants_are_rejected_when_remaining_pages_or_counts_break() {
+        let page1: Vec<CatalogItem> = (1..=150).map(|i| catalog_item(&i.to_string())).collect();
+
+        // 나머지 페이지에 1행이라도 있으면 거부한다.
+        let list = reassemble(vec![page1.clone(), vec![catalog_item("151")]]).unwrap();
+        let err = validate_reassembled_list("law", 150, 2, DISPLAY, &list)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("single-page-full variant rejected"), "{err}");
+        assert!(err.contains("page 2 returned 1 items, expected 0"), "{err}");
+
+        // page 1 < totalCnt 이고 나머지가 0행이면 거부한다.
+        let short: Vec<CatalogItem> = (1..=120).map(|i| catalog_item(&i.to_string())).collect();
+        let list = reassemble(vec![short, Vec::new()]).unwrap();
+        let err = validate_reassembled_list("law", 150, 2, DISPLAY, &list)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("page 1 returned Some(120) items, expected 100"), "{err}");
+
+        // 나머지 페이지가 누락(None)되면 거부한다.
+        let mut map: HashMap<usize, Vec<CatalogItem>> = HashMap::new();
+        map.insert(1, page1);
+        let list = reassemble_list_pages("law", 2, map, false).unwrap();
+        let err = validate_reassembled_list("law", 150, 2, DISPLAY, &list)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("single-page-full variant rejected"), "{err}");
+        assert!(err.contains("page 2 is missing"), "{err}");
+    }
+
+    #[test]
+    fn metadata_differing_status_serials_truncate_at_100_with_flag() {
+        let dup_count = MAX_STATUS_DUPLICATE_SERIALS;
+        let mk_meta_dup_pages = |pairs: usize| -> Vec<Vec<CatalogItem>> {
+            let mut rows = Vec::with_capacity(pairs * 2);
+            for i in 1..=pairs {
+                let s = i.to_string();
+                rows.push(catalog_item(&s));
+                let mut dup = catalog_item(&s);
+                dup.name = format!("다른법{s}");
+                rows.push(dup);
+            }
+            rows.chunks(DISPLAY).map(|c| c.to_vec()).collect()
+        };
+        let expected_first_100: Vec<serde_json::Value> = (1..=dup_count)
+            .map(|i| serde_json::Value::String(i.to_string()))
+            .collect();
+
+        // 100건 경계: truncated=false, 첫 100개 순서 고정.
+        let pages_100 = mk_meta_dup_pages(dup_count);
+        let list = reassemble_opt_in(pages_100.clone()).unwrap();
+        assert_eq!(list.metadata_differing_duplicates.len(), dup_count);
+        assert_eq!(list.identical_same_page_duplicates.len(), 0);
+        validate_reassembled_list("law", dup_count * 2, pages_100.len(), DISPLAY, &list).unwrap();
+        let fields = ListCollection {
+            items: list.items,
+            identical_same_page_duplicates: list.identical_same_page_duplicates,
+            metadata_differing_duplicates: list.metadata_differing_duplicates,
+            unallowable_duplicates: list.unallowable_duplicates,
+        }
+        .duplicate_status_fields();
+        assert_eq!(fields["list_metadata_differing_duplicates"], 100);
+        assert_eq!(
+            fields["list_metadata_differing_duplicate_serials_truncated"],
+            false
+        );
+        assert_eq!(
+            fields["list_metadata_differing_duplicate_serials"],
+            serde_json::Value::Array(expected_first_100.clone())
+        );
+        let recorded = fields["list_metadata_differing_duplicate_fields"]
+            .as_array()
+            .unwrap();
+        assert_eq!(recorded.len(), 100);
+        assert_eq!(recorded[0]["serial"], "1");
+        assert_eq!(recorded[0]["page"], 1);
+        assert_eq!(recorded[0]["position"], 2);
+        assert_eq!(recorded[0]["fields"], serde_json::json!(["name"]));
+        assert_eq!(recorded[99]["serial"], "100");
+
+        // 101건 경계: truncated=true, 첫 100개 순서 고정.
+        let pages_101 = mk_meta_dup_pages(dup_count + 1);
+        let list = reassemble_opt_in(pages_101.clone()).unwrap();
+        assert_eq!(list.metadata_differing_duplicates.len(), dup_count + 1);
+        validate_reassembled_list("law", (dup_count + 1) * 2, pages_101.len(), DISPLAY, &list)
+            .unwrap();
+        let fields = ListCollection {
+            items: list.items,
+            identical_same_page_duplicates: list.identical_same_page_duplicates,
+            metadata_differing_duplicates: list.metadata_differing_duplicates,
+            unallowable_duplicates: list.unallowable_duplicates,
+        }
+        .duplicate_status_fields();
+        assert_eq!(fields["list_metadata_differing_duplicates"], 101);
+        assert_eq!(
+            fields["list_metadata_differing_duplicate_serials_truncated"],
+            true
+        );
+        assert_eq!(
+            fields["list_metadata_differing_duplicate_serials"],
+            serde_json::Value::Array(expected_first_100)
+        );
+        assert_eq!(
+            fields["list_metadata_differing_duplicate_fields"]
+                .as_array()
+                .unwrap()
+                .len(),
+            100
+        );
     }
 
     #[tokio::test]
-    async fn identical_adjacent_duplicate_list_completes_and_is_recorded_in_status() {
-        // totalCnt=3 인데 인접·동일 중복 1건이라 unique=2 인 목록 (#14 실측 형태).
+    async fn identical_same_page_duplicate_list_completes_and_is_recorded_in_status() {
+        // totalCnt=3 인데 같은 페이지 동일 중복 1건이라 unique=2 인 목록 (#14 실측 형태).
         let (base, srv) = spawn_list_server(vec![law_page(3, &[1, 1, 2])]).await;
         let tmp = std::env::temp_dir().join(format!("klaw_14_adj_dup_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -3233,6 +3687,16 @@ mod tests {
                 .unwrap();
         assert_eq!(st["law"]["phase"], "done_list_only");
         assert_eq!(st["law"]["total"], 2);
+        assert_eq!(st["law"]["list_identical_same_page_duplicates"], 1);
+        assert_eq!(
+            st["law"]["list_identical_same_page_duplicate_serials"],
+            serde_json::json!(["1"])
+        );
+        assert_eq!(
+            st["law"]["list_identical_same_page_duplicate_serials_truncated"],
+            false
+        );
+        // 레거시 별칭은 새 키와 같은 값을 유지한다.
         assert_eq!(st["law"]["list_identical_adjacent_duplicates"], 1);
         assert_eq!(
             st["law"]["list_identical_adjacent_duplicate_serials"],
@@ -3242,13 +3706,175 @@ mod tests {
             st["law"]["list_identical_adjacent_duplicate_serials_truncated"],
             false
         );
+        assert_eq!(st["law"]["list_metadata_differing_duplicates"], 0);
+        assert_eq!(
+            st["law"]["list_metadata_differing_duplicate_serials"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            st["law"]["list_metadata_differing_duplicate_serials_truncated"],
+            false
+        );
+        assert_eq!(
+            st["law"]["list_metadata_differing_duplicate_fields"],
+            serde_json::json!([])
+        );
         assert_eq!(st["law"]["list_unallowable_duplicates"], 0);
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[tokio::test]
+    async fn opt_in_metadata_differing_target_completes_and_non_opt_in_rejects() {
+        // lsAbrv(opt-in)와 law(비 opt-in)에 같은 모양의 메타 상이 중복 목록을 넣는다 (#14).
+        let ls_abrv_item = |serial: &str, name: &str| {
+            format!(
+                "<law><법령일련번호>{serial}</법령일련번호><법령ID>9{serial:0>5}</법령ID><법령명한글>{name}</법령명한글><법령구분명>법률</법령구분명><법령약칭명>법</법령약칭명><시행일자>20260101</시행일자></law>"
+            )
+        };
+        let page = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><LawSearch><totalCnt>3</totalCnt>{}{}{}</LawSearch>",
+            ls_abrv_item("1", "법1"),
+            ls_abrv_item("1", "다른법"),
+            ls_abrv_item("2", "법2")
+        );
+
+        // 양성: opt-in 타깃 lsAbrv 는 첫 행을 유지하고 메타 상이 중복을 status 에 기록한 뒤 완료한다.
+        let (base, srv) = spawn_list_server(vec![page.clone()]).await;
+        let tmp = std::env::temp_dir().join(format!("klaw_14_optin_dup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut cfg = fetch_cfg(base, tmp.join("snap"));
+        cfg.list_only_override = true;
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(20.0));
+        let status = Arc::new(StatusStore::new(&cfg.snapshot));
+        std::fs::create_dir_all(&cfg.snapshot).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("lsAbrv").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap();
+        let catalog =
+            std::fs::read_to_string(cfg.snapshot.join("lsAbrv/catalog.jsonl")).unwrap();
+        assert_eq!(catalog.lines().count(), 2);
+        let first: serde_json::Value =
+            serde_json::from_str(catalog.lines().next().unwrap()).unwrap();
+        assert_eq!(first["name"], "법1", "첫 행(first)이 유지돼야 한다");
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cfg.snapshot.join("status.json")).unwrap())
+                .unwrap();
+        assert_eq!(st["lsAbrv"]["phase"], "done_list_only");
+        assert_eq!(st["lsAbrv"]["total"], 2);
+        assert_eq!(st["lsAbrv"]["list_metadata_differing_duplicates"], 1);
+        assert_eq!(
+            st["lsAbrv"]["list_metadata_differing_duplicate_serials"],
+            serde_json::json!(["1"])
+        );
+        assert_eq!(
+            st["lsAbrv"]["list_metadata_differing_duplicate_serials_truncated"],
+            false
+        );
+        assert_eq!(
+            st["lsAbrv"]["list_metadata_differing_duplicate_fields"],
+            serde_json::json!([{"serial": "1", "page": 1, "position": 2, "fields": ["name"]}])
+        );
+        assert_eq!(st["lsAbrv"]["list_identical_same_page_duplicates"], 0);
+        assert_eq!(st["lsAbrv"]["list_unallowable_duplicates"], 0);
+        srv.abort();
+
+        // 음성: 비 opt-in 타깃 law 는 같은 메타 상이 중복을 거부한다.
+        let (base, srv) = spawn_list_server(vec![page]).await;
+        let cfg = fetch_cfg(base, tmp.join("snap_law"));
+        let status = Arc::new(StatusStore::new(&cfg.snapshot));
+        std::fs::create_dir_all(&cfg.snapshot).unwrap();
+        let mut cfg = cfg;
+        cfg.list_only_override = true;
+        let err = run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("law").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("different metadata"), "{err}");
+        assert!(err.contains("differing fields: name"), "{err}");
+        assert!(!cfg.snapshot.join("law/catalog.jsonl").exists());
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn single_page_full_list_completes_and_rejects_extra_remaining_rows() {
+        let all: Vec<usize> = (1..=150).collect();
+        // 양성: totalCnt=150 > DISPLAY 인데 page 1 이 150행 전량이고 page 2 가 0행이면 완료한다.
+        let (base, srv) =
+            spawn_list_server(vec![law_page(150, &all), law_page(150, &[])]).await;
+        let tmp = std::env::temp_dir().join(format!("klaw_14_spfull_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut cfg = fetch_cfg(base, tmp.join("snap"));
+        cfg.list_only_override = true;
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(20.0));
+        let status = Arc::new(StatusStore::new(&cfg.snapshot));
+        std::fs::create_dir_all(&cfg.snapshot).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("law").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap();
+        let catalog = std::fs::read_to_string(cfg.snapshot.join("law/catalog.jsonl")).unwrap();
+        assert_eq!(catalog.lines().count(), 150);
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cfg.snapshot.join("status.json")).unwrap())
+                .unwrap();
+        assert_eq!(st["law"]["phase"], "done_list_only");
+        assert_eq!(st["law"]["total"], 150);
+        assert_eq!(st["law"]["list_unallowable_duplicates"], 0);
+        srv.abort();
+
+        // 음성: page 1 이 전량이어도 page 2 에 1행이 있으면 거부한다.
+        let (base, srv) =
+            spawn_list_server(vec![law_page(150, &all), law_page(150, &[151])]).await;
+        let mut cfg = fetch_cfg(base, tmp.join("snap_bad"));
+        cfg.list_only_override = true;
+        let status = Arc::new(StatusStore::new(&cfg.snapshot));
+        std::fs::create_dir_all(&cfg.snapshot).unwrap();
+        let err = run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("law").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("single-page-full variant rejected"), "{err}");
+        assert!(err.contains("expected 0"), "{err}");
+        assert!(!cfg.snapshot.join("law/catalog.jsonl").exists());
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
-    fn duplicate_status_serial_list_truncates_at_100_with_flag() {
+    fn identical_same_page_duplicate_status_serial_list_truncates_at_100_with_flag() {
         // #101 validNB4 + #103 validNB2/3: status 에 싣는 중복 serial 목록은
         // 관측 순서 기준 첫 100건까지이고, 중복 개수와 unallowable 개수는 항상
         // 정확히 남기며 101건부터 truncated=true 로 표시한다(순서·비0 경계 고정).
@@ -3266,17 +3892,28 @@ mod tests {
             .map(|i| serde_json::Value::String(i.to_string()))
             .collect();
 
-        // 100건 경계(음성 절단 대조): 서로 다른 인접 동일 중복 쌍 1..=100 (totalCnt 200, 2페이지).
+        // 100건 경계(음성 절단 대조): 서로 다른 같은 페이지 동일 중복 쌍 1..=100 (totalCnt 200, 2페이지).
         let pages_100 = mk_dup_pages(dup_count);
         let list = reassemble(pages_100.clone()).unwrap();
-        assert_eq!(list.identical_adjacent_duplicates.len(), dup_count);
+        assert_eq!(list.identical_same_page_duplicates.len(), dup_count);
         validate_reassembled_list("law", dup_count * 2, pages_100.len(), DISPLAY, &list).unwrap();
         let fields = ListCollection {
             items: list.items,
-            identical_adjacent_duplicates: list.identical_adjacent_duplicates,
+            identical_same_page_duplicates: list.identical_same_page_duplicates,
+            metadata_differing_duplicates: list.metadata_differing_duplicates,
             unallowable_duplicates: list.unallowable_duplicates,
         }
         .duplicate_status_fields();
+        assert_eq!(fields["list_identical_same_page_duplicates"], 100);
+        assert_eq!(
+            fields["list_identical_same_page_duplicate_serials_truncated"],
+            false
+        );
+        assert_eq!(
+            fields["list_identical_same_page_duplicate_serials"],
+            serde_json::Value::Array(expected_first_100.clone())
+        );
+        // 레거시 별칭은 같은 값·같은 절단 여부를 유지한다.
         assert_eq!(fields["list_identical_adjacent_duplicates"], 100);
         assert_eq!(
             fields["list_identical_adjacent_duplicate_serials_truncated"],
@@ -3286,53 +3923,71 @@ mod tests {
             fields["list_identical_adjacent_duplicate_serials"],
             serde_json::Value::Array(expected_first_100.clone())
         );
+        assert_eq!(fields["list_metadata_differing_duplicates"], 0);
+        assert_eq!(
+            fields["list_metadata_differing_duplicate_fields"],
+            serde_json::json!([])
+        );
         assert_eq!(fields["list_unallowable_duplicates"], 0);
 
         // 101건 경계(양성 절단·관측 순서 고정): 쌍 1..=101 (totalCnt 202, 3페이지).
         // 역순(.rev())이나 앞 요소 누락(.skip(1))이면 1..=100 배열 비교에서 즉시 실패한다.
         let pages_101 = mk_dup_pages(dup_count + 1);
         let list = reassemble(pages_101.clone()).unwrap();
-        assert_eq!(list.identical_adjacent_duplicates.len(), dup_count + 1);
+        assert_eq!(list.identical_same_page_duplicates.len(), dup_count + 1);
         validate_reassembled_list("law", (dup_count + 1) * 2, pages_101.len(), DISPLAY, &list)
             .unwrap();
         let fields = ListCollection {
             items: list.items,
-            identical_adjacent_duplicates: list.identical_adjacent_duplicates,
+            identical_same_page_duplicates: list.identical_same_page_duplicates,
+            metadata_differing_duplicates: list.metadata_differing_duplicates,
             unallowable_duplicates: list.unallowable_duplicates,
         }
         .duplicate_status_fields();
+        assert_eq!(fields["list_identical_same_page_duplicates"], 101);
+        assert_eq!(
+            fields["list_identical_same_page_duplicate_serials_truncated"],
+            true
+        );
+        assert_eq!(
+            fields["list_identical_same_page_duplicate_serials"],
+            serde_json::Value::Array(expected_first_100.clone())
+        );
         assert_eq!(fields["list_identical_adjacent_duplicates"], 101);
         assert_eq!(
             fields["list_identical_adjacent_duplicate_serials_truncated"],
             true
         );
-        assert_eq!(
-            fields["list_identical_adjacent_duplicate_serials"],
-            serde_json::Value::Array(expected_first_100)
-        );
         assert_eq!(fields["list_unallowable_duplicates"], 0);
 
-        // 비0 unallowable_duplicates 전파 고정 (#103 validNB2): 비인접 중복 2건은
+        // 비0 unallowable_duplicates 전파 고정 (#103 validNB2): 페이지 횡단 동일 중복 2건은
         // unallowable_duplicates=2 로 기록되고 limit=0 정합 검증에서는 거부된다.
-        let unallow_list = reassemble(vec![vec![
-            catalog_item("10"),
-            catalog_item("10"),
-            catalog_item("20"),
-            catalog_item("10"),
-            catalog_item("30"),
-            catalog_item("20"),
-        ]])
+        // 페이지 1 의 같은 페이지 동일 중복 1건은 identical_same_page_duplicates=1 로 따로 센다.
+        let unallow_list = reassemble(vec![
+            vec![catalog_item("10"), catalog_item("10"), catalog_item("20")],
+            vec![catalog_item("10"), catalog_item("20"), catalog_item("30")],
+        ])
         .unwrap();
-        assert_eq!(unallow_list.identical_adjacent_duplicates.len(), 1);
+        assert_eq!(unallow_list.identical_same_page_duplicates.len(), 1);
         assert_eq!(unallow_list.unallowable_duplicates, 2);
-        assert!(validate_reassembled_list("law", 6, 1, DISPLAY, &unallow_list).is_err());
+        let err = validate_reassembled_list("law", 6, 2, 3, &unallow_list)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unique mismatch"), "{err}");
+        assert!(err.contains("2 unallowable duplicates"), "{err}");
+        assert!(err.contains("first unallowable: 10 at page 2 position 1"), "{err}");
         let unallow_fields = ListCollection {
             items: unallow_list.items,
-            identical_adjacent_duplicates: unallow_list.identical_adjacent_duplicates,
+            identical_same_page_duplicates: unallow_list.identical_same_page_duplicates,
+            metadata_differing_duplicates: unallow_list.metadata_differing_duplicates,
             unallowable_duplicates: unallow_list.unallowable_duplicates,
         }
         .duplicate_status_fields();
-        assert_eq!(unallow_fields["list_identical_adjacent_duplicates"], 1);
+        assert_eq!(unallow_fields["list_identical_same_page_duplicates"], 1);
+        assert_eq!(
+            unallow_fields["list_identical_same_page_duplicate_serials"],
+            serde_json::json!(["10"])
+        );
         assert_eq!(
             unallow_fields["list_identical_adjacent_duplicate_serials"],
             serde_json::json!(["10"])
@@ -3428,6 +4083,15 @@ mod tests {
             }
         );
         result.unwrap();
+        assert_eq!(body_st["law"]["list_identical_same_page_duplicates"], 1);
+        assert_eq!(
+            body_st["law"]["list_identical_same_page_duplicate_serials"],
+            serde_json::json!(["1"])
+        );
+        assert_eq!(
+            body_st["law"]["list_identical_same_page_duplicate_serials_truncated"],
+            false
+        );
         assert_eq!(body_st["law"]["list_identical_adjacent_duplicates"], 1);
         assert_eq!(
             body_st["law"]["list_identical_adjacent_duplicate_serials"],
@@ -3437,11 +4101,21 @@ mod tests {
             body_st["law"]["list_identical_adjacent_duplicate_serials_truncated"],
             false
         );
+        assert_eq!(body_st["law"]["list_metadata_differing_duplicates"], 0);
         assert_eq!(body_st["law"]["list_unallowable_duplicates"], 0);
 
         let final_st: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
         assert_eq!(final_st["law"]["phase"], "done");
+        assert_eq!(final_st["law"]["list_identical_same_page_duplicates"], 1);
+        assert_eq!(
+            final_st["law"]["list_identical_same_page_duplicate_serials"],
+            serde_json::json!(["1"])
+        );
+        assert_eq!(
+            final_st["law"]["list_identical_same_page_duplicate_serials_truncated"],
+            false
+        );
         assert_eq!(final_st["law"]["list_identical_adjacent_duplicates"], 1);
         assert_eq!(
             final_st["law"]["list_identical_adjacent_duplicate_serials"],
@@ -3451,6 +4125,7 @@ mod tests {
             final_st["law"]["list_identical_adjacent_duplicate_serials_truncated"],
             false
         );
+        assert_eq!(final_st["law"]["list_metadata_differing_duplicates"], 0);
         assert_eq!(final_st["law"]["list_unallowable_duplicates"], 0);
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
@@ -3460,22 +4135,52 @@ mod tests {
     async fn periodic_body_progress_and_limited_unallowable_duplicates_preserve_status_fields() {
         // #103 validNB1/2: 본문 루프 내 중간 진행률 status.update(200건 주기 또는
         // total_to_fetch 완료 직후 NTS 단계 진입 전)가 target 객체를 덮어쓸 때도
-        // 목록 중복 필드 4종(비0 list_unallowable_duplicates 포함)이 유실되지 않아야
-        // 하며, limit=0(무제한 수집)에서는 비인접 중복이 기존대로 거부되어야 한다.
+        // 목록 중복 필드(비0 list_unallowable_duplicates 포함)가 유실되지 않아야
+        // 하며, limit=0(무제한 수집)에서는 허용되지 않는 페이지 횡단 동일 중복이
+        // 거부되어야 한다 (#14).
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
+
+        // totalCnt=103: page 1 은 100행(같은 페이지 동일 중복 1건: serial 1),
+        // page 2 는 3행(serial 99 가 page 1 에서 재등장 = 페이지 횡단 동일 중복 1건,
+        // 100·101 신규). serial 50 은 NTS 라우트(원천 국세법령정보시스템)다.
+        let prec_item = |serial: &str, name: &str, nts: bool| -> String {
+            if nts {
+                format!("<prec><판례일련번호>{serial}</판례일련번호><사건명>{name}</사건명><사건번호>2025두2</사건번호><선고일자>20250102</선고일자><데이터출처명>국세법령정보시스템</데이터출처명><사건종류명>일반행정</사건종류명><사건종류코드>400107</사건종류코드></prec>")
+            } else {
+                format!("<prec><판례일련번호>{serial}</판례일련번호><사건명>{name}</사건명><사건번호>2025다1</사건번호><선고일자>20250101</선고일자><데이터출처명>대법원</데이터출처명><사건종류명>민사</사건종류명><사건종류코드>400101</사건종류코드></prec>")
+            }
+        };
+        let row = |s: &str| prec_item(s, &format!("A{s}"), false);
+        let mut page1_rows = vec![row("1"), row("1")];
+        for i in 2..=49 {
+            page1_rows.push(row(&i.to_string()));
+        }
+        page1_rows.push(prec_item("50", "B", true));
+        for i in 51..=99 {
+            page1_rows.push(row(&i.to_string()));
+        }
+        assert_eq!(page1_rows.len(), 100);
+        let page2_rows = vec![row("99"), row("100"), row("101")];
+        let make_page = |rows: &[String]| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecSearch><totalCnt>103</totalCnt>{}</PrecSearch>",
+                rows.join("")
+            )
+        };
+        let prec_pages = Arc::new(vec![make_page(&page1_rows), make_page(&page2_rows)]);
 
         let drf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let drf_addr = drf_listener.local_addr().unwrap();
         let drf_base = format!("http://{drf_addr}/DRF");
-        let prec_list = r#"<?xml version="1.0" encoding="UTF-8"?><PrecSearch><totalCnt>4</totalCnt><prec><판례일련번호>1001</판례일련번호><사건명>A</사건명><사건번호>2025다1</사건번호><선고일자>20250101</선고일자><데이터출처명>대법원</데이터출처명><사건종류명>민사</사건종류명><사건종류코드>400101</사건종류코드></prec><prec><판례일련번호>1001</판례일련번호><사건명>A</사건명><사건번호>2025다1</사건번호><선고일자>20250101</선고일자><데이터출처명>대법원</데이터출처명><사건종류명>민사</사건종류명><사건종류코드>400101</사건종류코드></prec><prec><판례일련번호>1002</판례일련번호><사건명>B</사건명><사건번호>2025두2</사건번호><선고일자>20250102</선고일자><데이터출처명>국세법령정보시스템</데이터출처명><사건종류명>일반행정</사건종류명><사건종류코드>400107</사건종류코드></prec><prec><판례일련번호>1001</판례일련번호><사건명>A</사건명><사건번호>2025다1</사건번호><선고일자>20250101</선고일자><데이터출처명>대법원</데이터출처명><사건종류명>민사</사건종류명><사건종류코드>400101</사건종류코드></prec></PrecSearch>"#;
         let drf_srv = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = drf_listener.accept().await else {
                     break;
                 };
+                let pages = prec_pages.clone();
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
+                    let mut buf = vec![0u8; 8192];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let path_q = req
@@ -3485,11 +4190,19 @@ mod tests {
                         .split_whitespace()
                         .nth(1)
                         .unwrap_or("");
-                    let body = if path_q.contains("lawSearch.do") {
-                        prec_list.to_string()
+                    let parsed = Url::parse(&format!("http://localhost{path_q}")).unwrap();
+                    let qp: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+                    let body = if parsed.path().ends_with("lawSearch.do") {
+                        let pg: usize = qp
+                            .get("page")
+                            .and_then(|p| p.parse().ok())
+                            .unwrap_or(1);
+                        pages.get(pg.saturating_sub(1)).cloned().unwrap_or_default()
                     } else {
-                        r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>1001</판례정보일련번호><사건명>A</사건명><사건번호>2025다1</사건번호><선고일자>20250101</선고일자><판례내용>충분한 판례 본문 내용입니다. 012345678901234567890123456789</판례내용></PrecService>"#
-                            .to_string()
+                        let id = qp.get("ID").map(String::as_str).unwrap_or("");
+                        format!(
+                            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecService><판례정보일련번호>{id}</판례정보일련번호><사건명>A{id}</사건명><사건번호>2025다1</사건번호><선고일자>20250101</선고일자><판례내용>충분한 판례 본문 내용입니다. 012345678901234567890123456789</판례내용></PrecService>"
+                        )
                     };
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -3581,10 +4294,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         let spec = find_target("prec").unwrap();
         let client = Client::new();
-        let limiter = Arc::new(RateLimiter::new(20.0));
+        let limiter = Arc::new(RateLimiter::new(200.0));
         let shutdown = Arc::new(AtomicBool::new(false));
 
-        // 음성 대조(INV-10): limit=0 무제한 수집은 비인접 중복(unallowable=1)을 거부한다.
+        // 음성 대조(INV-10): limit=0 무제한 수집은 페이지 횡단 동일 중복(unallowable=1)을 거부한다.
         let unlim_snap = tmp.join("snap_unlim");
         std::fs::create_dir_all(&unlim_snap).unwrap();
         let unlim_cfg = fetch_cfg(drf_base.clone(), unlim_snap.clone());
@@ -3595,12 +4308,16 @@ mod tests {
             .to_string();
         assert!(err.contains("unique mismatch"), "{err}");
         assert!(err.contains("1 unallowable duplicates"), "{err}");
+        assert!(err.contains("1 identical same-page duplicates"), "{err}");
+        assert!(err.contains("first unallowable: 99 at page 2 position 1"), "{err}");
         assert!(!unlim_snap.join("prec/catalog.jsonl").exists());
 
-        // 양성: limit=2 제한 수집에서 일반 본문 1건 완료 직후 중간 body status(fetched_now=1)가
-        // 기록된 채 NTS 본문이 대기 중일 때도 중복 필드 4종이 그대로 유지되어야 한다.
+        // 양성: limit=101 제한 수집(2페이지 수집)에서 일반 본문 100건 완료 직후 중간 body status
+        // (fetched_now=100)가 기록된 채 NTS 본문이 대기 중일 때도 중복 필드가 그대로 유지되어야 한다.
         let mut cfg = fetch_cfg(drf_base, tmp.join("snap"));
-        cfg.limit = 2;
+        cfg.limit = 101;
+        cfg.rps = 200.0;
+        cfg.workers = 4;
         cfg.include_nts = true;
         cfg.nts_endpoints = NtsEndpointConfig {
             action_url: format!("http://{nts_addr}/action.do"),
@@ -3612,10 +4329,11 @@ mod tests {
 
         let observe_mid = async {
             let mut seen = None;
-            for _ in 0..500 {
+            // 100건을 20 rps 상한(5초)으로 받으므로 여유 있게 기다린다.
+            for _ in 0..4000 {
                 if let Ok(raw) = std::fs::read(&status_path) {
                     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {
-                        if v["prec"]["phase"] == "body" && v["prec"]["fetched_now"] == 1 {
+                        if v["prec"]["phase"] == "body" && v["prec"]["fetched_now"] == 100 {
                             seen = Some(v);
                             break;
                         }
@@ -3636,30 +4354,46 @@ mod tests {
         );
         res.unwrap();
         assert_eq!(mid_st["prec"]["phase"], "body");
-        assert_eq!(mid_st["prec"]["fetched_now"], 1);
+        assert_eq!(mid_st["prec"]["fetched_now"], 100);
+        assert_eq!(mid_st["prec"]["list_identical_same_page_duplicates"], 1);
+        assert_eq!(
+            mid_st["prec"]["list_identical_same_page_duplicate_serials"],
+            serde_json::json!(["1"])
+        );
+        assert_eq!(
+            mid_st["prec"]["list_identical_same_page_duplicate_serials_truncated"],
+            false
+        );
         assert_eq!(mid_st["prec"]["list_identical_adjacent_duplicates"], 1);
         assert_eq!(
             mid_st["prec"]["list_identical_adjacent_duplicate_serials"],
-            serde_json::json!(["1001"])
+            serde_json::json!(["1"])
         );
+        assert_eq!(mid_st["prec"]["list_metadata_differing_duplicates"], 0);
         assert_eq!(
-            mid_st["prec"]["list_identical_adjacent_duplicate_serials_truncated"],
-            false
+            mid_st["prec"]["list_metadata_differing_duplicate_fields"],
+            serde_json::json!([])
         );
         assert_eq!(mid_st["prec"]["list_unallowable_duplicates"], 1);
 
         let final_st: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
         assert_eq!(final_st["prec"]["phase"], "done");
+        assert_eq!(final_st["prec"]["list_identical_same_page_duplicates"], 1);
+        assert_eq!(
+            final_st["prec"]["list_identical_same_page_duplicate_serials"],
+            serde_json::json!(["1"])
+        );
+        assert_eq!(
+            final_st["prec"]["list_identical_same_page_duplicate_serials_truncated"],
+            false
+        );
         assert_eq!(final_st["prec"]["list_identical_adjacent_duplicates"], 1);
         assert_eq!(
             final_st["prec"]["list_identical_adjacent_duplicate_serials"],
-            serde_json::json!(["1001"])
+            serde_json::json!(["1"])
         );
-        assert_eq!(
-            final_st["prec"]["list_identical_adjacent_duplicate_serials_truncated"],
-            false
-        );
+        assert_eq!(final_st["prec"]["list_metadata_differing_duplicates"], 0);
         assert_eq!(final_st["prec"]["list_unallowable_duplicates"], 1);
 
         drf_srv.abort();
