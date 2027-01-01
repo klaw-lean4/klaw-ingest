@@ -925,7 +925,7 @@ fn prec_case_number_equivalent(want: &str, got: &str) -> bool {
         let mut tokens = got.split(',');
         if let Some(first) = tokens.next() {
             return strip_case_number_annotations(first) == want
-                && tokens.all(prec_expansion_token_ok);
+                && tokens.all(|tok| prec_expansion_token_ok(tok, false));
         }
     }
     false
@@ -1016,6 +1016,7 @@ fn prec_expansion_suffix_ok(suffix: &str) -> bool {
         return false;
     }
     // 괄호는 순서까지 맞아야 한다. `)분리(` 같은 역순은 오염이다.
+    // 토큰 문법도 같은 입력을 거부하지만, 계층 방어로 유지한다.
     let mut depth = 0i32;
     for c in suffix.chars() {
         match c {
@@ -1042,20 +1043,27 @@ fn prec_expansion_suffix_ok(suffix: &str) -> bool {
     if tokens.last() == Some(&"") {
         tokens.pop();
     }
-    !tokens.is_empty() && tokens.iter().all(|tok| prec_expansion_token_ok(tok))
+    !tokens.is_empty()
+        && tokens.iter().enumerate().all(|(idx, tok)| {
+            prec_expansion_token_ok(tok, idx == 0 && !suffix.starts_with(','))
+        })
 }
 
 /// 확장 접미사의 쉼표 토큰 하나가 분리·병합·범위 표기인지 판정한다.
 /// 괄호 주석 뒤에 구분자 없이 한글·숫자가 이어 붙은 토큰
 /// (`-1(분리)대법원`, `~3160대법원`)은 표기가 아니라 오염이다.
-fn prec_expansion_token_ok(token: &str) -> bool {
+fn prec_expansion_token_ok(token: &str, allow_standalone_annotation: bool) -> bool {
     if token.is_empty() {
         return false;
     }
     // 주석만으로 된 토큰은 (분리)/(병합) 정확 표기만 허용한다.
     if token.starts_with('(') {
         if matches!(token, "(분리)" | "(병합)") {
-            return true;
+            return allow_standalone_annotation;
+        }
+        // (분리)번호/(병합)번호 접두 형태는 표기가 아니다.
+        if token.starts_with("(분리)") || token.starts_with("(병합)") {
+            return false;
         }
         // (창원)2020나14713(반소) 같은 지역 접두사+사건번호+주석 형태만 허용한다.
         let stripped = strip_case_number_annotations(token);
@@ -1116,6 +1124,8 @@ fn prec_case_number_list_allowed(
             }
         }
     }
+    // 본문 신원 태그 검사가 앞단에서 이미 거부하지만, 직접 호출 경로를
+    // 막는 계층 방어로 유지한다.
     if !saw_serial {
         return false;
     }
@@ -1140,12 +1150,13 @@ fn strip_case_number_annotations(token: &str) -> &str {
             }
         }
     }
-    while s.ends_with(')') {
-        let Some(open) = s.rfind('(') else { break };
-        if open + 1 == s.len() - 1 {
-            break;
+    // 뒤쪽 주석은 하나만 떼어낸다. (분리)(병합)처럼 겹친 주석은 표기가 아니다.
+    if s.ends_with(')') {
+        if let Some(open) = s.rfind('(') {
+            if open + 1 < s.len() - 1 {
+                s = &s[..open];
+            }
         }
-        s = &s[..open];
     }
     s
 }
@@ -3516,6 +3527,9 @@ mod tests {
             ("merged_trailing_hangul", "2018노723", "2018노723,2018노724(병합)대법원"),
             ("range_trailing_hangul", "80다3155", "80다3155~3160대법원"),
             ("bracket_pure_digit_want", "12345", "[12345,117](분리)"),
+            ("standalone_annotation_in_list", "2018노723", "2018노723,(병합)"),
+            ("annotation_prefix_number", "2018노723", "2018노723,(분리)2018노724"),
+            ("double_annotation", "2018노723", "2018노723(분리)(병합)"),
         ] {
             let verdict = validate_body_xml(
                 body(&full(body_kind)).as_bytes(),
@@ -3573,6 +3587,33 @@ mod tests {
             matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body kind mismatch")),
             "detc 는 정확 일치를 유지해야 함: {verdict:?}"
         );
+
+        // 직접 호출 경로에서도 serial 태그가 없으면 동등성을 허용하지 않는다.
+        let mut fields: HashMap<String, Vec<String>> = HashMap::new();
+        fields.insert(
+            "사건번호".to_string(),
+            vec!["2018노723-1(분리)".to_string()],
+        );
+        assert!(!prec_case_number_list_allowed(
+            spec,
+            &fields,
+            &item("2018노723"),
+            "7001",
+            "2018노723",
+            "2018노723-1(분리)",
+        ));
+        fields.insert(
+            "판례정보일련번호".to_string(),
+            vec!["7001".to_string()],
+        );
+        assert!(prec_case_number_list_allowed(
+            spec,
+            &fields,
+            &item("2018노723"),
+            "7001",
+            "2018노723",
+            "2018노723-1(분리)",
+        ));
     }
 
     #[test]
