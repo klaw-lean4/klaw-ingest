@@ -424,7 +424,7 @@ fn failure_category(error: &str) -> Option<&'static str> {
         || detail == "unexpected closing tag"
     {
         Some("ill_formed_xml")
-    } else if serial_drift_got(error).is_some() {
+    } else if serial_drift_got(detail).is_some() {
         Some("serial_drift")
     } else {
         None
@@ -465,10 +465,12 @@ fn deterministic_unavailable_reason(
         return None;
     }
     let prior = prior_failures.get(serial)?;
+    let detail = last_attempt_error(error);
     let repeated = if category == "serial_drift" {
-        let got = serial_drift_got(error)?;
+        let got = serial_drift_got(detail)?;
         prior.iter().any(|pe| {
-            failure_category(pe) == Some("serial_drift") && serial_drift_got(pe) == Some(got)
+            failure_category(pe) == Some("serial_drift")
+                && serial_drift_got(last_attempt_error(pe)) == Some(got)
         })
     } else {
         prior
@@ -479,7 +481,7 @@ fn deterministic_unavailable_reason(
         return None;
     }
     let reason = if category == "serial_drift" {
-        let got = serial_drift_got(error).unwrap_or("");
+        let got = serial_drift_got(detail).unwrap_or("");
         format!(
             "[unavailable_drift] catalog serial {serial} but body serial {got} repeated from prior run: {error}"
         )
@@ -5798,6 +5800,70 @@ mod tests {
                 .map(|(c, _)| c),
             Some("http_500"),
             "양성 대조: 생성 문구는 과거 기록과 함께 분류된다"
+        );
+    }
+
+    /// #124 (validNB 1): `serial_drift` 도 다른 범주처럼 재시도 래퍼를 벗긴 마지막 시도
+    /// 오류에서 판정한다. `failure_category` 와 `deterministic_unavailable_reason` 모두
+    /// 래퍼 유무와 무관하게 같은 생성 문구를 같은 범주로 분류한다 (INV-10 양성/음성 대조).
+    #[test]
+    fn issue_124_serial_drift_matches_after_unwrapping_retry_wrapper() {
+        let wrapped_serial = "failed after 6 attempts for https://example.test/DRF/lawService.do: body serial mismatch on <법령일련번호>: expected '290519', got '293987'";
+        let bare_serial =
+            "body serial mismatch on <법령일련번호>: expected '290519', got '293987'";
+
+        // 양성: 래퍼가 붙은 생성 문구도 unwrapped 와 동일하게 serial_drift 로 분류된다.
+        assert_eq!(failure_category(bare_serial), Some("serial_drift"));
+        assert_eq!(
+            failure_category(wrapped_serial),
+            Some("serial_drift"),
+            "양성 대조: 래퍼 뒤 serial 드리프트"
+        );
+
+        // 양성: 동일 serial 드리프트가 과거 기록과 함께 있으면 래퍼 형태에서도 unavailable 로 분류된다.
+        let ls_stmd = find_target("lsStmd").unwrap();
+        for (current, prior_err) in [
+            (wrapped_serial, wrapped_serial),
+            (wrapped_serial, bare_serial),
+            (bare_serial, wrapped_serial),
+        ] {
+            let prior = prior_one("290519", prior_err);
+            let (cat, reason) = deterministic_unavailable_reason(ls_stmd, "290519", current, &prior)
+                .unwrap_or_else(|| panic!("양성 대조: current={current}, prior={prior_err}"));
+            assert_eq!(cat, "serial_drift");
+            assert!(
+                reason
+                    .starts_with("[unavailable_drift] catalog serial 290519 but body serial 293987"),
+                "{reason}"
+            );
+        }
+
+        // 음성: 상류 ApiError 텍스트 안에 생성 문구가 섞여 있거나 생성 문구 형태가 아니면 분류하지 않는다.
+        for err in [
+            "API error message errMsg=failed after 6 attempts for https://example.test/DRF/lawService.do: body serial mismatch on <법령일련번호>: expected '290519', got '293987'",
+            "failed after 6 attempts for https://example.test/DRF/lawService.do: connection refused: body serial mismatch on <법령일련번호>: expected '290519', got '293987'",
+            "failed after 6 attempts for https://example.test/DRF/lawService.do: body serial mismatch on <법령일련번호>: expected '290519', got '0'",
+            "failed after 6 attempts for https://example.test/DRF/lawService.do: body serial mismatch on <법령일련번호>: expected '290519', got '293987' trailing",
+        ] {
+            assert!(failure_category(err).is_none(), "음성 대조: {err}");
+        }
+
+        // 음성: 래퍼 형태라도 got serial 이 과거 기록과 다르면 unavailable 로 분류하지 않는다.
+        let different_got = "failed after 6 attempts for https://example.test/DRF/lawService.do: body serial mismatch on <법령일련번호>: expected '290519', got '111111'";
+        let prior = prior_one("290519", wrapped_serial);
+        assert!(
+            deterministic_unavailable_reason(ls_stmd, "290519", different_got, &prior).is_none(),
+            "음성 대조: 다른 got serial"
+        );
+        // 음성: 과거 기록이 다른 범주(HTTP 500)이면 serial_drift 로 반복 분류하지 않는다.
+        let prior_500 = prior_one(
+            "290519",
+            "failed after 6 attempts for https://example.test/DRF/lawService.do: HTTP 500 Internal Server Error",
+        );
+        assert!(
+            deterministic_unavailable_reason(ls_stmd, "290519", wrapped_serial, &prior_500)
+                .is_none(),
+            "음성 대조: 과거 범주 불일치"
         );
     }
 
