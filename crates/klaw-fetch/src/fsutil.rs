@@ -240,18 +240,27 @@ pub fn is_safe_serial(s: &str) -> bool {
 ///
 /// lstrm 처럼 쉼표로 이어진 법령용어ID 집합이 serial 인 경우 파일명이
 /// 파일시스템 상한(255바이트)을 넘어 본문을 쓸 수 없다. 그런 serial 은
-/// 결정적 해시 파일명(`sha256-<hex>.xml`)으로 저장한다. 원 serial 은
-/// catalog·manifest 에 그대로 남으므로 침묵 누락이 아니다.
+/// 결정적 해시 파일명(`long-sha256-<hex>.xml`)으로 저장한다. 원 serial 은
+/// catalog·manifest 에 그대로 남으므로 침묵 누락이 아니다. 해시 파일명
+/// 모양의 짧은 serial 도 해시해 단사성을 유지하고, 임시 파일 접미사
+/// 자리를 남기도록 임계값은 200바이트로 둔다.
+pub fn body_file_name(serial: &str) -> String {
+    let looks_hashed = serial
+        .strip_prefix("long-sha256-")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if serial.len() <= 200 && !looks_hashed {
+        return format!("{serial}.xml");
+    }
+    let digest = Sha256::digest(serial.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("long-sha256-{hex}.xml")
+}
+
 pub fn safe_body_path(body_dir: &Path, serial: &str) -> Result<PathBuf> {
     if !is_safe_serial(serial) {
         return Err(anyhow!("unsafe serial path component: '{serial}'"));
     }
-    if serial.len() + ".xml".len() <= 240 {
-        return Ok(body_dir.join(format!("{serial}.xml")));
-    }
-    let digest = Sha256::digest(serial.as_bytes());
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(body_dir.join(format!("sha256-{hex}.xml")))
+    Ok(body_dir.join(body_file_name(serial)))
 }
 
 #[cfg(test)]
@@ -319,12 +328,18 @@ mod tests {
         let long = vec!["5413257"; 60].join(",");
         let path = safe_body_path(Path::new("/tmp/body"), &long).unwrap();
         let name = path.file_name().unwrap().to_string_lossy();
-        assert!(name.starts_with("sha256-") && name.ends_with(".xml"), "{name}");
+        assert!(name.starts_with("long-sha256-") && name.ends_with(".xml"), "{name}");
         assert!(name.len() <= 240, "{name}");
         // 결정적이고, 다른 serial 은 다른 파일명으로 갈린다.
         assert_eq!(path, safe_body_path(Path::new("/tmp/body"), &long).unwrap());
         let other = vec!["5413258"; 60].join(",");
         assert_ne!(path, safe_body_path(Path::new("/tmp/body"), &other).unwrap());
+        // 경계: 200바이트는 그대로, 201바이트는 해시한다.
+        assert_eq!(body_file_name(&"1".repeat(200)), format!("{}.xml", "1".repeat(200)));
+        assert!(body_file_name(&"1".repeat(201)).starts_with("long-sha256-"));
+        // 해시 파일명 모양의 짧은 serial 도 해시해 충돌을 막는다.
+        let fake = format!("long-sha256-{}", "a".repeat(64));
+        assert_ne!(body_file_name(&fake), format!("{fake}.xml"));
         // 짧은 serial 은 종전 파일명을 유지한다.
         assert_eq!(
             safe_body_path(Path::new("/tmp/body"), "253527").unwrap(),
