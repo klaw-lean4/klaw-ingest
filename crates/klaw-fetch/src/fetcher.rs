@@ -2361,6 +2361,9 @@ pub async fn run_target(
                         if let XmlVerdict::ApiError(msg) = &verdict {
                             let msg = redact_oc(msg);
                             if serial_drift_got(&msg).is_some()
+                                && DETERMINISTIC_UNAVAILABLE_MATRIX.iter().any(|(target, cat)| {
+                                    *target == spec.dir_name && *cat == "serial_drift"
+                                })
                                 && deterministic_unavailable_reason(
                                     spec,
                                     &it.serial,
@@ -6077,6 +6080,55 @@ mod tests {
             1,
             "과거 증거가 있으면 추가 요청 금지"
         );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 재요청의 두 번째 오류가 다른 got 이면 확인이 아니므로 원래 failed 를
+    /// 유지한다. 호출부가 첫 오류를 다시 넘기는 배선 오류를 고정한다 (#14).
+    #[tokio::test]
+    async fn lsstmd_serial_drift_refetch_other_got_stays_failed() {
+        const OTHER_GOT_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보><법령일련번호>294000</법령일련번호><법령ID>001234</법령ID><법령명_한글>시험법</법령명_한글><시행일자>20270101</시행일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조 목적</조문내용></조문단위></조문></법령>"#;
+        let (base, srv, body_count) = spawn_target_body_sequence_server(
+            "lsStmd",
+            LSSTMD_119_LIST,
+            vec![LSSTMD_119_BODY, OTHER_GOT_BODY],
+        )
+        .await;
+        let tmp = std::env::temp_dir().join(format!("klaw_lsstmd_othergot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("lsStmd")).unwrap();
+
+        let cfg = fetch_cfg(base, snap.clone());
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(50.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let err = run_target(
+            &client,
+            &limiter,
+            &status,
+            &cfg,
+            find_target("lsStmd").unwrap(),
+            &shutdown,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("incomplete"), "{err}");
+
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap.join("status.json")).unwrap())
+                .unwrap();
+        let s = &st["lsStmd"];
+        assert_eq!(s["phase"], "incomplete", "{s}");
+        assert_eq!(s["unavailable"], 0, "{s}");
+        assert_eq!(s["failed"], 1, "{s}");
+        assert!(!snap.join("lsStmd/body/290519.xml").exists());
+        assert_eq!(body_count.load(Ordering::Relaxed), 2);
+        let failed = std::fs::read_to_string(snap.join("lsStmd/failed.jsonl")).unwrap();
+        assert!(failed.contains("293987"), "원래 드리프트 오류 유지: {failed}");
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
