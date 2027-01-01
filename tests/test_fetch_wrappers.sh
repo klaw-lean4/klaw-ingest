@@ -24,6 +24,7 @@ trap 'exit 129' HUP
 failures=0
 pass() { printf 'ok - %s\n' "$1"; }
 fail() { printf 'FAIL - %s\n' "$1" >&2; failures=$((failures + 1)); }
+skip() { printf 'skip - %s\n' "$1"; }
 
 # 가짜 저장소: 래퍼 두 개와 최소 소스, 가짜 바이너리.
 make_repo() {
@@ -599,6 +600,7 @@ expect_not_contains "[env] rustc 계열 바이너리 미실행" "BIN"
 
 # stat 불가 설정: .cargo 에 실행 권한이 없어 설정 유무를 단정할 수 없으면
 # 침묵 통과하지 않고 거부한다 (root 는 권한 검사를 우회하므로 건너뜀).
+# root 실행에서는 건너뛴 사실을 한 줄로 드러내 통과 건수만 보고 오인하지 않게 한다.
 if [ "$(id -u)" -ne 0 ]; then
   make_repo
   mkdir -p "$work/repo/.cargo"
@@ -611,7 +613,58 @@ if [ "$(id -u)" -ne 0 ]; then
   chmod 755 "$work/repo/.cargo"
   expect_rc "실행 권한 없는 .cargo 설정 거부" nonzero
   expect_not_contains "stat 불가 설정 바이너리 미실행" "BIN"
+else
+  skip "실행 권한 없는 .cargo 설정 거부 (root 는 권한 검사를 우회해 단언 2건 생략)"
 fi
+
+# 18. 여러 줄 문자열(삼중 따옴표) 안의 불균형 괄호 (#108 적대 검증 validNB2).
+# 스캐너는 삼중 따옴표 문자열 경계를 추적하지 않아, 문자열 안의 ']' 는
+# balance < 0 가드로, '[' 는 pending 이 남아 END 가드로 거부된다. 이 설정들은
+# 유효한 TOML 이고 cargo 도 받아들이지만(cargo metadata --no-deps rc=0),
+# 방향은 과잉 거부(fail-closed)라 안전하다. 두 가드가 실제로 동작함을 고정한다.
+for cfg in \
+  "FOO = '''
+text ] here
+'''" \
+  'FOO = """
+text [ here
+"""' \
+  "FOO = '''
+text [ here
+'''"
+do
+  make_repo
+  mkdir -p "$work/repo/.cargo"
+  printf '%s\n' "$cfg" > "$work/repo/.cargo/config.toml"
+  touch -t 202001010000 "$work/repo/.cargo/config.toml"
+  out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+    CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+    bash "$rs" snap 2>&1)"; rc=$?
+  expect_rc "여러 줄 문자열 불균형 괄호 거부: $(printf '%s' "$cfg" | sed -n 2p)" nonzero
+  expect_contains "여러 줄 문자열 읽을 수 없음 메시지" "cargo 설정을 읽을 수 없습니다"
+  expect_not_contains "여러 줄 문자열 불균형 괄호 바이너리 미실행" "BIN"
+done
+
+# 여러 줄 문자열 안의 괄호가 균형을 이루거나 괄호가 없으면 통과한다 (양성 대조).
+for cfg in \
+  'FOO = """
+[
+]
+"""' \
+  'FOO = """
+text
+"""'
+do
+  make_repo
+  mkdir -p "$work/repo/.cargo"
+  printf '%s\n' "$cfg" > "$work/repo/.cargo/config.toml"
+  touch -t 202001010000 "$work/repo/.cargo/config.toml"
+  out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+    CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+    bash "$rs" snap 2>&1)"; rc=$?
+  expect_rc "여러 줄 문자열 양성 대조 통과: $(printf '%s' "$cfg" | sed -n 2p)" 0
+  expect_contains "여러 줄 문자열 양성 대조 바이너리 실행" "BIN"
+done
 
 if [ "$failures" -ne 0 ]; then
   printf 'fetch wrapper 시험 실패 %d건\n' "$failures" >&2
