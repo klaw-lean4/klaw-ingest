@@ -1143,26 +1143,25 @@ fn prec_case_number_list_allowed(
 /// 주석(`2025나55476(본소)`, `2011고합165-1(분리)`)을 떼어 대표 사건번호만
 /// 남긴다. 괄호가 짝이 맞지 않거나 안이 비면 원문을 그대로 돌려줘 정확
 /// 일치에 실패하게 한다(fail-closed).
-/// 괄호 주석 내용이 한글 1~4음절 표기인지 판정한다.
+/// 괄호 주석 내용이 실측된 표기인지 판정한다.
 fn valid_case_annotation(inner: &str) -> bool {
-    (1..=4).contains(&inner.chars().count())
-        && inner
-            .chars()
-            .all(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c))
+    matches!(inner, "분리" | "병합" | "각병합" | "본소" | "반소")
 }
 
 fn strip_case_number_annotations(token: &str) -> &str {
     let mut s = token;
     if let Some(rest) = s.strip_prefix('(') {
         if let Some(end) = rest.find(')') {
-            // 접두사는 (창원) 같은 지역명(한글 2~3음절)만 허용한다.
-            // (분리)/(병합)이나 임의 접두는 표기가 아니므로 원문을 유지해 거부한다.
+            // 접두사는 (창원) 같은 지역명 형태(한글 2~3음절)만 허용한다.
+            // 분리/병합/본소/반소로 시작하는 접두는 표기가 아니므로 거부한다.
             let prefix = &rest[..end];
             let prefix_ok = (2..=3).contains(&prefix.chars().count())
                 && prefix
                     .chars()
                     .all(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c))
-                && !matches!(prefix, "분리" | "병합" | "본소" | "반소");
+                && !["분리", "병합", "본소", "반소"]
+                    .iter()
+                    .any(|bad| prefix.starts_with(bad));
             if !prefix_ok {
                 return token;
             }
@@ -3559,6 +3558,15 @@ mod tests {
             ("broken_annotation_list", "2018노723", "2018노723,2018노724(분)리)"),
             ("english_annotation", "2018노723", "2018노723(ERROR: wrong)"),
             ("broken_bracket_annotation", "2018노723", "[2018노723,117(분)리)](분리)"),
+            ("arbitrary_annotation", "2018노723", "2018노723(아무거나)"),
+            ("court_annotation", "2018노723", "2018노723(대법원)"),
+            ("single_syllable_annotation", "2018노723", "2018노723(가)"),
+            ("bunri_jung_prefix", "2018노723", "(분리중)2018노723"),
+            ("byeonghap_hu_prefix", "2018노723", "(병합후)2018노723"),
+            ("english_prefix", "2018노723", "(ab)2018노723"),
+            ("digit_prefix", "2018노723", "(12)2018노723"),
+            ("bonso_prefix", "2018노723", "(본소)2018노723"),
+            ("banso_prefix", "2018노723", "(반소)2018노723"),
         ] {
             let verdict = validate_body_xml(
                 body(&full(body_kind)).as_bytes(),
