@@ -558,6 +558,60 @@ fn required_body_identity_tags(spec: &TargetSpec) -> &'static [&'static str] {
     }
 }
 
+/// `prec` 카탈로그 선고일자는 서기인데 1961년 이전 판례 본문 `<선고일자>` 는
+/// 단기(檀紀) 연도로 적혀 있어 정확 일치가 성립하지 않는다 (#14, 2026-12-31
+/// 스냅샷 `prec` 실패 92건 중 44건이 전부 이 형태였다: 카탈로그 1951~1960년,
+/// 본문 연도 = 카탈로그 연도 + 2333, 월·일 동일). 허용 범위를 최소로 좁힌다:
+///
+/// - 타깃은 `prec` 뿐이다. 다른 타깃 날짜는 정확 일치를 유지한다.
+/// - 카탈로그 연도는 단기가 쓰이던 1961년 이하여야 하고, 본문 연도는 정확히
+///   카탈로그 연도 + 2333 이어야 하며 월·일이 같아야 한다. 카탈로그 날짜는
+///   실제 달력 날짜여야 한다(윤년 판정은 서기 연도 기준).
+/// - 버전 신원은 serial 이 근거다. 본문에 `<판례정보일련번호>` 또는
+///   `<판례일련번호>` 가 실제로 존재해 전부 카탈로그와 일치할 때만 허용한다.
+/// - 선고일자 값에 서로 다른 값이 섞여 있으면 허용하지 않는다.
+/// - 본문 XML 은 원문 그대로 보존되므로 단기 표기가 침묵 변환되지 않는다.
+fn prec_dangi_date_allowed(
+    spec: &TargetSpec,
+    top_fields: &HashMap<String, Vec<String>>,
+    item: &CatalogItem,
+    expected_serial: &str,
+    want_ymd: &str,
+    body_ymd: &str,
+    date_vals: &[String],
+) -> bool {
+    if spec.dir_name != "prec" || !is_valid_ymd8(want_ymd) || body_ymd.len() != 8 {
+        return false;
+    }
+    let (Ok(want_year), Ok(body_year)) =
+        (want_ymd[0..4].parse::<u32>(), body_ymd[0..4].parse::<u32>())
+    else {
+        return false;
+    };
+    if want_year > 1961 || body_year != want_year + 2333 || body_ymd[4..8] != want_ymd[4..8] {
+        return false;
+    }
+    if date_vals
+        .iter()
+        .any(|v| norm_ymd8(v).as_deref() != Some(body_ymd))
+    {
+        return false;
+    }
+    let mut saw_serial = false;
+    for stag in ["판례정보일련번호", "판례일련번호"] {
+        if let Some(vals) = top_fields.get(stag).filter(|v| !v.is_empty()) {
+            saw_serial = true;
+            if !vals
+                .iter()
+                .all(|v| serial_matches_item(v, expected_serial, item))
+            {
+                return false;
+            }
+        }
+    }
+    saw_serial
+}
+
 /// `admrul` 카탈로그의 종류(`행정규칙종류`)는 기관명이 붙은 형태(예: 기관명+`훈령`)이고
 /// 본문 `<행정규칙종류>` 는 종류만 담아 정확 일치가 성립하지 않는다 (#14).
 /// 허용 범위를 최소로 좁힌다:
@@ -1217,7 +1271,15 @@ pub fn validate_body_xml_with_date_policy(
                                 // `law` 카탈로그 eff 는 시행예정 포함 최신 시행일자라
                                 // 현행 본문 시행일자가 과거일 수 있다. 출처 미확인
                                 // 캐시(require_xml_date)에는 허용하지 않는다 (#14).
-                                if !require_xml_date
+                                if prec_dangi_date_allowed(
+                                    spec,
+                                    &top_fields,
+                                    item,
+                                    expected_serial,
+                                    &want_ymd,
+                                    &ymds[0],
+                                    vals,
+                                ) || (!require_xml_date
                                     && law_body_date_differs_from_catalog_eff_allowed(
                                         spec,
                                         &top_fields,
@@ -1226,7 +1288,7 @@ pub fn validate_body_xml_with_date_policy(
                                         &want_ymd,
                                         &ymds[0],
                                         vals,
-                                    )
+                                    ))
                                 {
                                     matched_xml_date = true;
                                     break;
@@ -3003,6 +3065,92 @@ mod tests {
             matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body kind mismatch")),
             "detc 는 정확 일치를 유지해야 함: {verdict:?}"
         );
+    }
+
+    #[test]
+    fn prec_dangi_date_allowed_only_with_identity_match() {
+        // #14: 1961년 이전 prec 본문 선고일자는 단기 연도(서기+2333)라
+        // 카탈로그 서기 날짜와 정확 일치가 성립하지 않는다. serial 명시
+        // 일치 + 월·일 동일만 허용하고, 나머지는 거부한다 (INV-10).
+        let spec = find_target("prec").unwrap();
+        let item = |eff: &str| CatalogItem {
+            serial: "7001".to_string(),
+            body_id: None,
+            law_id: "7001".to_string(),
+            name: "시험판례".to_string(),
+            kind: "1955다1".to_string(),
+            eff: eff.to_string(),
+            source: None,
+            detail_link: None,
+            org_name: None,
+            org_code: None,
+            evt_kind: None,
+            evt_kind_code: None,
+        };
+        let body = |meta: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><PrecService>{meta}<사건번호>1955다1</사건번호><판례내용>판례 본문 텍스트가 충분히 존재합니다.</판례내용></PrecService>"#
+            )
+        };
+        let full = |date: &str| {
+            format!("<판례정보일련번호>7001</판례정보일련번호><선고일자>{date}</선고일자>")
+        };
+
+        // 양성: 실측 형태(카탈로그 1951~1960, 본문 +2333년, 월·일 동일)와
+        // 경계(1961년), 정확 일치 대조군.
+        for (label, eff, body_date) in [
+            ("dangi_1960", "19601228", "42931228"),
+            ("dangi_1951", "19511231", "42841231"),
+            ("dangi_boundary_1961", "19611231", "42941231"),
+            ("exact", "19551228", "19551228"),
+        ] {
+            assert_eq!(
+                validate_body_xml(body(&full(body_date)).as_bytes(), spec, &item(eff), "7001", true),
+                XmlVerdict::Valid,
+                "{label} 은 허용해야 함"
+            );
+        }
+
+        // 음성: 단기 변환이 아닌 날짜 차이는 전부 거부한다.
+        for (label, eff, body_date) in [
+            ("after_1961", "19620101", "42950101"),
+            ("different_day", "19601228", "42931229"),
+            ("different_month", "19601228", "42931128"),
+            ("wrong_offset", "19601228", "42921228"),
+            ("invalid_catalog_date", "19590230", "42920230"),
+        ] {
+            let verdict =
+                validate_body_xml(body(&full(body_date)).as_bytes(), spec, &item(eff), "7001", true);
+            assert!(
+                matches!(&verdict, XmlVerdict::ApiError(m) if m.contains("body date mismatch")),
+                "{label} 은 거부해야 함: {verdict:?}"
+            );
+        }
+
+        // 음성: 다른 판례 본문(serial 불일치·누락·혼입)과 날짜 값 혼입은
+        // 단기 형태가 맞아도 거부한다.
+        for (label, meta) in [
+            (
+                "other_serial",
+                "<판례정보일련번호>9999</판례정보일련번호><선고일자>42931228</선고일자>",
+            ),
+            ("missing_serial", "<선고일자>42931228</선고일자>"),
+            (
+                "mixed_serial",
+                "<판례정보일련번호>7001</판례정보일련번호><판례정보일련번호>9999</판례정보일련번호><선고일자>42931228</선고일자>",
+            ),
+            (
+                "mixed_date",
+                "<판례정보일련번호>7001</판례정보일련번호><선고일자>42931228</선고일자><선고일자>19601228</선고일자>",
+            ),
+        ] {
+            let verdict =
+                validate_body_xml(body(meta).as_bytes(), spec, &item("19601228"), "7001", true);
+            assert!(
+                matches!(verdict, XmlVerdict::ApiError(_)),
+                "{label} 은 거부해야 함: {verdict:?}"
+            );
+        }
     }
 
     #[test]

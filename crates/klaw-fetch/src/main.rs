@@ -15,7 +15,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use targets::{find_target, TargetMode, TargetSpec, Tier, DEFERRED_TARGETS, TARGETS};
+use targets::{
+    find_target, NtsMode, TargetMode, TargetSpec, Tier, DEFERRED_TARGETS, TARGETS,
+};
 use url::Url;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -209,6 +211,26 @@ fn order_targets(specs: Vec<&'static TargetSpec>) -> Vec<&'static TargetSpec> {
     ordered
 }
 
+/// `--include-nts` 없이 국세법령정보시스템 본문이 필요한 타깃을 고르면 그
+/// 본문은 전부 건너뛰어져(`skipped_source`) 타깃이 `incomplete` 로 끝난다
+/// (#14, 2026-12-31 스냅샷에서 `prec` 51,033건이 이 경로로 빠졌다). 래퍼는
+/// 기본으로 `--include-nts` 를 붙이지만 바이너리 직접 실행은 기본값이 꺼져
+/// 있어, 수집 시작 전에 경고해 몇 시간 뒤에야 드러나지 않게 한다. 목록만
+/// 받는 실행(`--list-only`)과 이미 켠 실행은 경고하지 않는다.
+fn nts_targets_without_include_nts(
+    cli: &Cli,
+    selected: &[&'static TargetSpec],
+) -> Vec<&'static str> {
+    if cli.include_nts || cli.list_only {
+        return Vec::new();
+    }
+    selected
+        .iter()
+        .filter(|t| !matches!(t.nts_mode, NtsMode::None))
+        .map(|t| t.dir_name)
+        .collect()
+}
+
 /// `--base-url` 은 API 루트여야 한다. 쿼리·조각·자격 증명이 붙으면 URL 조립이 어긋나고,
 /// 평문 http 는 인증키를 그대로 흘린다 (#767). 파싱 실패 시에도 원문을 싣지 않아 userinfo 노출을 막는다.
 fn validate_base_url(raw: &str) -> Result<String> {
@@ -325,6 +347,13 @@ async fn main() -> Result<()> {
         return Err(anyhow!("no targets selected"));
     }
     let validated_urls = validate_args(&cli)?;
+    let nts_skipped = nts_targets_without_include_nts(&cli, &selected);
+    if !nts_skipped.is_empty() {
+        eprintln!(
+            "WARN: --include-nts is off; 국세법령정보시스템 bodies for {} will be skipped (skipped_source) and those targets will end incomplete. Pass --include-nts (the fetch wrapper enables it by default) to collect them.",
+            nts_skipped.join(",")
+        );
+    }
     fetcher::mark_run_started();
 
     if cli.dry_run {
@@ -476,6 +505,43 @@ mod tests {
 
     fn cli_from(args: &[&str]) -> Cli {
         Cli::try_parse_from(args).expect("cli parses")
+    }
+
+    #[test]
+    fn warns_when_nts_targets_selected_without_include_nts() {
+        // #14: 바이너리 직접 실행에서 --include-nts 를 빠뜨리면 prec 국세
+        // 본문이 전부 skipped_source 로 빠져 incomplete 가 된다. 시작 전
+        // 경고 대상 판정을 고정한다 (INV-10).
+        let snap = std::env::temp_dir()
+            .join("klaw_nts_warn_snap")
+            .to_string_lossy()
+            .into_owned();
+        let prec = find_target("prec").unwrap();
+        let law = find_target("law").unwrap();
+
+        let cli = cli_from(&["klaw-fetch", "--snapshot", &snap, "--targets", "prec"]);
+        assert_eq!(nts_targets_without_include_nts(&cli, &[prec]), vec!["prec"]);
+        assert!(nts_targets_without_include_nts(&cli, &[law]).is_empty());
+
+        let cli = cli_from(&[
+            "klaw-fetch",
+            "--snapshot",
+            &snap,
+            "--targets",
+            "prec",
+            "--include-nts",
+        ]);
+        assert!(nts_targets_without_include_nts(&cli, &[prec]).is_empty());
+
+        let cli = cli_from(&[
+            "klaw-fetch",
+            "--snapshot",
+            &snap,
+            "--targets",
+            "prec",
+            "--list-only",
+        ]);
+        assert!(nts_targets_without_include_nts(&cli, &[prec]).is_empty());
     }
 
     #[test]
