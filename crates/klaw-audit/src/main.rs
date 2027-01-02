@@ -11,25 +11,12 @@ mod scan;
 mod snap_manifest;
 
 use json::J;
+use klaw_xml::body_file_name;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-
-/// klaw-fetch `body_file_name` 과 같은 규칙: 긴 serial 은 해시 파일명이다.
-fn body_file_name(serial: &str) -> String {
-    let looks_hashed = serial
-        .strip_prefix("long-sha256-")
-        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
-    if serial.len() <= 200 && !looks_hashed {
-        return format!("{serial}.xml");
-    }
-    let digest = Sha256::digest(serial.as_bytes());
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    format!("long-sha256-{hex}.xml")
-}
 
 /// 파일 하나의 결과: 파이썬 `_scan_xml` 의 (root_tag, elements, text_characters, error).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
