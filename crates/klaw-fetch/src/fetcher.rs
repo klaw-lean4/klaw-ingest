@@ -441,8 +441,17 @@ fn has_valid_http_host(url: &str) -> bool {
     }
 }
 
+/// C0 ASCII 공백 바이트(`0x09..=0x0D`: `\t`, `\n`, `\x0B` VT, `\x0C` FF, `\r`)와
+/// `' '`(`0x20`) 6종을 판정한다 (#138).
+/// WHATWG `u8::is_ascii_whitespace` / `str::trim_ascii` 는 `0x0B`(VT)를 제외하므로,
+/// 재시도 래퍼 경계(`url` 공백 차단 및 공백 전용 `detail` 언랩 차단)에서 일관되게 사용한다.
+#[inline]
+const fn is_ascii_c0_whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t'..=b'\r')
+}
+
 /// 재시도 래퍼(`failed after N attempts for <url>: <last_err>`)에서 마지막 시도의
-/// 오류 문구만 떼어낸다. 이 코드가 생성한 래퍼가 아니면 원문 그대로 돌려준다 (#122).
+/// 오류 문구만 떼어낸다. 이 코드가 생성한 래퍼가 아니면 원문 그대로 돌려준다 (#122, #138).
 fn last_attempt_error(error: &str) -> &str {
     let mut cur = error;
     while let Some(rest) = cur.strip_prefix("failed after ") {
@@ -459,8 +468,8 @@ fn last_attempt_error(error: &str) -> &str {
             break;
         };
         if !has_valid_http_host(url)
-            || url.bytes().any(|b| b.is_ascii_whitespace())
-            || detail.trim_ascii().is_empty()
+            || url.bytes().any(is_ascii_c0_whitespace)
+            || detail.bytes().all(is_ascii_c0_whitespace)
         {
             break;
         }
@@ -6380,6 +6389,10 @@ mod tests {
             "failed after 6 attempts for https://***@/a: HTTP 500 Internal Server Error",
             "failed after 6 attempts for https://example.test/a spoof: HTTP 500 Internal Server Error",
             "failed after 6 attempts for https://example.test/a\tspoof: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for https://example.test/a\nspoof: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for https://example.test/a\x0Bspoof: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for https://example.test/a\x0Cspoof: HTTP 500 Internal Server Error",
+            "failed after 6 attempts for https://example.test/a\rspoof: HTTP 500 Internal Server Error",
         ] {
             assert_eq!(
                 last_attempt_error(malformed),
@@ -6401,13 +6414,35 @@ mod tests {
         );
         assert!(failure_category(nested_empty_host).is_none());
 
-        // 음성 3: 빈 detail 또는 ASCII 공백뿐인 detail(`: ` 뒤 `""`, `" "`, `"\t\r\n"`)은
-        //         언랩하지 않고 원문 그대로 보존한다 (#133 validNB-2).
+        let nested_vt_url = "failed after 6 attempts for https://example.test/outer: failed after 3 attempts for https://example.test/inner\x0Bspoof: HTTP 500 Internal Server Error";
+        assert_eq!(
+            last_attempt_error(nested_vt_url),
+            "failed after 3 attempts for https://example.test/inner\x0Bspoof: HTTP 500 Internal Server Error"
+        );
+        assert!(failure_category(nested_vt_url).is_none());
+
+        // 음성 3: 빈 detail 또는 C0 ASCII 공백뿐인 detail(`: ` 뒤 `""`, `" "`, `\t`..=`\r`, `\x0B` VT 포함)은
+        //         언랩하지 않고 원문 그대로 보존한다 (#133 validNB-2, #138).
+        for b in 0u8..=u8::MAX {
+            let expected = b == b' ' || (b'\t'..=b'\r').contains(&b);
+            assert_eq!(
+                is_ascii_c0_whitespace(b),
+                expected,
+                "C0 ASCII whitespace predicate mismatch at byte 0x{b:02X}"
+            );
+        }
         for empty_or_ws in [
             "failed after 6 attempts for https://example.test/a: ",
             "failed after 6 attempts for https://example.test/a:  ",
             "failed after 6 attempts for https://example.test/a:    ",
+            "failed after 6 attempts for https://example.test/a: \t",
+            "failed after 6 attempts for https://example.test/a: \n",
+            "failed after 6 attempts for https://example.test/a: \x0B",
+            "failed after 6 attempts for https://example.test/a: \x0C",
+            "failed after 6 attempts for https://example.test/a: \r",
             "failed after 6 attempts for https://example.test/a: \t\r\n ",
+            "failed after 6 attempts for https://example.test/a:  \t\x0B\r\n ",
+            "failed after 6 attempts for https://example.test/a:  \t\n\x0B\x0C\r ",
         ] {
             assert_eq!(
                 last_attempt_error(empty_or_ws),
@@ -6430,6 +6465,38 @@ mod tests {
             "failed after 3 attempts for https://example.test/b:   "
         );
         assert!(failure_category(nested_ws).is_none());
+        let nested_vt =
+            "failed after 6 attempts for https://example.test/a: failed after 3 attempts for https://example.test/b: \x0B";
+        assert_eq!(
+            last_attempt_error(nested_vt),
+            "failed after 3 attempts for https://example.test/b: \x0B"
+        );
+        assert!(failure_category(nested_vt).is_none());
+        let nested_mixed_vt =
+            "failed after 6 attempts for https://example.test/a: failed after 3 attempts for https://example.test/b:  \t\x0B\x0C\r\n ";
+        assert_eq!(
+            last_attempt_error(nested_mixed_vt),
+            "failed after 3 attempts for https://example.test/b:  \t\x0B\x0C\r\n "
+        );
+        assert!(failure_category(nested_mixed_vt).is_none());
+
+        // 양성 경계 대조(#138 INV-10): C0 공백 범위 인접 바이트(`0x08`, `0x0E`, `0x1F`, `0x21`) 및
+        // 비-ASCII 공백(NBSP `\u{00A0}`)은 C0 ASCII 공백이 아니므로 정상 언랩되며,
+        // 비공백 문구와 VT가 함께 있는 detail 도 정상 언랩·분류된다.
+        for non_ws_detail in ["\x08", "\x0E", "\x1F", "!", "\u{00A0}"] {
+            let wrapped = format!(
+                "failed after 6 attempts for https://example.test/a: failed after 2 attempts for https://example.test/b{non_ws_detail}: {non_ws_detail}"
+            );
+            assert_eq!(
+                last_attempt_error(&wrapped),
+                non_ws_detail,
+                "양성 경계 대조(비공백 인접 바이트 정상 언랩): {non_ws_detail:?}"
+            );
+        }
+        let vt_with_http500 =
+            "failed after 6 attempts for https://example.test/outer: failed after 3 attempts for https://example.test/inner: HTTP 500 \x0B upstream";
+        assert_eq!(last_attempt_error(vt_with_http500), "HTTP 500 \x0B upstream");
+        assert_eq!(failure_category(vt_with_http500), Some("http_500"));
     }
 
     /// #119: 과거 실패 기록은 같은 스냅샷과 reuse_from 양쪽에서 읽고, 깨진 JSONL 은
