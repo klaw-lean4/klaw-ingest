@@ -15,7 +15,21 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+
+/// klaw-fetch `body_file_name` 과 같은 규칙: 긴 serial 은 해시 파일명이다.
+fn body_file_name(serial: &str) -> String {
+    let looks_hashed = serial
+        .strip_prefix("long-sha256-")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if serial.len() <= 200 && !looks_hashed {
+        return format!("{serial}.xml");
+    }
+    let digest = Sha256::digest(serial.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("long-sha256-{hex}.xml")
+}
 
 /// 파일 하나의 결과: 파이썬 `_scan_xml` 의 (root_tag, elements, text_characters, error).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2509,11 +2523,31 @@ fn run_snapshot_audit(
         let catalog_n = catalog.as_ref().map(|v| v.count).unwrap_or(0);
         let unavailable_n = unavailable.as_ref().map(|v| v.count).unwrap_or(0);
 
-        // 본문 파일 줄기(serial) 집합
+        // 본문 파일 줄기(serial) 집합. 긴 serial 은 해시 파일명으로 저장되므로
+        // catalog·manifest·unavailable 의 serial 에서 파일명 줄기를 역매핑한다.
+        let stem_to_serial: BTreeMap<String, String> = [&catalog, &manifest, &unavailable]
+            .into_iter()
+            .flatten()
+            .flat_map(|v| v.ids.keys())
+            .map(|serial| {
+                let name = body_file_name(serial);
+                let stem = name.strip_suffix(".xml").unwrap_or(&name).to_string();
+                (stem, serial.clone())
+            })
+            .collect();
         let mut body_ids: BTreeMap<String, u64> = BTreeMap::new();
         for p in bf {
             if let Some(stem) = p.file_stem().and_then(|x| x.to_str()) {
-                *body_ids.entry(stem.to_string()).or_insert(0) += 1;
+                // 해시가 필요한 serial 의 비표준 파일명은 역매핑하지 않는다.
+                // raw stem 으로 넣으면 catalog 밖 본문으로 구조 오류가 된다.
+                let serial = stem_to_serial.get(stem).cloned().unwrap_or_else(|| {
+                    if body_file_name(stem) == format!("{stem}.xml") {
+                        stem.to_string()
+                    } else {
+                        format!("noncanonical:{stem}")
+                    }
+                });
+                *body_ids.entry(serial).or_insert(0) += 1;
             }
         }
         let body_dups: Vec<&String> = body_ids
@@ -4070,5 +4104,51 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+}
+
+
+#[cfg(test)]
+mod body_file_name_tests {
+    use super::{body_file_name, run_snapshot_audit};
+
+    #[test]
+    fn long_serial_body_file_name_matches_fetch_rule() {
+        assert_eq!(body_file_name("253527"), "253527.xml");
+        assert_eq!(body_file_name(&"1".repeat(200)), format!("{}.xml", "1".repeat(200)));
+        let long = vec!["5413257"; 60].join(",");
+        let name = body_file_name(&long);
+        assert!(name.starts_with("long-sha256-") && name.ends_with(".xml"), "{name}");
+        assert_eq!(name, body_file_name(&long));
+        let fake = format!("long-sha256-{}", "a".repeat(64));
+        assert_ne!(body_file_name(&fake), format!("{fake}.xml"));
+    }
+
+    #[test]
+    fn hashed_body_reverse_mapping_and_noncanonical_stem() {
+        let base = std::env::temp_dir().join(format!("klaw_audit_hashed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let snap = base.join("snap");
+        let out = base.join("out");
+        std::fs::create_dir_all(snap.join("lstrm/body")).unwrap();
+        std::fs::create_dir_all(snap.join("lstrm/list")).unwrap();
+        let long = "1".repeat(210);
+        std::fs::write(
+            snap.join("lstrm/catalog.jsonl"),
+            format!("{{\"serial\":\"{long}\"}}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            snap.join("lstrm/manifest.jsonl"),
+            format!("{{\"serial\":\"{long}\"}}\n"),
+        )
+        .unwrap();
+        let hashed = snap.join("lstrm/body").join(body_file_name(&long));
+        std::fs::write(&hashed, "<법령/>").unwrap();
+        assert_eq!(run_snapshot_audit(&snap, &out, 1, &[], 64), Ok(0));
+        // 비표준 파일명으로 바꾸면 구조 오류다.
+        std::fs::rename(&hashed, snap.join("lstrm/body").join(format!("{long}.xml"))).unwrap();
+        assert_eq!(run_snapshot_audit(&snap, &out, 1, &[], 64), Ok(1));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -2,7 +2,7 @@ use crate::nts::{
     extract_dcm_id, make_nts_client, scrape_cgm_expc_one, scrape_prec_one, CgmMeta, EvtInfo,
     NtsEndpointConfig, RETRY_BACKOFF_SECS, STATUS_EMPTY, STATUS_NO_DCM_ID, STATUS_OK,
 };
-use crate::fsutil::{atomic_write, hardlink_or_copy, safe_body_path};
+use crate::fsutil::{atomic_write, body_file_name, hardlink_or_copy, safe_body_path};
 use crate::rate::RateLimiter;
 use crate::targets::{KeyField, NtsMode, TargetMode, TargetSpec};
 use crate::xml_util::{
@@ -2115,7 +2115,8 @@ where
 /// 카탈로그에서 빠진 법령의 본문 파일을 지운다 (#915).
 /// `--limit` 재실행·원본 목록 축소 뒤 옛 본문이 남아 감사 오류가 나지 않게 한다.
 fn prune_stale_bodies(body_dir: &Path, items: &[CatalogItem]) -> Result<usize> {
-    let expected: HashSet<&str> = items.iter().map(|it| it.serial.as_str()).collect();
+    // 긴 serial 은 해시 파일명으로 저장되므로 파일명 집합으로 대조한다.
+    let expected: HashSet<String> = items.iter().map(|it| body_file_name(&it.serial)).collect();
     let rd = match std::fs::read_dir(body_dir) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -2129,10 +2130,10 @@ fn prune_stale_bodies(body_dir: &Path, items: &[CatalogItem]) -> Result<usize> {
             continue;
         }
         let name = e.file_name().to_string_lossy().into_owned();
-        let Some(stem) = name.strip_suffix(".xml") else {
+        if !name.ends_with(".xml") {
             continue;
-        };
-        if expected.contains(stem) {
+        }
+        if expected.contains(&name) {
             continue;
         }
         std::fs::remove_file(&p).with_context(|| format!("remove stale body {}", p.display()))?;
@@ -5837,9 +5838,23 @@ mod tests {
             std::fs::write(tmp.join(format!("{s}.xml")), b"<Law/>").unwrap();
         }
         std::fs::write(tmp.join("notes.txt"), b"keep").unwrap();
-        let items = vec![item_915("A", ""), item_915("B", "")];
-        assert_eq!(prune_stale_bodies(&tmp, &items).unwrap(), 1);
+        // 긴 복합 serial 의 해시 본문도 카탈로그에 있으면 지우지 않는다.
+        let long_serial = vec!["5413257"; 60].join(",");
+        let long_path = safe_body_path(&tmp, &long_serial).unwrap();
+        std::fs::write(&long_path, b"<Law/>").unwrap();
+        // 카탈로그 밖 stale 해시 본문은 삭제한다.
+        let stale_serial = vec!["9999999"; 60].join(",");
+        let stale_path = safe_body_path(&tmp, &stale_serial).unwrap();
+        std::fs::write(&stale_path, b"<Law/>").unwrap();
+        let items = vec![
+            item_915("A", ""),
+            item_915("B", ""),
+            item_915(&long_serial, ""),
+        ];
+        assert_eq!(prune_stale_bodies(&tmp, &items).unwrap(), 2);
+        assert!(!stale_path.exists(), "stale 해시 본문이 남음");
         assert!(tmp.join("A.xml").is_file() && tmp.join("B.xml").is_file());
+        assert!(long_path.is_file(), "해시 본문이 정리 단계에서 삭제됐다");
         assert!(!tmp.join("Z.xml").exists(), "카탈로그에서 빠진 Z.xml 이 남음");
         assert!(tmp.join("notes.txt").is_file(), ".xml 이 아닌 파일은 건드리지 않는다");
         let _ = std::fs::remove_dir_all(&tmp);
