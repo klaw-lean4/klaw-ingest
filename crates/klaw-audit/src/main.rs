@@ -4330,7 +4330,21 @@ mod body_file_name_mutant_tests {
             body_file_name(&long),
             format!("long-sha256-{}.xml", sha256_hex_indep(&long))
         );
+        // 대문자 16진수 접미사도 해시 규칙 대상이다(klaw-audit 뮤턴트 A_M6: 소문자 전용).
+        let upper = format!("long-sha256-{}", "A".repeat(64));
+        assert_eq!(
+            body_file_name(&upper),
+            format!("long-sha256-{}.xml", sha256_hex_indep(&upper))
+        );
+        let lower = format!("long-sha256-{}", "a".repeat(64));
+        assert_eq!(
+            body_file_name(&lower),
+            format!("long-sha256-{}.xml", sha256_hex_indep(&lower))
+        );
         // 접두사만 있고 64자리 16진수가 아닌 값은 해시 규칙 대상이 아니다(재귀 방지).
+        // 음성 대조: 자리는 64자리지만 16진수 문자가 아니면 평문 통과다.
+        let nonhex = format!("long-sha256-{}", "g".repeat(64));
+        assert_eq!(body_file_name(&nonhex), format!("{nonhex}.xml"));
         let fake = "long-sha256-notahexdigest";
         assert_eq!(body_file_name(fake), format!("{fake}.xml"));
     }
