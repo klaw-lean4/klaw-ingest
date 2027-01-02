@@ -31,6 +31,41 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Assert klaw-gov rev and cache key pin literals
+        run: |
+          set -eu
+          expected_rev='279ada60fc04653824f82a2191eab00d3f2f5e2d'
+          expected_key='klaw-gov-279ada60fc04'
+          if [ "$expected_key" != "klaw-gov-${expected_rev:0:12}" ]; then
+            echo "::error::expected cache key $expected_key does not match first 12 chars of expected rev $expected_rev" >&2
+            exit 1
+          fi
+          ci_file='.github/workflows/ci.yml'
+          install_lines=$(grep -E '^[[:space:]]*run:[[:space:]]+cargo install .* klaw-gov[[:space:]]*$' "$ci_file" || true)
+          install_count=$(printf '%s' "$install_lines" | grep -c . || true)
+          if [ "$install_count" != "1" ]; then
+            echo "::error::expected exactly 1 klaw-gov cargo install line in $ci_file, found $install_count" >&2
+            exit 1
+          fi
+          case "$install_lines" in
+            *"klaw-lean4/klaw-spec"*"--rev $expected_rev "*) ;;
+            *)
+              echo "::error::klaw-gov install line must point at klaw-lean4/klaw-spec with --rev $expected_rev: $install_lines" >&2
+              exit 1
+              ;;
+          esac
+          key_lines=$(grep -E '^[[:space:]]*key:[[:space:]]*klaw-gov-' "$ci_file" || true)
+          key_count=$(printf '%s' "$key_lines" | grep -c . || true)
+          if [ "$key_count" != "1" ]; then
+            echo "::error::expected exactly 1 klaw-gov cache key line in $ci_file, found $key_count" >&2
+            exit 1
+          fi
+          actual_key=$(printf '%s' "$key_lines" | sed -E 's/^[[:space:]]*key:[[:space:]]*//; s/[[:space:]]+$//')
+          if [ "$actual_key" != "$expected_key" ]; then
+            echo "::error::klaw-gov cache key must be $expected_key, found $actual_key" >&2
+            exit 1
+          fi
+          echo "klaw-gov pin literals OK: rev=$expected_rev cache_key=$expected_key"
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: "1.100.1"
