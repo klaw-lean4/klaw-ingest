@@ -41,30 +41,411 @@ jobs:
             exit 1
           fi
           ci_file='.github/workflows/ci.yml'
-          install_lines=$(grep -E '^[[:space:]]*run:[[:space:]]+cargo install .* klaw-gov[[:space:]]*$' "$ci_file" || true)
-          install_count=$(printf '%s' "$install_lines" | grep -c . || true)
-          if [ "$install_count" != "1" ]; then
-            echo "::error::expected exactly 1 klaw-gov cargo install line in $ci_file, found $install_count" >&2
-            exit 1
-          fi
-          case "$install_lines" in
-            *"klaw-lean4/klaw-spec"*"--rev $expected_rev "*) ;;
-            *)
-              echo "::error::klaw-gov install line must point at klaw-lean4/klaw-spec with --rev $expected_rev: $install_lines" >&2
-              exit 1
-              ;;
-          esac
-          key_lines=$(grep -E '^[[:space:]]*key:[[:space:]]*klaw-gov-' "$ci_file" || true)
-          key_count=$(printf '%s' "$key_lines" | grep -c . || true)
-          if [ "$key_count" != "1" ]; then
-            echo "::error::expected exactly 1 klaw-gov cache key line in $ci_file, found $key_count" >&2
-            exit 1
-          fi
-          actual_key=$(printf '%s' "$key_lines" | sed -E 's/^[[:space:]]*key:[[:space:]]*//; s/[[:space:]]+$//')
-          if [ "$actual_key" != "$expected_key" ]; then
-            echo "::error::klaw-gov cache key must be $expected_key, found $actual_key" >&2
-            exit 1
-          fi
+          python3 - "$ci_file" "$expected_rev" "$expected_key" <<'PY'
+          import re, sys
+
+          ci_file, expected_rev, expected_key = sys.argv[1], sys.argv[2], sys.argv[3]
+          want_repo = "https://github.com/klaw-lean4/klaw-spec"
+          want_install = (
+              f"cargo install --locked --force --git {want_repo} --rev {expected_rev} klaw-gov"
+          )
+          want_assert_name = "Assert klaw-gov rev and cache key pin literals"
+
+          def fail(msg: str) -> "None":
+              print(f"::error::{msg}", file=sys.stderr)
+              sys.exit(1)
+
+          try:
+              raw = open(ci_file, "r", encoding="utf-8").read()
+          except OSError as exc:
+              fail(f"cannot read {ci_file}: {exc}")
+
+          if "\t" in raw:
+              fail(f"{ci_file}: tab indentation is disallowed in workflow YAML")
+
+          def strip_yaml_comment(line: str) -> str:
+              quote = None
+              esc = False
+              prev_ws = True
+              for idx, ch in enumerate(line):
+                  if quote is not None:
+                      if esc:
+                          esc = False
+                      elif quote == '"' and ch == "\\":
+                          esc = True
+                      elif ch == quote:
+                          quote = None
+                  elif ch in ('"', "'"):
+                      quote = ch
+                      prev_ws = False
+                      continue
+                  elif ch == "#" and prev_ws:
+                      return line[:idx]
+                  prev_ws = ch.isspace()
+              if quote is not None:
+                  fail(f"{ci_file}: unclosed quote in line: {line.strip()!r}")
+              return line
+
+          def unquote_scalar(val: str, lineno: int) -> str:
+              val = val.strip()
+              if not val:
+                  return ""
+              if val[0] in ("&", "*", "!", "{", "["):
+                  fail(f"{ci_file}:{lineno}: unsupported YAML anchor/tag/flow syntax: {val!r}")
+              if val[0] == '"' and val[-1] == '"' and len(val) >= 2:
+                  inner = val[1:-1]
+                  out = []
+                  i = 0
+                  while i < len(inner):
+                      if inner[i] == "\\":
+                          if i + 1 >= len(inner):
+                              fail(f"{ci_file}:{lineno}: trailing escape in scalar")
+                          nxt = inner[i + 1]
+                          if nxt in ('"', "\\", "/"):
+                              out.append(nxt)
+                          elif nxt == "n":
+                              out.append("\n")
+                          elif nxt == "t":
+                              out.append("\t")
+                          else:
+                              fail(f"{ci_file}:{lineno}: unsupported escape \\{nxt}")
+                          i += 2
+                      else:
+                          out.append(inner[i])
+                          i += 1
+                  return "".join(out)
+              if val[0] == "'" and val[-1] == "'" and len(val) >= 2:
+                  return val[1:-1].replace("''", "'")
+              if '"' in val or "'" in val:
+                  fail(f"{ci_file}:{lineno}: malformed partially-quoted scalar: {val!r}")
+              return val
+
+          def parse_kv(s: str, lineno: int) -> tuple[str, str]:
+              if s.startswith("<<"):
+                  fail(f"{ci_file}:{lineno}: YAML merge key `<<` is disallowed")
+              m = re.match(r"^([A-Za-z0-9_-]+)\s*:(.*)$", s)
+              if not m:
+                  fail(f"{ci_file}:{lineno}: unsupported YAML mapping line: {s!r}")
+              return m.group(1), m.group(2).strip()
+
+          lines = raw.splitlines()
+          n = len(lines)
+          idx = 0
+          in_jobs = False
+          jobs_indent = None
+          cur_job = None
+          job_indent = None
+          in_steps = False
+          steps_indent = None
+          cur_step = None
+          step_indent = None
+          in_submap = None
+          submap_indent = None
+          seen_jobs: set[str] = set()
+          jobs_steps: dict[str, list[dict]] = {}
+
+          def read_block_scalar(start_idx: int, parent_indent: int, header: str, lineno: int) -> tuple[str, int]:
+              hm = re.match(r"^[|>]([+-]|\d+[+-]?|[+-]\d+)?$", header)
+              if not hm:
+                  fail(f"{ci_file}:{lineno}: unsupported block scalar header {header!r}")
+              if header[0] != "|":
+                  fail(f"{ci_file}:{lineno}: folded `>` block scalar is disallowed; use literal `|`")
+              ind_digits = "".join(ch for ch in (hm.group(1) or "") if ch.isdigit())
+              explicit_indent = (parent_indent + int(ind_digits)) if ind_digits else None
+              if ind_digits and int(ind_digits) == 0:
+                  fail(f"{ci_file}:{lineno}: block scalar indentation indicator 0 is invalid")
+              collected: list[tuple[int, str]] = []
+              first_content_indent = None
+              j = start_idx
+              while j < n:
+                  rl = lines[j]
+                  if not rl.strip():
+                      collected.append((len(rl), ""))
+                      j += 1
+                      continue
+                  ind = len(rl) - len(rl.lstrip(" "))
+                  req_indent = explicit_indent if explicit_indent is not None else (first_content_indent if first_content_indent is not None else parent_indent + 1)
+                  if ind < req_indent or ind <= parent_indent:
+                      break
+                  if first_content_indent is None:
+                      first_content_indent = explicit_indent if explicit_indent is not None else ind
+                  collected.append((ind, rl[first_content_indent:]))
+                  j += 1
+              if first_content_indent is None:
+                  return "", j
+              body = "\n".join(text for _, text in collected).rstrip("\n")
+              return body, j
+
+          while idx < n:
+              raw_line = lines[idx]
+              lineno = idx + 1
+              clean = strip_yaml_comment(raw_line).rstrip()
+              if not clean.strip():
+                  idx += 1
+                  continue
+              indent = len(clean) - len(clean.lstrip(" "))
+              stripped = clean.lstrip(" ")
+
+              if stripped.startswith(("&", "*", "!", "{", "[")):
+                  fail(f"{ci_file}:{lineno}: unsupported top/nested YAML indicator: {stripped!r}")
+
+              if not in_jobs:
+                  if indent == 0 and stripped == "jobs:":
+                      in_jobs = True
+                      jobs_indent = 0
+                  idx += 1
+                  continue
+
+              if indent == 0:
+                  in_jobs = False
+                  cur_job = None
+                  in_steps = False
+                  cur_step = None
+                  in_submap = None
+                  if stripped == "jobs:":
+                      fail(f"{ci_file}:{lineno}: duplicate top-level `jobs:` key")
+                  idx += 1
+                  continue
+
+              if job_indent is None or indent <= job_indent:
+                  if job_indent is not None and indent < job_indent:
+                      fail(f"{ci_file}:{lineno}: inconsistent job indentation")
+                  k, v = parse_kv(stripped, lineno)
+                  if v:
+                      fail(f"{ci_file}:{lineno}: job `{k}` must be a block mapping")
+                  if k in seen_jobs:
+                      fail(f"{ci_file}:{lineno}: duplicate job `{k}`")
+                  seen_jobs.add(k)
+                  cur_job = k
+                  job_indent = indent
+                  jobs_steps[cur_job] = []
+                  in_steps = False
+                  steps_indent = None
+                  cur_step = None
+                  step_indent = None
+                  in_submap = None
+                  submap_indent = None
+                  idx += 1
+                  continue
+
+              if cur_job is None:
+                  fail(f"{ci_file}:{lineno}: orphan line under jobs")
+
+              # Inside a job
+              if not in_steps or (steps_indent is not None and indent <= steps_indent and not stripped.startswith("-")):
+                  if in_steps and steps_indent is not None and indent == steps_indent and not stripped.startswith("-"):
+                      in_steps = False
+                      cur_step = None
+                      in_submap = None
+                  if not in_steps:
+                      if stripped.startswith("-"):
+                          idx += 1
+                          continue
+                      k, v = parse_kv(stripped, lineno)
+                      if k == "steps":
+                          if cur_job in jobs_steps and jobs_steps[cur_job]:
+                              fail(f"{ci_file}:{lineno}: duplicate `steps:` in job `{cur_job}`")
+                          if v:
+                              fail(f"{ci_file}:{lineno}: `steps:` in job `{cur_job}` must be a block sequence")
+                          in_steps = True
+                          steps_indent = indent
+                          cur_step = None
+                          step_indent = None
+                          in_submap = None
+                          idx += 1
+                          continue
+                      if v.startswith(("|", ">")):
+                          _, idx = read_block_scalar(idx + 1, indent, v, lineno)
+                          continue
+                      idx += 1
+                      continue
+
+              # Inside `steps:`
+              if stripped == "-" or stripped.startswith("- "):
+                  if step_indent is not None and indent != step_indent:
+                      if cur_step is not None and in_submap is not None and indent > submap_indent:
+                          fail(f"{ci_file}:{lineno}: sequence items inside `{in_submap}:` are unsupported")
+                      fail(f"{ci_file}:{lineno}: inconsistent step sequence indentation in job `{cur_job}`")
+                  step_indent = indent
+                  cur_step = {"job": cur_job, "line": lineno, "fields": {}, "with": {}, "env": {}}
+                  jobs_steps[cur_job].append(cur_step)
+                  in_submap = None
+                  submap_indent = None
+                  rest = stripped[1:].strip()
+                  if not rest:
+                      idx += 1
+                      continue
+                  if rest.startswith(("{", "[")):
+                      fail(f"{ci_file}:{lineno}: flow-mapping step is disallowed")
+                  k, v = parse_kv(rest, lineno)
+                  cur_step["fields"][k] = None
+                  if k in ("with", "env"):
+                      if v:
+                          fail(f"{ci_file}:{lineno}: `{k}:` must be a block mapping")
+                      in_submap = k
+                      submap_indent = indent + 2
+                      idx += 1
+                      continue
+                  if v.startswith(("|", ">")):
+                      body, idx = read_block_scalar(idx + 1, indent + 2, v, lineno)
+                      cur_step["fields"][k] = body
+                      continue
+                  if not v:
+                      fail(f"{ci_file}:{lineno}: empty value for step key `{k}`")
+                  cur_step["fields"][k] = unquote_scalar(v, lineno)
+                  idx += 1
+                  continue
+
+              if cur_step is None:
+                  fail(f"{ci_file}:{lineno}: unexpected mapping before first step item in `{cur_job}`")
+
+              if in_submap is not None:
+                  if indent > (step_indent + 2):
+                      if submap_indent is None:
+                          submap_indent = indent
+                      elif indent != submap_indent:
+                          fail(f"{ci_file}:{lineno}: nested or uneven indentation inside `{in_submap}:`")
+                      sk, sv = parse_kv(stripped, lineno)
+                      target_map = cur_step[in_submap]
+                      if sk in target_map:
+                          fail(f"{ci_file}:{lineno}: duplicate key `{sk}` inside `{in_submap}:`")
+                      if sv.startswith(("|", ">")):
+                          sbody, idx = read_block_scalar(idx + 1, indent, sv, lineno)
+                          target_map[sk] = sbody
+                          continue
+                      if not sv:
+                          fail(f"{ci_file}:{lineno}: empty or nested mapping for `{in_submap}.{sk}` is disallowed")
+                      target_map[sk] = unquote_scalar(sv, lineno)
+                      idx += 1
+                      continue
+                  else:
+                      in_submap = None
+                      submap_indent = None
+
+              if indent != step_indent + 2:
+                  fail(f"{ci_file}:{lineno}: unexpected step property indentation (got {indent}, expected {step_indent + 2})")
+
+              k, v = parse_kv(stripped, lineno)
+              if k in cur_step["fields"]:
+                  fail(f"{ci_file}:{lineno}: duplicate step key `{k}` in job `{cur_job}`")
+              if k in ("with", "env"):
+                  if v:
+                      fail(f"{ci_file}:{lineno}: `{k}:` must be a block mapping, not inline/flow")
+                  cur_step["fields"][k] = "<map>"
+                  in_submap = k
+                  submap_indent = None
+                  idx += 1
+                  continue
+              if v.startswith(("|", ">")):
+                  body, idx = read_block_scalar(idx + 1, indent, v, lineno)
+                  cur_step["fields"][k] = body
+                  continue
+              if not v:
+                  fail(f"{ci_file}:{lineno}: step key `{k}` must have an inline value or `|` block scalar")
+              cur_step["fields"][k] = unquote_scalar(v, lineno)
+              idx += 1
+
+          if "governance" not in jobs_steps:
+              fail(f"{ci_file}: missing `governance` job")
+
+          all_steps = [st for steps in jobs_steps.values() for st in steps]
+          gov_steps = jobs_steps["governance"]
+
+          # 1. Self-integrity check on the assertion step itself (blocks A13 / A14)
+          assert_steps = [
+              st for st in all_steps
+              if st["fields"].get("name") == want_assert_name
+              or "klaw-gov pin literals OK:" in (st["fields"].get("run") or "")
+          ]
+          if len(assert_steps) != 1:
+              fail(f"expected exactly 1 `{want_assert_name}` step, found {len(assert_steps)}")
+          astep = assert_steps[0]
+          if astep["fields"].get("name") != want_assert_name:
+              fail(f"assertion step `name` must equal `{want_assert_name}`, found `{astep['fields'].get('name')}`")
+          if astep["job"] != "governance":
+              fail(f"`{want_assert_name}` must live in `governance` job, found `{astep['job']}`")
+          for forbidden in ("if", "continue-on-error"):
+              if forbidden in astep["fields"]:
+                  fail(f"`{want_assert_name}` must not set `{forbidden}:`")
+          arun = astep["fields"].get("run") or ""
+          for marker in (
+              "set -eu",
+              f"expected_rev='{expected_rev}'",
+              f"expected_key='{expected_key}'",
+              "python3 - \"$ci_file\" \"$expected_rev\" \"$expected_key\" <<'PY'",
+          ):
+              if marker not in arun:
+                  fail(f"`{want_assert_name}` prologue/heredoc tampered (missing {marker!r})")
+
+          # 2. Install step scoping & exact literal check across all jobs (blocks M1, M3, M6..M8, A1..A4, A9, A11)
+          install_like = []
+          klaw_spec_refs = []
+          for st in all_steps:
+              if st is astep:
+                  continue
+              rtext = st["fields"].get("run")
+              if rtext is None:
+                  continue
+              if "klaw-spec" in rtext:
+                  klaw_spec_refs.append(st)
+              has_gov = "klaw-gov" in rtext
+              has_cargo_install = ("cargo" in rtext and "install" in rtext)
+              if has_cargo_install or (has_gov and "install" in rtext):
+                  install_like.append(st)
+
+          if len(install_like) != 1:
+              fail(f"expected exactly 1 klaw-gov cargo install step in {ci_file}, found {len(install_like)}")
+          istep = install_like[0]
+          if istep["job"] != "governance":
+              fail(f"klaw-gov install step must belong to `governance` job, found `{istep['job']}`")
+          for forbidden in ("if", "continue-on-error"):
+              if forbidden in istep["fields"]:
+                  fail(f"klaw-gov install step must not set `{forbidden}:`")
+          install_run = istep["fields"].get("run") or ""
+          if "\n" in install_run.strip():
+              fail("klaw-gov install step `run` must be a single standalone command without newlines")
+          if install_run.strip() != want_install:
+              fail(f"klaw-gov install `run` must equal `{want_install}`, found `{install_run.strip()}`")
+          if len(klaw_spec_refs) != 1 or klaw_spec_refs[0] is not istep:
+              fail(f"expected `klaw-spec` reference only in the single klaw-gov install step, found {len(klaw_spec_refs)}")
+
+          # 3. Cache step scoping & exact key check (blocks M2, M4, M9, M10, A5, A6, A12)
+          gov_rust_caches = []
+          other_prefixed_keys = []
+          for st in all_steps:
+              uses = st["fields"].get("uses") or ""
+              wkey = st["with"].get("key")
+              if st["job"] == "governance" and uses.startswith("Swatinem/rust-cache@"):
+                  gov_rust_caches.append(st)
+              elif wkey is not None and "klaw-gov" in wkey:
+                  other_prefixed_keys.append((st["job"], st["line"], wkey))
+
+          if other_prefixed_keys:
+              fail(f"klaw-gov cache key must not appear outside `governance` Swatinem/rust-cache step: {other_prefixed_keys}")
+          if len(gov_rust_caches) != 1:
+              fail(f"expected exactly 1 `Swatinem/rust-cache` step in `governance` job, found {len(gov_rust_caches)}")
+          cstep = gov_rust_caches[0]
+          for forbidden in ("if", "continue-on-error"):
+              if forbidden in cstep["fields"]:
+                  fail(f"governance `Swatinem/rust-cache` step must not set `{forbidden}:`")
+          if "key" not in cstep["with"]:
+              fail("governance `Swatinem/rust-cache` step missing `with.key`")
+          if "restore-keys" in cstep["with"]:
+              fail("governance `Swatinem/rust-cache` step must not set fallback `restore-keys`")
+          actual_key = cstep["with"]["key"]
+          if actual_key != expected_key:
+              fail(f"klaw-gov cache key must be {expected_key}, found {actual_key}")
+
+          # 4. Step ordering in governance job: assert -> cache/install -> Run governance checks
+          gov_indices = {id(st): i for i, st in enumerate(gov_steps)}
+          if (
+              id(astep) in gov_indices
+              and id(cstep) in gov_indices
+              and id(istep) in gov_indices
+              and not (gov_indices[id(astep)] < gov_indices[id(cstep)] < gov_indices[id(istep)])
+          ):
+              fail("governance step order must be: Assert pin literals -> Swatinem/rust-cache -> Install klaw-gov")
+          PY
           echo "klaw-gov pin literals OK: rev=$expected_rev cache_key=$expected_key"
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
