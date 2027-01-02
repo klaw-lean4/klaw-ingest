@@ -4152,3 +4152,186 @@ mod body_file_name_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+#[cfg(test)]
+mod body_file_name_mutant_tests {
+    use super::{body_file_name, run_snapshot_audit};
+    use sha2::{Digest, Sha256};
+
+    /// sha256 16진수를 `body_file_name` 을 거치지 않고 독립 계산한다.
+    /// 기대값이 피검증 함수에서 파생되면 상수 다이제스트 뮤턴트를 잡지 못한다.
+    fn sha256_hex_indep(s: &str) -> String {
+        Sha256::digest(s.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn tmp(tag: &str) -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "klaw_audit_nb1_{tag}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    /// `catalog.jsonl` + `body/*.xml` 최소 스냅샷을 검사하고 (종료코드, source_audit.json
+    /// 본문)을 돌려준다. 기대 파일명은 호출자가 리터럴로 전달한다(자기참조 금지).
+    fn run_snap(
+        base: &std::path::Path,
+        tag: &str,
+        serials: &[&str],
+        bodies: &[(&str, &str)],
+    ) -> (i32, String) {
+        let snap = base.join(format!("snap_{tag}"));
+        std::fs::create_dir_all(snap.join("law/body")).unwrap();
+        std::fs::create_dir_all(snap.join("law/list")).unwrap();
+        let mut cat = String::new();
+        for s in serials {
+            cat.push_str(&format!("{{\"serial\":\"{s}\"}}\n"));
+        }
+        std::fs::write(snap.join("law/catalog.jsonl"), &cat).unwrap();
+        // catalog 대 본문 대조(2609행)는 unavailable.jsonl 이 있을 때만 평가된다.
+        std::fs::write(snap.join("law/unavailable.jsonl"), "").unwrap();
+        for (name, xml) in bodies {
+            std::fs::write(snap.join("law/body").join(name), xml).unwrap();
+        }
+        let out = base.join(format!("out_{tag}"));
+        let rc = match run_snapshot_audit(&snap, &out, 1, &[], 64) {
+            Ok(n) => n,
+            Err((n, _)) => n,
+        };
+        let text = std::fs::read_to_string(out.join("source_audit.json")).unwrap_or_default();
+        (rc, text)
+    }
+
+    /// 뮤턴트 A1(역매핑 무력화): `stem_to_serial` 을 참조하지 않으면 해시 본문 파일명이
+    /// catalog serial 로 되돌아가지 않는다.
+    #[test]
+    fn inv10_a1_long_serial_hashed_body_reverse_maps() {
+        let base = tmp("a1");
+        let long = "7".repeat(210);
+        let hashed = format!("long-sha256-{}.xml", sha256_hex_indep(&long));
+        // 양성: 해시 본문 파일명이 catalog serial 로 역매핑되어 구조 오류가 없다.
+        let (rc, text) = run_snap(&base, "pos", &[&long], &[(&hashed, "<법령/>")]);
+        assert_eq!(rc, 0, "역매핑 실패: {text}");
+        assert!(!text.contains("catalog에 없는 본문 serial"), "{text}");
+        // 음성: 해시 파일명이 catalog 에 없으면 소스 밖 본문으로 남아야 한다.
+        // catalog 는 비어 있으면 None 이 되어 대조 블록(2590)이 통째로 skip 되므로,
+        // decoy serial 을 unavailable 로 덮어 catalog!=body+unavailable(2634) 를 맞춘다.
+        let decoy = "5".repeat(210);
+        let (rc2, text2) = run_snap(
+            &base,
+            "neg",
+            &[&long, &decoy],
+            &[(&hashed, "<법령/>"), ("stray.xml", "<법령/>")],
+        );
+        assert_eq!(rc2, 1, "{text2}");
+        assert!(text2.contains("catalog에 없는 본문 serial"), "{text2}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 뮤턴트 A2(임계 200→240)·A8(임계 200→201): 200/201 경계 한 점 드리프트.
+    /// 기대 파일명은 리터럴이므로 임계값이 어디로 움직여도 잡힌다.
+    #[test]
+    fn inv10_a2_a8_body_file_name_threshold_boundary_200_201() {
+        let base = tmp("a2a8");
+        let s200 = "3".repeat(200);
+        let s201 = "3".repeat(201);
+        let plain200 = format!("{}.xml", s200);
+        let hashed201 = format!("long-sha256-{}.xml", sha256_hex_indep(&s201));
+        // 양성: 200자는 평문, 201자는 해시 파일명이다.
+        let (rc, text) = run_snap(&base, "pos", &[&s200, &s201], &[(&plain200, "<법령/>"), (&hashed201, "<법령/>")]);
+        assert_eq!(rc, 0, "200/201 경계 파일명 오류: {text}");
+        assert!(!text.contains("catalog에 없는 본문 serial"), "{text}");
+        // 음성: 201자 serial 에 평문 파일명을 주면 해시 규칙과 어긋난 비표준 명명이다.
+        let (rc2, text2) = run_snap(&base, "neg", &[&s201], &[(&format!("{s201}.xml"), "<법령/>")]);
+        assert_eq!(rc2, 1, "{text2}");
+        assert!(text2.contains("noncanonical:"), "{text2}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 뮤턴트 A4(noncanonical: 접두 제거→raw stem)·A6(noncanonical 분류 반전):
+    /// 비표준 파일명은 `noncanonical:` 태그로 분류되어야 한다.
+    #[test]
+    fn inv10_a4_a6_noncanonical_stem_is_tagged() {
+        let base = tmp("a4a6");
+        let long = "9".repeat(210);
+        let hashed = format!("long-sha256-{}.xml", sha256_hex_indep(&long));
+        let plain_of_long = format!("{long}.xml");
+        // 양성: 해시 필요한 serial 의 평문 파일명은 noncanonical 로 태그된다.
+        let (rc, text) = run_snap(&base, "pos", &[&long], &[(&plain_of_long, "<법령/>")]);
+        assert_eq!(rc, 1, "{text}");
+        assert!(text.contains("noncanonical:"), "{text}");
+        assert!(text.contains(&format!("noncanonical:{long}")), "{text}");
+        // 음성: 표준 해시 파일명은 noncanonical 로 태그되지 않는다.
+        let (rc2, text2) = run_snap(&base, "neg", &[&long], &[(&hashed, "<법령/>")]);
+        assert_eq!(rc2, 0, "{text2}");
+        assert!(!text2.contains("noncanonical:"), "{text2}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 뮤턴트 A5(평문 stem 을 항상 noncanonical 로 분류): 종료코드와 건수만으로는
+    /// 관측되지 않으므로 source_audit.json 의 structural_errors 문구를 단언한다.
+    #[test]
+    fn inv10_a5_plain_stem_outside_catalog_is_not_tagged_noncanonical() {
+        let base = tmp("a5");
+        let plain = "4".repeat(50);
+        let plain_file = format!("{plain}.xml");
+        // 양성: catalog 밖 평문 stem 은 serial 로 취급되어 "catalog에 없는 본문 serial" 이다.
+        // catalog 가 비면 None 이라 대조 블록(2590)이 skip 되므로 catalog 를 채우고
+        // catalog 밖 평문 stem(stray.xml)을 본문에 넣어 대조 블록을 실제로 평가시킨다.
+        let (rc, text) = run_snap(
+            &base,
+            "pos",
+            &[&plain],
+            &[(&plain_file, "<법령/>"), ("stray.xml", "<법령/>")],
+        );
+        assert_eq!(rc, 1, "{text}");
+        assert!(text.contains("catalog에 없는 본문 serial"), "{text}");
+        assert!(!text.contains("noncanonical:"), "평문 stem 이 noncanonical 로 오분류됨: {text}");
+        // 음성: catalog 안 평문 stem 은 아무 구조 오류도 내지 않는다.
+        let (rc2, text2) = run_snap(&base, "neg", &[&plain], &[(&plain_file, "<법령/>")]);
+        assert_eq!(rc2, 0, "{text2}");
+        assert!(!text2.contains("noncanonical:"), "{text2}");
+        assert!(!text2.contains("catalog에 없는 본문 serial"), "{text2}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 뮤턴트 A10(상수 다이제스트): 해시 파일명이 serial 내용에만 의존하면 모든 긴
+    /// serial 이 같은 이름으로 충돌한다. 기대 다이제스트는 독립 계산한 리터럴이다.
+    #[test]
+    fn inv10_a10_long_serial_digest_is_content_dependent() {
+        let base = tmp("a10");
+        let s1 = "1".repeat(210);
+        let s2 = "2".repeat(210);
+        let h1 = format!("long-sha256-{}.xml", sha256_hex_indep(&s1));
+        let h2 = format!("long-sha256-{}.xml", sha256_hex_indep(&s2));
+        assert_ne!(h1, h2, "서로 다른 긴 serial 이 같은 해시 파일명을 갖는다");
+        // 양성: 두 해시 파일명이 모두 각자의 catalog serial 로 역매핑된다.
+        let (rc, text) = run_snap(&base, "pos", &[&s1, &s2], &[(&h1, "<법령/>"), (&h2, "<법령/>")]);
+        assert_eq!(rc, 0, "내용 의존 다이제스트 실패: {text}");
+        assert!(!text.contains("본문 파일 serial 중복"), "{text}");
+        // 음성: 한쪽만 있어도 나머지 한쪽은 "없는 catalog serial" 로 잡혀야 한다.
+        let (rc2, text2) = run_snap(&base, "neg", &[&s1, &s2], &[(&h1, "<법령/>")]);
+        assert_eq!(rc2, 1, "{text2}");
+        assert!(text2.contains("본문도 unavailable도 없는 catalog serial"), "{text2}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 경계 회귀 고정: `body_file_name` 의 임계값과 해시 접두 규칙을 리터럴로 못박는다.
+    /// 기존 시험은 기대값을 `body_file_name` 자신에서 파생해 임계값 드리프트를 잡지 못한다.
+    #[test]
+    fn inv10_body_file_name_literal_expectations() {
+        assert_eq!(body_file_name(&"1".repeat(200)), format!("{}.xml", "1".repeat(200)));
+        let long = "1".repeat(201);
+        assert_eq!(
+            body_file_name(&long),
+            format!("long-sha256-{}.xml", sha256_hex_indep(&long))
+        );
+        // 접두사만 있고 64자리 16진수가 아닌 값은 해시 규칙 대상이 아니다(재귀 방지).
+        let fake = "long-sha256-notahexdigest";
+        assert_eq!(body_file_name(fake), format!("{fake}.xml"));
+    }
+}
