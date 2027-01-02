@@ -4335,4 +4335,25 @@ mod body_file_name_mutant_tests {
         let fake = "long-sha256-notahexdigest";
         assert_eq!(body_file_name(fake), format!("{fake}.xml"));
     }
+
+    /// #139 수용기준: 고정 digest 벡터. 기대 hex 는 하드코딩 리터럴이며
+    /// `sha256_hex_indep` 에서 파생하지 않는다 — 상수 다이제스트나 구현/도움말
+    /// 쌍의 동시 드리프트에도 만족할 수 없는 드리프트 앵커다.
+    #[test]
+    fn inv10_fixed_digest_vector_literal_hex() {
+        // 479 바이트 복합 serial(60 x "5413257" 을 "," 로 join) — #139 예시 벡터.
+        let serial = vec!["5413257"; 60].join(",");
+        assert_eq!(serial.len(), 479);
+        assert_eq!(
+            body_file_name(&serial),
+            "long-sha256-fb7422ed9256438178b2bad864ecced761d3be4a5a034934c28b25b45abb439c.xml"
+        );
+        // 음성 대조: 한 글자만 달라도 다른 리터럴 이름이다 — 다이제스트가
+        // 길이뿐 아니라 내용에 의존한다.
+        let other = vec!["5413258"; 60].join(",");
+        assert_eq!(
+            body_file_name(&other),
+            "long-sha256-0c83827877a54b1dfae02fabb689f7554e6d0cc109012e3d0431f971c5019efd.xml"
+        );
+    }
 }
