@@ -1,6 +1,6 @@
 use crate::targets::{SerialSpec, TargetSpec};
 use anyhow::{anyhow, Result};
-use klaw_xml::kdocs::{DANGI_MAX_GY, DANGI_OFFSET};
+use klaw_xml::kdocs::{DANGI_MAX_GY, DANGI_MIN_GY, DANGI_OFFSET};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
@@ -565,8 +565,8 @@ fn required_body_identity_tags(spec: &TargetSpec) -> &'static [&'static str] {
 /// 본문 연도 = 카탈로그 연도 + 2333, 월·일 동일). 허용 범위를 최소로 좁힌다:
 ///
 /// - 타깃은 `prec` 뿐이다. 다른 타깃 날짜는 정확 일치를 유지한다.
-/// - 카탈로그 연도는 단기가 쓰이던 1961년 이하여야 하고, 본문 연도는 정확히
-///   카탈로그 연도 + 2333 이어야 하며 월·일이 같아야 한다. 카탈로그 날짜는
+/// - 카탈로그 연도는 단기 환원 범위(`DANGI_MIN_GY..=DANGI_MAX_GY`, 서기 1900~1961년)여야 하고,
+///   본문 연도는 정확히 카탈로그 연도 + 2333 이어야 하며 월·일이 같아야 한다. 카탈로그 날짜는
 ///   실제 달력 날짜여야 한다(윤년 판정은 서기 연도 기준).
 /// - 버전 신원은 serial 이 근거다. 본문에 `<판례정보일련번호>` 또는
 ///   `<판례일련번호>` 가 실제로 존재해 전부 카탈로그와 일치할 때만 허용한다.
@@ -589,7 +589,7 @@ fn prec_dangi_date_allowed(
     else {
         return false;
     };
-    if want_year > DANGI_MAX_GY
+    if !(DANGI_MIN_GY..=DANGI_MAX_GY).contains(&want_year)
         || body_year != want_year + DANGI_OFFSET
         || body_ymd[4..8] != want_ymd[4..8]
     {
@@ -3809,12 +3809,14 @@ mod tests {
         };
 
         // 양성: 실측 형태(카탈로그 1951~1960, 본문 +2333년, 월·일 동일)와
-        // 경계(1961년), 정확 일치 대조군.
+        // 하한·상한 경계(1900년·1961년), 정확 일치 대조군.
         for (label, eff, body_date) in [
+            ("dangi_boundary_1900", "19000101", "42330101"),
             ("dangi_1960", "19601228", "42931228"),
             ("dangi_1951", "19511231", "42841231"),
             ("dangi_boundary_1961", "19611231", "42941231"),
             ("exact", "19551228", "19551228"),
+            ("exact_pre_1900", "18991231", "18991231"),
         ] {
             assert_eq!(
                 validate_body_xml(body(&full(body_date)).as_bytes(), spec, &item(eff), "7001", true),
@@ -3823,8 +3825,10 @@ mod tests {
             );
         }
 
-        // 음성: 단기 변환이 아닌 날짜 차이는 전부 거부한다.
+        // 음성: 단기 변환이 아닌 날짜 차이와 단기 하한(1900년) 미만은 전부 거부한다.
         for (label, eff, body_date) in [
+            ("before_1900_boundary", "18991231", "42321231"),
+            ("before_1900_early", "18660101", "41990101"),
             ("after_1961", "19620101", "42950101"),
             ("different_day", "19601228", "42931229"),
             ("different_month", "19601228", "42931128"),
