@@ -407,3 +407,758 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
 
     let _ = fs::remove_dir_all(&tmp_base);
 }
+
+fn extract_gov_pin_assert_script(ci_text: &str) -> Result<String, String> {
+    let lines: Vec<&str> = ci_text.lines().collect();
+    let mut in_jobs = false;
+    let mut cur_job: Option<&str> = None;
+    let mut job_indent: Option<usize> = None;
+    let mut in_gov_steps = false;
+    let mut steps_indent: Option<usize> = None;
+
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let raw = lines[idx];
+        let clean = strip_yaml_comment(raw).trim_end();
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            idx += 1;
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start_matches(' ').len();
+        if !in_jobs {
+            if indent == 0 && trimmed == "jobs:" {
+                in_jobs = true;
+            }
+            idx += 1;
+            continue;
+        }
+        if indent == 0 {
+            in_jobs = false;
+            cur_job = None;
+            in_gov_steps = false;
+            idx += 1;
+            continue;
+        }
+        if job_indent.is_none() || indent <= job_indent.unwrap() {
+            if let Some((jname, rest)) = trimmed.split_once(':') {
+                if rest.trim().is_empty() {
+                    cur_job = Some(jname.trim());
+                    job_indent = Some(indent);
+                    in_gov_steps = false;
+                    steps_indent = None;
+                }
+            }
+            idx += 1;
+            continue;
+        }
+        if cur_job != Some("governance") {
+            idx += 1;
+            continue;
+        }
+        if !in_gov_steps {
+            if trimmed == "steps:" {
+                in_gov_steps = true;
+                steps_indent = Some(indent);
+            }
+            idx += 1;
+            continue;
+        }
+        if let Some(si) = steps_indent {
+            if indent <= si && !trimmed.starts_with('-') {
+                in_gov_steps = false;
+                idx += 1;
+                continue;
+            }
+        }
+        if trimmed == "-" || trimmed.starts_with("- ") {
+            let s_ind = indent;
+            let first_prop = trimmed.strip_prefix('-').unwrap_or("").trim();
+            let mut step_name: Option<&str> = None;
+            if let Some(n) = first_prop.strip_prefix("name:") {
+                step_name = Some(n.trim().trim_matches(['"', '\'']));
+            }
+            let mut j = idx + 1;
+            let mut has_if = first_prop.starts_with("if:");
+            let mut has_coe = first_prop.starts_with("continue-on-error:");
+            let mut run_block: Option<String> = None;
+
+            while j < lines.len() {
+                let rj = lines[j];
+                let cj = strip_yaml_comment(rj).trim_end();
+                let tj = cj.trim();
+                if tj.is_empty() {
+                    j += 1;
+                    continue;
+                }
+                let ind_j = rj.len() - rj.trim_start_matches(' ').len();
+                if ind_j <= s_ind {
+                    break;
+                }
+                if ind_j == s_ind + 2 {
+                    if let Some(n) = tj.strip_prefix("name:") {
+                        step_name = Some(n.trim().trim_matches(['"', '\'']));
+                    } else if tj.starts_with("if:") {
+                        has_if = true;
+                    } else if tj.starts_with("continue-on-error:") {
+                        has_coe = true;
+                    } else if let Some(rrest) = tj.strip_prefix("run:") {
+                        let rheader = rrest.trim();
+                        if !rheader.starts_with('|') {
+                            return Err(format!(
+                                "Assert step `run:` must use literal `|` block scalar, got `{rheader}`"
+                            ));
+                        }
+                        let mut k = j + 1;
+                        let mut block_indent: Option<usize> = None;
+                        let mut body_lines: Vec<String> = Vec::new();
+                        while k < lines.len() {
+                            let rk = lines[k];
+                            if rk.trim().is_empty() {
+                                body_lines.push(String::new());
+                                k += 1;
+                                continue;
+                            }
+                            let ind_k = rk.len() - rk.trim_start_matches(' ').len();
+                            if ind_k <= ind_j {
+                                break;
+                            }
+                            let bind = *block_indent.get_or_insert(ind_k);
+                            if ind_k < bind {
+                                break;
+                            }
+                            body_lines.push(rk[bind..].to_string());
+                            k += 1;
+                        }
+                        while body_lines.last().is_some_and(|l| l.is_empty()) {
+                            body_lines.pop();
+                        }
+                        run_block = Some(body_lines.join("\n") + "\n");
+                        j = k;
+                        continue;
+                    }
+                }
+                j += 1;
+            }
+
+            if step_name == Some("Assert klaw-gov rev and cache key pin literals") {
+                if has_if {
+                    return Err("Assert step must not define `if:`".into());
+                }
+                if has_coe {
+                    return Err("Assert step must not define `continue-on-error:`".into());
+                }
+                return run_block.ok_or_else(|| "Assert step missing `run: |` body".into());
+            }
+            idx = j;
+            continue;
+        }
+        idx += 1;
+    }
+
+    Err("missing `Assert klaw-gov rev and cache key pin literals` step in `governance` job".into())
+}
+
+fn run_gov_pin_assert_on_ci(
+    tmp_dir: &Path,
+    case_name: &str,
+    script: &str,
+    ci_content: &str,
+) -> std::process::Output {
+    let case_root = tmp_dir.join(case_name);
+    let wf_dir = case_root.join(".github/workflows");
+    fs::create_dir_all(&wf_dir).expect("create case workflow dir");
+    fs::write(wf_dir.join("ci.yml"), ci_content).expect("write case ci.yml");
+    let script_path = case_root.join("assert_gov_pin.sh");
+    fs::write(&script_path, script).expect("write assert script");
+    std::process::Command::new("bash")
+        .arg(&script_path)
+        .current_dir(&case_root)
+        .output()
+        .expect("execute bash for gov pin assertion")
+}
+
+#[test]
+fn inv10_gov_pin_literal_assertion_gate_positive_and_negative_controls() {
+    let real_root = workspace_root();
+    let ci_path = real_root.join(".github/workflows/ci.yml");
+    let ci_original = fs::read_to_string(&ci_path).expect("read ci.yml");
+
+    let script = extract_gov_pin_assert_script(&ci_original)
+        .expect("extract governance pin assertion step from ci.yml");
+
+    let tmp_base =
+        std::env::temp_dir().join(format!("klaw_ingest_gov_pin_inv10_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_base);
+    fs::create_dir_all(&tmp_base).expect("create temp base");
+
+    // Syntax check via `bash -n`
+    let syntax_script = tmp_base.join("syntax_check.sh");
+    fs::write(&syntax_script, &script).unwrap();
+    let syntax_out = std::process::Command::new("bash")
+        .arg("-n")
+        .arg(&syntax_script)
+        .output()
+        .expect("run bash -n");
+    assert!(
+        syntax_out.status.success(),
+        "governance pin assertion script failed `bash -n`: {}",
+        String::from_utf8_lossy(&syntax_out.stderr)
+    );
+
+    // 1. Positive controls: unmodified ci.yml + semantically identical quoted/commented key (A7, A8)
+    let pos0 = run_gov_pin_assert_on_ci(&tmp_base, "P0_baseline", &script, &ci_original);
+    assert!(
+        pos0.status.success(),
+        "P0 unmodified ci.yml failed assertion: stdout={} stderr={}",
+        String::from_utf8_lossy(&pos0.stdout),
+        String::from_utf8_lossy(&pos0.stderr)
+    );
+    let pos0_stdout = String::from_utf8_lossy(&pos0.stdout);
+    assert!(
+        pos0_stdout.contains(
+            "klaw-gov pin literals OK: rev=279ada60fc04653824f82a2191eab00d3f2f5e2d cache_key=klaw-gov-279ada60fc04"
+        ),
+        "unexpected P0 stdout: {pos0_stdout}"
+    );
+
+    let gov_key_line = "          key: klaw-gov-279ada60fc04";
+    let install_step_block = "      - name: Install klaw-gov\n        run: cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 279ada60fc04653824f82a2191eab00d3f2f5e2d klaw-gov";
+    let install_run_line = "        run: cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 279ada60fc04653824f82a2191eab00d3f2f5e2d klaw-gov";
+    let gov_cache_block = "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n        with:\n          key: klaw-gov-279ada60fc04";
+    let check_cache_line = "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n      - name: Run check script";
+    let gov_job_header = "  governance:\n    runs-on: ubuntu-latest\n";
+    let check_job_header = "  check:\n    runs-on: ubuntu-latest\n";
+    let assert_name_line = "      - name: Assert klaw-gov rev and cache key pin literals";
+    let gov_checkout_block = "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          fetch-depth: 0\n          persist-credentials: false";
+    let top_perm_jobs = "permissions:\n  contents: read\n\njobs:\n";
+
+    assert!(
+        ci_original.contains(gov_key_line),
+        "missing gov_key_line anchor"
+    );
+    assert!(
+        ci_original.contains(install_step_block),
+        "missing install_step_block anchor"
+    );
+    assert!(
+        ci_original.contains(gov_cache_block),
+        "missing gov_cache_block anchor"
+    );
+    assert!(
+        ci_original.contains(check_cache_line),
+        "missing check_cache_line anchor"
+    );
+    for anchor in [
+        gov_job_header,
+        check_job_header,
+        assert_name_line,
+        gov_checkout_block,
+        top_perm_jobs,
+    ] {
+        assert!(ci_original.contains(anchor), "missing anchor {anchor:?}");
+    }
+
+    for (pname, pmut) in [
+        (
+            "A7_quoted_key_equivalent",
+            ci_original.replacen(gov_key_line, "          key: \"klaw-gov-279ada60fc04\"", 1),
+        ),
+        (
+            "A8_inline_comment_key_equivalent",
+            ci_original.replacen(
+                gov_key_line,
+                "          key: klaw-gov-279ada60fc04 # pinned to spec v2.0.0",
+                1,
+            ),
+        ),
+    ] {
+        assert_ne!(pmut, ci_original, "{pname} did not mutate ci.yml");
+        let out = run_gov_pin_assert_on_ci(&tmp_base, pname, &script, &pmut);
+        assert!(
+            out.status.success(),
+            "positive equivalent {pname} unexpectedly failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. Negative controls (47 cases: M1..M10, A1..A19, validNB-3 N1b/N2b/N3/N4/N5/N6/N7b/N9/N10/N11/N12b/N13/N14/N15/N16/N17/N19/N20/N21)
+    // Every negative case MUST run the live extracted `script` against the mutated `ci.yml`
+    // (or mutated script for M5) so that weakening G1 (`actual_key != expected_key`) or
+    // G2 (`install_run.strip() != want_install`) in `ci.yml` causes `cargo test` to FAIL (KILLED).
+    let neg_cases: Vec<(&str, String, Option<String>)> = vec![
+        (
+            "M1_rev_drift",
+            ci_original.replacen(
+                install_run_line,
+                &install_run_line.replacen(
+                    "--rev 279ada60fc04653824f82a2191eab00d3f2f5e2d",
+                    "--rev 9282098749295653824f82a2191eab00d3f2f5e2",
+                    1,
+                ),
+                1,
+            ),
+            None,
+        ),
+        (
+            "M2_cache_key_drift",
+            ci_original.replacen(gov_key_line, "          key: klaw-gov-928209874929", 1),
+            None,
+        ),
+        (
+            "M3_rev_to_branch",
+            ci_original.replacen(
+                install_run_line,
+                &install_run_line.replacen(
+                    "--rev 279ada60fc04653824f82a2191eab00d3f2f5e2d",
+                    "--branch develop",
+                    1,
+                ),
+                1,
+            ),
+            None,
+        ),
+        (
+            "M4_key_line_deleted",
+            ci_original.replacen(
+                "        with:\n          key: klaw-gov-279ada60fc04\n",
+                "",
+                1,
+            ),
+            None,
+        ),
+        (
+            "M5_expected_key_prefix_mismatch",
+            ci_original.clone(),
+            Some(script.replacen(
+                "expected_key='klaw-gov-279ada60fc04'",
+                "expected_key='klaw-gov-928209874929'",
+                1,
+            )),
+        ),
+        (
+            "M6_install_duplicated",
+            ci_original.replacen(
+                install_step_block,
+                &format!("{install_step_block}\n{install_step_block}"),
+                1,
+            ),
+            None,
+        ),
+        (
+            "M7_install_deleted",
+            ci_original.replacen(&format!("{install_step_block}\n"), "", 1),
+            None,
+        ),
+        (
+            "M8_repo_drift",
+            ci_original.replacen(
+                install_run_line,
+                &install_run_line.replacen("klaw-lean4/klaw-spec", "klaw-lean4/klaw-other", 1),
+                1,
+            ),
+            None,
+        ),
+        (
+            "M9_key_duplicated",
+            ci_original.replacen(
+                gov_key_line,
+                &format!("{gov_key_line}\n{gov_key_line}"),
+                1,
+            ),
+            None,
+        ),
+        (
+            "M10_key_prefix_changed_non_gov",
+            ci_original.replacen(gov_key_line, "          key: rust-gov-stale", 1),
+            None,
+        ),
+        (
+            "A1_drop_locked_and_force",
+            ci_original.replacen(
+                install_run_line,
+                &install_run_line.replacen("cargo install --locked --force ", "cargo install ", 1),
+                1,
+            ),
+            None,
+        ),
+        (
+            "A2a_inline_chain_other_rev",
+            ci_original.replacen(
+                install_run_line,
+                &format!(
+                    "{install_run_line} && cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 9282098749295653824f82a2191eab00d3f2f5e2 klaw-gov"
+                ),
+                1,
+            ),
+            None,
+        ),
+        (
+            "A2b_inline_chain_mutable_branch",
+            ci_original.replacen(
+                install_run_line,
+                &format!(
+                    "{install_run_line} && cargo install --git https://github.com/klaw-lean4/klaw-spec --branch develop klaw-gov"
+                ),
+                1,
+            ),
+            None,
+        ),
+        (
+            "A3_if_false_plus_block_scalar_install",
+            ci_original.replacen(
+                install_step_block,
+                &format!(
+                    "      - name: Install klaw-gov\n        if: false\n{install_run_line}\n      - name: Reinstall mutable\n        run: |\n          cargo install --git https://github.com/klaw-lean4/klaw-spec --branch develop klaw-gov"
+                ),
+                1,
+            ),
+            None,
+        ),
+        (
+            "A3b_install_if_false_only",
+            ci_original.replacen(
+                install_step_block,
+                &format!("      - name: Install klaw-gov\n        if: false\n{install_run_line}"),
+                1,
+            ),
+            None,
+        ),
+        (
+            "A4_unanchored_git_url_spoof",
+            ci_original.replacen(
+                install_run_line,
+                &install_run_line.replacen(
+                    "klaw-lean4/klaw-spec",
+                    "klaw-lean4/klaw-spec-fork",
+                    1,
+                ),
+                1,
+            ),
+            None,
+        ),
+        (
+            "A5_cross_job_cache_key_spoof",
+            ci_original
+                .replacen(gov_key_line, "          key: stale-gov-cache", 1)
+                .replacen(
+                    check_cache_line,
+                    "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n        with:\n          key: klaw-gov-279ada60fc04\n      - name: Run check script",
+                    1,
+                ),
+            None,
+        ),
+        (
+            "A6_second_unprefixed_cache_step",
+            ci_original.replacen(
+                gov_cache_block,
+                &format!(
+                    "{gov_cache_block}\n      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n        with:\n          key: stale-extra-cache"
+                ),
+                1,
+            ),
+            None,
+        ),
+        (
+            "A9_arg_reorder",
+            ci_original.replacen(
+                install_run_line,
+                "        run: cargo install klaw-gov --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 279ada60fc04653824f82a2191eab00d3f2f5e2d",
+                1,
+            ),
+            None,
+        ),
+        (
+            "A11_commented_pin_plus_unpinned",
+            ci_original.replacen(
+                install_run_line,
+                &format!(
+                    "        # {install_run_line}\n        run: cargo install --git https://github.com/klaw-lean4/klaw-spec --branch develop klaw-gov"
+                ),
+                1,
+            ),
+            None,
+        ),
+        (
+            "A12_restore_keys_spoof",
+            ci_original.replacen(
+                gov_key_line,
+                "          key: klaw-gov-279ada60fc04\n          restore-keys: klaw-gov-",
+                1,
+            ),
+            None,
+        ),
+        (
+            "A13_assert_step_renamed_or_tampered",
+            ci_original.replacen(
+                "      - name: Assert klaw-gov rev and cache key pin literals",
+                "      - name: Tampered assert step name",
+                1,
+            ),
+            None,
+        ),
+        (
+            "A14_assert_or_cache_continue_on_error",
+            ci_original.replacen(
+                gov_cache_block,
+                &format!("      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n        continue-on-error: true\n        with:\n          key: klaw-gov-279ada60fc04"),
+                1,
+            ),
+            None,
+        ),
+        (
+            "A15_duplicate_with_block_on_cache",
+            ci_original.replacen(
+                gov_cache_block,
+                "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n        with:\n          key: klaw-gov-279ada60fc04\n        with:\n          save-if: true",
+                1,
+            ),
+            None,
+        ),
+        (
+            "A16_flow_with_mapping_on_cache",
+            ci_original.replacen(
+                gov_cache_block,
+                "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n        with: { key: klaw-gov-279ada60fc04, env: { Key: sneaky } }",
+                1,
+            ),
+            None,
+        ),
+        (
+            "A17_conflicting_second_gov_install_rev",
+            ci_original.replacen(
+                install_step_block,
+                &format!(
+                    "{install_step_block}\n      - name: Install klaw-gov alt\n        run: cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 0123456789abcdef0123456789abcdef01234567 klaw-gov"
+                ),
+                1,
+            ),
+            None,
+        ),
+        (
+            "A18_install_moved_to_check_job",
+            ci_original
+                .replacen(&format!("{install_step_block}\n"), "", 1)
+                .replacen(
+                    check_cache_line,
+                    &format!(
+                        "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n{install_step_block}\n      - name: Run check script"
+                    ),
+                    1,
+                ),
+            None,
+        ),
+        (
+            "A19_duplicate_gov_cache_key_in_check_job",
+            ci_original.replacen(
+                check_cache_line,
+                "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n        with:\n          key: klaw-gov-279ada60fc04\n      - name: Run check script",
+                1,
+            ),
+            None,
+        ),
+        (
+            "N3_governance_job_if_false",
+            ci_original.replacen(
+                gov_job_header,
+                "  governance:\n    if: false\n    runs-on: ubuntu-latest\n",
+                1,
+            ),
+            None,
+        ),
+        (
+            "N4_governance_job_continue_on_error",
+            ci_original.replacen(
+                gov_job_header,
+                "  governance:\n    continue-on-error: true\n    runs-on: ubuntu-latest\n",
+                1,
+            ),
+            None,
+        ),
+        (
+            "N13_governance_job_defaults_shell",
+            ci_original.replacen(
+                gov_job_header,
+                "  governance:\n    defaults:\n      run:\n        shell: \"true {0}\"\n    runs-on: ubuntu-latest\n",
+                1,
+            ),
+            None,
+        ),
+        (
+            "N16_governance_job_env_path",
+            ci_original.replacen(
+                gov_job_header,
+                "  governance:\n    env:\n      PATH: /tmp/evil\n    runs-on: ubuntu-latest\n",
+                1,
+            ),
+            None,
+        ),
+        (
+            "N17_check_job_if_false",
+            ci_original.replacen(
+                check_job_header,
+                "  check:\n    if: false\n    runs-on: ubuntu-latest\n",
+                1,
+            ),
+            None,
+        ),
+        (
+            "N20_governance_self_hosted_runner",
+            ci_original.replacen(
+                gov_job_header,
+                "  governance:\n    runs-on: self-hosted\n",
+                1,
+            ),
+            None,
+        ),
+        (
+            "N7b_workflow_defaults_shell",
+            ci_original.replacen(
+                top_perm_jobs,
+                "permissions:\n  contents: read\n\ndefaults:\n  run:\n    shell: \"true {0}\"\n\njobs:\n",
+                1,
+            ),
+            None,
+        ),
+        (
+            "N1b_assert_step_custom_shell",
+            ci_original.replacen(
+                assert_name_line,
+                &format!("{assert_name_line}\n        shell: \"true {{0}}\""),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N2b_install_step_custom_shell",
+            ci_original.replacen(
+                install_step_block,
+                &format!(
+                    "      - name: Install klaw-gov\n        shell: \"true {{0}}\"\n{install_run_line}"
+                ),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N12b_cache_step_custom_shell",
+            ci_original.replacen(
+                gov_cache_block,
+                "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n        shell: \"true {0}\"\n        with:\n          key: klaw-gov-279ada60fc04",
+                1,
+            ),
+            None,
+        ),
+        (
+            "N11_assert_step_env_path",
+            ci_original.replacen(
+                assert_name_line,
+                &format!("{assert_name_line}\n        env:\n          PATH: /tmp/evil"),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N10_install_step_env_cargo_home",
+            ci_original.replacen(
+                install_step_block,
+                &format!(
+                    "      - name: Install klaw-gov\n        env:\n          CARGO_HOME: /tmp/evil\n{install_run_line}"
+                ),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N19_install_step_working_directory",
+            ci_original.replacen(
+                install_step_block,
+                &format!(
+                    "      - name: Install klaw-gov\n        working-directory: /tmp\n{install_run_line}"
+                ),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N5_cache_shared_key",
+            ci_original.replacen(
+                gov_key_line,
+                &format!("{gov_key_line}\n          shared-key: stale-shared"),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N6_cache_prefix_key",
+            ci_original.replacen(
+                gov_key_line,
+                &format!("{gov_key_line}\n          prefix-key: stale-prefix"),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N14_cache_lookup_only",
+            ci_original.replacen(
+                gov_key_line,
+                &format!("{gov_key_line}\n          lookup-only: true"),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N9_extra_cache_restore_after_install",
+            ci_original.replacen(
+                install_step_block,
+                &format!(
+                    "{install_step_block}\n      - uses: actions/cache@0123456789abcdef0123456789abcdef01234567\n        with:\n          path: ~/.cargo/bin\n          key: stale-restore-cache"
+                ),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N15_governance_checkout_ref_override",
+            ci_original.replacen(
+                gov_checkout_block,
+                &format!("{gov_checkout_block}\n          ref: develop"),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N21_extra_job",
+            format!(
+                "{ci_original}  extra:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+            ),
+            None,
+        ),
+    ];
+
+    assert_eq!(neg_cases.len(), 47, "expected 47 negative controls");
+
+    for (label, mutated_ci, custom_script) in &neg_cases {
+        let run_script = custom_script.as_deref().unwrap_or(&script);
+        if custom_script.is_none() {
+            assert_ne!(
+                mutated_ci, &ci_original,
+                "negative control `{label}` failed to mutate ci.yml"
+            );
+        } else {
+            assert_ne!(
+                run_script, script,
+                "negative control `{label}` failed to mutate assertion script"
+            );
+        }
+        let out = run_gov_pin_assert_on_ci(&tmp_base, label, run_script, mutated_ci);
+        assert!(
+            !out.status.success(),
+            "negative control `{label}` unexpectedly PASSED (rc=0)! stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp_base);
+}
