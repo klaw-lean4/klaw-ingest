@@ -4,6 +4,7 @@
 //! 모두 같은 JSON 을 낸다. 비교는 `compare.py` 가 한다.
 
 pub mod ast_v1;
+pub mod body_name;
 mod dom;
 pub mod expiry;
 pub mod kdocs;
@@ -11,6 +12,7 @@ pub mod py;
 mod pytables;
 pub mod signals;
 
+pub use body_name::body_file_name;
 pub use kdocs::parse_doc_xml;
 
 use py::{decimal_value, is_decimal, isdigit, mul1000_add, norm, prefix_chars, py_int, strip, Int};

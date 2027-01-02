@@ -6,7 +6,6 @@
 //! - `is_safe_serial` / `safe_body_path` 는 일련번호를 단일 경로 컴포넌트로만 쓴다.
 
 use anyhow::{anyhow, Context, Result};
-use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -236,26 +235,12 @@ pub fn is_safe_serial(s: &str) -> bool {
     matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
 }
 
-/// `body_dir` 하위 `<serial>.xml` 경로를 안전하게 조립한다. 경로 탈출 시 오류를 반환한다 (#635).
-///
-/// lstrm 처럼 쉼표로 이어진 법령용어ID 집합이 serial 인 경우 파일명이
-/// 파일시스템 상한(255바이트)을 넘어 본문을 쓸 수 없다. 그런 serial 은
-/// 결정적 해시 파일명(`long-sha256-<hex>.xml`)으로 저장한다. 원 serial 은
-/// catalog·manifest 에 그대로 남으므로 침묵 누락이 아니다. 해시 파일명
-/// 모양의 짧은 serial 도 해시해 단사성을 유지하고, 임시 파일 접미사
-/// 자리를 남기도록 임계값은 200바이트로 둔다.
-pub fn body_file_name(serial: &str) -> String {
-    let looks_hashed = serial
-        .strip_prefix("long-sha256-")
-        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
-    if serial.len() <= 200 && !looks_hashed {
-        return format!("{serial}.xml");
-    }
-    let digest = Sha256::digest(serial.as_bytes());
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    format!("long-sha256-{hex}.xml")
-}
+/// 본문 파일명 규칙은 klaw-audit 와 공유하는 단일 정의를 쓴다.
+/// 두 크레이트가 각자 복사본을 들면 한쪽만 바뀔 때 감사기가 수집기가 쓴
+/// 파일을 비표준 명명으로 오판한다.
+pub use klaw_xml::body_file_name;
 
+/// `body_dir` 하위 `<serial>.xml` 경로를 안전하게 조립한다. 경로 탈출 시 오류를 반환한다 (#635).
 pub fn safe_body_path(body_dir: &Path, serial: &str) -> Result<PathBuf> {
     if !is_safe_serial(serial) {
         return Err(anyhow!("unsafe serial path component: '{serial}'"));
