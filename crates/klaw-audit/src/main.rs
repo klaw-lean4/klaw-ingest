@@ -4110,7 +4110,7 @@ mod tests {
 
 #[cfg(test)]
 mod body_file_name_tests {
-    use super::body_file_name;
+    use super::{body_file_name, run_snapshot_audit};
 
     #[test]
     fn long_serial_body_file_name_matches_fetch_rule() {
@@ -4122,5 +4122,33 @@ mod body_file_name_tests {
         assert_eq!(name, body_file_name(&long));
         let fake = format!("long-sha256-{}", "a".repeat(64));
         assert_ne!(body_file_name(&fake), format!("{fake}.xml"));
+    }
+
+    #[test]
+    fn hashed_body_reverse_mapping_and_noncanonical_stem() {
+        let base = std::env::temp_dir().join(format!("klaw_audit_hashed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let snap = base.join("snap");
+        let out = base.join("out");
+        std::fs::create_dir_all(snap.join("lstrm/body")).unwrap();
+        std::fs::create_dir_all(snap.join("lstrm/list")).unwrap();
+        let long = "1".repeat(210);
+        std::fs::write(
+            snap.join("lstrm/catalog.jsonl"),
+            format!("{{\"serial\":\"{long}\"}}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            snap.join("lstrm/manifest.jsonl"),
+            format!("{{\"serial\":\"{long}\"}}\n"),
+        )
+        .unwrap();
+        let hashed = snap.join("lstrm/body").join(body_file_name(&long));
+        std::fs::write(&hashed, "<법령/>").unwrap();
+        assert_eq!(run_snapshot_audit(&snap, &out, 1, &[], 64), Ok(0));
+        // 비표준 파일명으로 바꾸면 구조 오류다.
+        std::fs::rename(&hashed, snap.join("lstrm/body").join(format!("{long}.xml"))).unwrap();
+        assert_eq!(run_snapshot_audit(&snap, &out, 1, &[], 64), Ok(1));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
