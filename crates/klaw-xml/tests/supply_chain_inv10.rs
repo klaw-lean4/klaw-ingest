@@ -627,6 +627,11 @@ fn inv10_gov_pin_literal_assertion_gate_positive_and_negative_controls() {
     let install_run_line = "        run: cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 279ada60fc04653824f82a2191eab00d3f2f5e2d klaw-gov";
     let gov_cache_block = "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n        with:\n          key: klaw-gov-279ada60fc04";
     let check_cache_line = "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n      - name: Run check script";
+    let gov_job_header = "  governance:\n    runs-on: ubuntu-latest\n";
+    let check_job_header = "  check:\n    runs-on: ubuntu-latest\n";
+    let assert_name_line = "      - name: Assert klaw-gov rev and cache key pin literals";
+    let gov_checkout_block = "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          fetch-depth: 0\n          persist-credentials: false";
+    let top_perm_jobs = "permissions:\n  contents: read\n\njobs:\n";
 
     assert!(
         ci_original.contains(gov_key_line),
@@ -644,6 +649,15 @@ fn inv10_gov_pin_literal_assertion_gate_positive_and_negative_controls() {
         ci_original.contains(check_cache_line),
         "missing check_cache_line anchor"
     );
+    for anchor in [
+        gov_job_header,
+        check_job_header,
+        assert_name_line,
+        gov_checkout_block,
+        top_perm_jobs,
+    ] {
+        assert!(ci_original.contains(anchor), "missing anchor {anchor:?}");
+    }
 
     for (pname, pmut) in [
         (
@@ -668,7 +682,7 @@ fn inv10_gov_pin_literal_assertion_gate_positive_and_negative_controls() {
         );
     }
 
-    // 2. Negative controls (23 cases: M1..M10, A1, A2a, A2b, A3, A3b, A4, A5, A6, A9, A11, A12, A13, A14)
+    // 2. Negative controls (47 cases: M1..M10, A1..A19, validNB-3 N1b/N2b/N3/N4/N5/N6/N7b/N9/N10/N11/N12b/N13/N14/N15/N16/N17/N19/N20/N21)
     // Every negative case MUST run the live extracted `script` against the mutated `ci.yml`
     // (or mutated script for M5) so that weakening G1 (`actual_key != expected_key`) or
     // G2 (`install_run.strip() != want_install`) in `ci.yml` causes `cargo test` to FAIL (KILLED).
@@ -943,9 +957,186 @@ fn inv10_gov_pin_literal_assertion_gate_positive_and_negative_controls() {
             ),
             None,
         ),
+        (
+            "N3_governance_job_if_false",
+            ci_original.replacen(
+                gov_job_header,
+                "  governance:\n    if: false\n    runs-on: ubuntu-latest\n",
+                1,
+            ),
+            None,
+        ),
+        (
+            "N4_governance_job_continue_on_error",
+            ci_original.replacen(
+                gov_job_header,
+                "  governance:\n    continue-on-error: true\n    runs-on: ubuntu-latest\n",
+                1,
+            ),
+            None,
+        ),
+        (
+            "N13_governance_job_defaults_shell",
+            ci_original.replacen(
+                gov_job_header,
+                "  governance:\n    defaults:\n      run:\n        shell: \"true {0}\"\n    runs-on: ubuntu-latest\n",
+                1,
+            ),
+            None,
+        ),
+        (
+            "N16_governance_job_env_path",
+            ci_original.replacen(
+                gov_job_header,
+                "  governance:\n    env:\n      PATH: /tmp/evil\n    runs-on: ubuntu-latest\n",
+                1,
+            ),
+            None,
+        ),
+        (
+            "N17_check_job_if_false",
+            ci_original.replacen(
+                check_job_header,
+                "  check:\n    if: false\n    runs-on: ubuntu-latest\n",
+                1,
+            ),
+            None,
+        ),
+        (
+            "N20_governance_self_hosted_runner",
+            ci_original.replacen(
+                gov_job_header,
+                "  governance:\n    runs-on: self-hosted\n",
+                1,
+            ),
+            None,
+        ),
+        (
+            "N7b_workflow_defaults_shell",
+            ci_original.replacen(
+                top_perm_jobs,
+                "permissions:\n  contents: read\n\ndefaults:\n  run:\n    shell: \"true {0}\"\n\njobs:\n",
+                1,
+            ),
+            None,
+        ),
+        (
+            "N1b_assert_step_custom_shell",
+            ci_original.replacen(
+                assert_name_line,
+                &format!("{assert_name_line}\n        shell: \"true {{0}}\""),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N2b_install_step_custom_shell",
+            ci_original.replacen(
+                install_step_block,
+                &format!(
+                    "      - name: Install klaw-gov\n        shell: \"true {{0}}\"\n{install_run_line}"
+                ),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N12b_cache_step_custom_shell",
+            ci_original.replacen(
+                gov_cache_block,
+                "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n        shell: \"true {0}\"\n        with:\n          key: klaw-gov-279ada60fc04",
+                1,
+            ),
+            None,
+        ),
+        (
+            "N11_assert_step_env_path",
+            ci_original.replacen(
+                assert_name_line,
+                &format!("{assert_name_line}\n        env:\n          PATH: /tmp/evil"),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N10_install_step_env_cargo_home",
+            ci_original.replacen(
+                install_step_block,
+                &format!(
+                    "      - name: Install klaw-gov\n        env:\n          CARGO_HOME: /tmp/evil\n{install_run_line}"
+                ),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N19_install_step_working_directory",
+            ci_original.replacen(
+                install_step_block,
+                &format!(
+                    "      - name: Install klaw-gov\n        working-directory: /tmp\n{install_run_line}"
+                ),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N5_cache_shared_key",
+            ci_original.replacen(
+                gov_key_line,
+                &format!("{gov_key_line}\n          shared-key: stale-shared"),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N6_cache_prefix_key",
+            ci_original.replacen(
+                gov_key_line,
+                &format!("{gov_key_line}\n          prefix-key: stale-prefix"),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N14_cache_lookup_only",
+            ci_original.replacen(
+                gov_key_line,
+                &format!("{gov_key_line}\n          lookup-only: true"),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N9_extra_cache_restore_after_install",
+            ci_original.replacen(
+                install_step_block,
+                &format!(
+                    "{install_step_block}\n      - uses: actions/cache@0123456789abcdef0123456789abcdef01234567\n        with:\n          path: ~/.cargo/bin\n          key: stale-restore-cache"
+                ),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N15_governance_checkout_ref_override",
+            ci_original.replacen(
+                gov_checkout_block,
+                &format!("{gov_checkout_block}\n          ref: develop"),
+                1,
+            ),
+            None,
+        ),
+        (
+            "N21_extra_job",
+            format!(
+                "{ci_original}  extra:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+            ),
+            None,
+        ),
     ];
 
-    assert_eq!(neg_cases.len(), 28, "expected 28 negative controls");
+    assert_eq!(neg_cases.len(), 47, "expected 47 negative controls");
 
     for (label, mutated_ci, custom_script) in &neg_cases {
         let run_script = custom_script.as_deref().unwrap_or(&script);

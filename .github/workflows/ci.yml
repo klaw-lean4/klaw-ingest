@@ -143,6 +143,9 @@ jobs:
           submap_indent = None
           seen_jobs: set[str] = set()
           jobs_steps: dict[str, list[dict]] = {}
+          top_keys: list[str] = []
+          job_keys: dict[str, list[str]] = {}
+          job_runs_on: dict[str, str] = {}
 
           def read_block_scalar(start_idx: int, parent_indent: int, header: str, lineno: int) -> tuple[str, int]:
               hm = re.match(r"^[|>]([+-]|\d+[+-]?|[+-]\d+)?$", header)
@@ -190,22 +193,23 @@ jobs:
                   fail(f"{ci_file}:{lineno}: unsupported top/nested YAML indicator: {stripped!r}")
 
               if not in_jobs:
-                  if indent == 0 and stripped == "jobs:":
-                      in_jobs = True
-                      jobs_indent = 0
+                  if indent == 0:
+                      k, v = parse_kv(stripped, lineno)
+                      if k not in ("name", "on", "permissions", "jobs"):
+                          fail(f"{ci_file}:{lineno}: top-level key `{k}` is disallowed (allowlist: name, on, permissions, jobs; defaults/env/concurrency/run-name rejected)")
+                      if k in top_keys:
+                          fail(f"{ci_file}:{lineno}: duplicate top-level key `{k}`")
+                      top_keys.append(k)
+                      if k in ("on", "permissions", "jobs") and v:
+                          fail(f"{ci_file}:{lineno}: top-level `{k}:` must be a block mapping")
+                      if k == "jobs":
+                          in_jobs = True
+                          jobs_indent = 0
                   idx += 1
                   continue
 
               if indent == 0:
-                  in_jobs = False
-                  cur_job = None
-                  in_steps = False
-                  cur_step = None
-                  in_submap = None
-                  if stripped == "jobs:":
-                      fail(f"{ci_file}:{lineno}: duplicate top-level `jobs:` key")
-                  idx += 1
-                  continue
+                  fail(f"{ci_file}:{lineno}: `jobs:` must be the last top-level key; trailing top-level line is disallowed: {stripped!r}")
 
               if job_indent is None or indent <= job_indent:
                   if job_indent is not None and indent < job_indent:
@@ -219,6 +223,7 @@ jobs:
                   cur_job = k
                   job_indent = indent
                   jobs_steps[cur_job] = []
+                  job_keys[cur_job] = []
                   in_steps = False
                   steps_indent = None
                   cur_step = None
@@ -238,10 +243,16 @@ jobs:
                       cur_step = None
                       in_submap = None
                   if not in_steps:
+                      if indent != job_indent + 2:
+                          fail(f"{ci_file}:{lineno}: nested job config in job `{cur_job}` is disallowed (job keys must be at indent {job_indent + 2})")
                       if stripped.startswith("-"):
-                          idx += 1
-                          continue
+                          fail(f"{ci_file}:{lineno}: sequence value under a job key in job `{cur_job}` is disallowed")
                       k, v = parse_kv(stripped, lineno)
+                      if k not in ("runs-on", "steps"):
+                          fail(f"{ci_file}:{lineno}: job `{cur_job}` key `{k}` is disallowed (allowlist: runs-on, steps; if/continue-on-error/defaults/env/needs/strategy/container/services/permissions/uses/secrets/timeout-minutes rejected)")
+                      if k in job_keys[cur_job]:
+                          fail(f"{ci_file}:{lineno}: duplicate job key `{k}` in job `{cur_job}`")
+                      job_keys[cur_job].append(k)
                       if k == "steps":
                           if cur_job in jobs_steps and jobs_steps[cur_job]:
                               fail(f"{ci_file}:{lineno}: duplicate `steps:` in job `{cur_job}`")
@@ -254,9 +265,9 @@ jobs:
                           in_submap = None
                           idx += 1
                           continue
-                      if v.startswith(("|", ">")):
-                          _, idx = read_block_scalar(idx + 1, indent, v, lineno)
-                          continue
+                      if not v or v.startswith(("|", ">")):
+                          fail(f"{ci_file}:{lineno}: `runs-on:` in job `{cur_job}` must be an inline scalar")
+                      job_runs_on[cur_job] = unquote_scalar(v, lineno)
                       idx += 1
                       continue
 
@@ -351,6 +362,41 @@ jobs:
           all_steps = [st for steps in jobs_steps.values() for st in steps]
           gov_steps = jobs_steps["governance"]
 
+          # 0. Execution-context allowlists (validNB-3): job inventory, runs-on,
+          # step fields, governance step inventory, checkout/setup inputs.
+          if seen_jobs != {"check", "governance"}:
+              fail(f"{ci_file}: jobs must be exactly check+governance, found {sorted(seen_jobs)}")
+          for job_name in sorted(seen_jobs):
+              if job_runs_on.get(job_name) != "ubuntu-latest":
+                  fail(f"{ci_file}: job `{job_name}` runs-on must be ubuntu-latest, found {job_runs_on.get(job_name)!r}")
+          for st in all_steps:
+              fields = set(st["fields"])
+              if not fields <= {"name", "uses", "run", "with"}:
+                  fail(f"{ci_file}:{st['line']}: step in job `{st['job']}` has disallowed fields {sorted(fields - {'name', 'uses', 'run', 'with'})} (shell/env/working-directory/if/continue-on-error/id/timeout-minutes rejected)")
+              if ("uses" in fields) == ("run" in fields):
+                  fail(f"{ci_file}:{st['line']}: step in job `{st['job']}` must set exactly one of `uses:`/`run:`")
+          want_gov_inventory = [
+              ("uses", "actions/checkout"),
+              ("name", want_assert_name),
+              ("uses", "actions-rust-lang/setup-rust-toolchain"),
+              ("uses", "Swatinem/rust-cache"),
+              ("name", "Install klaw-gov"),
+              ("name", "Run governance checks"),
+          ]
+          got_gov_inventory = []
+          for st in gov_steps:
+              uses = st["fields"].get("uses")
+              if uses:
+                  got_gov_inventory.append(("uses", uses.split("@", 1)[0]))
+              else:
+                  got_gov_inventory.append(("name", st["fields"].get("name")))
+          if got_gov_inventory != want_gov_inventory:
+              fail(f"governance step inventory must be exactly {want_gov_inventory}, found {got_gov_inventory}")
+          if set(gov_steps[0]["with"]) != {"fetch-depth", "persist-credentials"}:
+              fail(f"governance checkout `with` must contain exactly fetch-depth+persist-credentials, found {sorted(gov_steps[0]['with'])} (ref/path/repository rejected)")
+          if set(gov_steps[2]["with"]) != {"toolchain"}:
+              fail(f"governance setup-rust-toolchain `with` must contain exactly toolchain, found {sorted(gov_steps[2]['with'])}")
+
           # 1. Self-integrity check on the assertion step itself (blocks A13 / A14)
           assert_steps = [
               st for st in all_steps
@@ -430,8 +476,8 @@ jobs:
                   fail(f"governance `Swatinem/rust-cache` step must not set `{forbidden}:`")
           if "key" not in cstep["with"]:
               fail("governance `Swatinem/rust-cache` step missing `with.key`")
-          if "restore-keys" in cstep["with"]:
-              fail("governance `Swatinem/rust-cache` step must not set fallback `restore-keys`")
+          if set(cstep["with"]) != {"key"}:
+              fail(f"governance `Swatinem/rust-cache` step `with` must contain exactly `key`, found {sorted(cstep['with'])} (restore-keys/shared-key/prefix-key/lookup-only/save-if rejected)")
           actual_key = cstep["with"]["key"]
           if actual_key != expected_key:
               fail(f"klaw-gov cache key must be {expected_key}, found {actual_key}")
