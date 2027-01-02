@@ -742,11 +742,11 @@ pub fn jumun(text: &str) -> String {
 }
 
 /// 단기(檀紀) 연도 -> 서기 연도 환원 오프셋. prec 선고일자는 단기 연도(서기+2333)로
-/// 들어오므로 `valid_ymd`의 `1900..=2200` 게이트에 걸려 빈 문자열이 된다 (#118 validNB-2b).
+/// 들어오므로 `valid_ymd`의 `DANGI_MIN_GY..=2200` 게이트에 걸려 빈 문자열이 된다 (#118 validNB-2b).
 /// `klaw-fetch`의 단기 허용 경계(`xml_util.rs`)가 이 상수를 그대로 참조한다 (#126).
 pub const DANGI_OFFSET: u32 = 2333;
 
-/// 단기 환원 하한(서기 연도). `valid_ymd`의 서기 하한(`1900..=2200`)과 같으며,
+/// 단기 환원 하한(서기 연도). `valid_ymd`의 서기 하한(`DANGI_MIN_GY..=2200`)과 같으며,
 /// `klaw-fetch`의 단기 허용 경계(`xml_util.rs`의 `want_year < DANGI_MIN_GY` 거부)가
 /// 이 상수를 그대로 참조해 fetch 허용 범위와 kdocs 환원 하한을 일치시킨다 (#131).
 pub const DANGI_MIN_GY: u32 = 1900;
@@ -759,6 +759,14 @@ pub const DANGI_MAX_GY: u32 = 1961;
 
 /// `valid_ymd` 게이트를 통과하지 못하는 연도 중 단기 연도만 서기 연도로 환원한다.
 /// 환원 실패(달력 불능·범위 밖·상한 초과)는 입력을 그대로 돌려준다.
+///
+/// 하한 `DANGI_MIN_GY`는 `valid_ymd`의 하한(`DANGI_MIN_GY..=2200`)과 같은 상수이므로
+/// 논리적으로 중복이다 — `gy < DANGI_MIN_GY`면 `valid_ymd`가 이미 거짓이어서
+/// `gy <= DANGI_MAX_GY && valid_ymd(gy, m, d)`와 결과가 같다(#137 validNB-1).
+/// 실질 제약은 상한 `DANGI_MAX_GY`뿐이며(`valid_ymd`는 2200까지 허용), 하한 표기는
+/// fetch 단기 허용 경계와 kdocs 환원 하한을 한 상수로 묶어 두는 가독성·방어
+/// 목적으로 남긴다. 동등성은
+/// `test_normalize_ymd_min_gy_guard_is_redundant_with_valid_ymd`로 고정한다.
 fn normalize_ymd(y: u32, m: u32, d: u32) -> (u32, u32, u32) {
     if y > 2200 && y >= DANGI_OFFSET {
         let gy = y - DANGI_OFFSET;
@@ -790,7 +798,7 @@ fn valid_ymd(y: u32, m: u32, d: u32) -> bool {
 
 /// 8자리 날짜(`YYYYMMDD`) 추출. `2022.8.29.` 등 한 자리 월·일과 전각 숫자도 정규화하며,
 /// `2023.0.0.`·`20230230` 같은 달력 불능 날짜는 빈 문자열로 걸러낸다 (#493).
-/// 게이트(`1900..=2200`) 밖의 단기 연도는 `normalize_ymd`로 서기 연도에 환원한다 (#118 validNB-2b).
+/// 게이트(`DANGI_MIN_GY..=2200`) 밖의 단기 연도는 `normalize_ymd`로 서기 연도에 환원한다 (#118 validNB-2b).
 fn doc_date(raw: &str) -> String {
     let ascii_norm: String = raw
         .trim()
@@ -3834,7 +3842,7 @@ mod tests {
     }
 
     /// #118 validNB-2b: prec 선고일자는 단기 연도(서기+2333)로 들어오므로
-    /// `valid_ymd`의 `1900..=2200` 게이트에 걸려 `doc_date`가 빈 문자열이 되던
+    /// `valid_ymd`의 `DANGI_MIN_GY..=2200` 게이트에 걸려 `doc_date`가 빈 문자열이 되던
     /// 문제를 환원으로 해소한다. 양성/음성 대조를 모두 pin 한다.
     #[test]
     fn test_doc_date_normalizes_dangi_year() {
@@ -3866,6 +3874,34 @@ mod tests {
         assert_eq!(doc_date("44000101"), "");
         assert_eq!(normalize_ymd(4232, 12, 31), (4232, 12, 31));
         assert_eq!(normalize_ymd(4233, 1, 1), (1900, 1, 1));
+    }
+
+    /// #137 validNB-1: `normalize_ymd`의 하한 `DANGI_MIN_GY`는 `valid_ymd`의 하한과
+    /// 같은 상수라 논리적으로 중복이다. 하한을 빼도 결과가 바뀌지 않음을 전 범위
+    /// (gy 0..=2667 x m 0..=13 x d 0..=32)로 고정하고, 상한 `DANGI_MAX_GY`만
+    /// 실질 제약을 제공함을 대조로 pin 한다.
+    #[test]
+    fn test_normalize_ymd_min_gy_guard_is_redundant_with_valid_ymd() {
+        for gy in 0..=2667 {
+            for m in 0..=13 {
+                for d in 0..=32 {
+                    let with_lower =
+                        (DANGI_MIN_GY..=DANGI_MAX_GY).contains(&gy) && valid_ymd(gy, m, d);
+                    let without_lower = gy <= DANGI_MAX_GY && valid_ymd(gy, m, d);
+                    assert_eq!(
+                        with_lower,
+                        without_lower,
+                        "하한 중복 불일치: gy={gy} m={m} d={d}"
+                    );
+                }
+            }
+        }
+        // 하한이 중복인 이유: gy < DANGI_MIN_GY 면 valid_ymd 가 이미 거짓이다.
+        assert!(!valid_ymd(DANGI_MIN_GY - 1, 1, 1));
+        // 상한은 중복이 아니다: DANGI_MAX_GY 초과·2200 이하이면 valid_ymd 는 참이지만
+        // normalize_ymd 의 범위 검사는 거짓이어서 환원하지 않는다.
+        assert!(valid_ymd(DANGI_MAX_GY + 1, 1, 1));
+        assert!(!(DANGI_MIN_GY..=DANGI_MAX_GY).contains(&(DANGI_MAX_GY + 1)));
     }
 
     #[test]
